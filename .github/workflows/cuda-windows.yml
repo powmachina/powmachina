@@ -41,6 +41,14 @@ on:
       artifact:
         type: string
         default: "powm-cuda-windows-x64"
+      # The runner image. The default carries the newest Visual Studio, which the current CUDA
+      # toolkit supports. An older toolkit (the Pascal build on CUDA 12.x) does not know that
+      # compiler and nvcc refuses it, so that call pins a runner whose Visual Studio the toolkit
+      # supports (windows-2022 → VS 2022) rather than passing -allow-unsupported-compiler, which
+      # NVIDIA warns can miscompile — not a thing to do to a kernel that has to stay bit-exact.
+      runner:
+        type: string
+        default: "windows-latest"
 
 permissions:
   contents: read
@@ -57,7 +65,7 @@ env:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ${{ inputs.runner || 'windows-latest' }}
     steps:
       - uses: actions/checkout@v7
 

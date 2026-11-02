@@ -115,6 +115,9 @@ jobs:
       gencode: "-gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_61,code=compute_61"
       output: "powm-cuda-pascal.dll"
       artifact: "powm-cuda-pascal-windows-x64"
+      # CUDA 12.x does not support the Visual Studio on the default runner, so build on the one that
+      # still carries VS 2022 — the compiler this toolkit supports.
+      runner: "windows-2022"
 
   gui:
     needs: version
