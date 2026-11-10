@@ -191,6 +191,28 @@ func TestAsertClockStartsAtTheFirstBlock(t *testing.T) {
 	}
 }
 
+// NetParams.NoRetarget (regtest harness mode) pins every lane to the floor no matter how far
+// ahead of pace the blocks come, so a harness can produce them on demand without the difficulty
+// climbing. ASERT would otherwise make these back-to-back blocks steadily harder.
+func TestNoRetargetPinsDifficultyToTheFloor(t *testing.T) {
+	params := RegTest
+	params.NoRetarget = true
+	g := *RegtestGenesis() // bits = RegtestTargetBits, the floor
+	hc := NewHeaderChain(params, &g, nil)
+	now := g.Time + 30*86400
+	hc.now = func() time.Time { return time.Unix(int64(now), 0) }
+
+	at := uint32(now)
+	for i := 0; i < 20; i++ {
+		grow(t, hc, mh.Lanes[i%2], at) // all at the same instant: as far ahead of pace as it gets
+		for _, lane := range mh.Lanes {
+			if got := nextBits(t, hc, lane); got != RegtestTargetBits {
+				t.Fatalf("block %d, lane %s: bits %08x, expected the floor %08x", i, lane, got, RegtestTargetBits)
+			}
+		}
+	}
+}
+
 // A lane that has not mined at all still follows the clock: if the genesis difficulty was set
 // too high for it, it comes down while the other lane mines.
 func TestLaneWithoutABlockGetsEasierWithTime(t *testing.T) {

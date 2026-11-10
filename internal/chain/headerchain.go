@@ -476,6 +476,10 @@ func (hc *HeaderChain) recentLanesLocked(from *node, count int) []mh.Lane {
 
 // nextBitsLocked computes the expected difficulty for a given lane on top of a given predecessor.
 func (hc *HeaderChain) nextBitsLocked(parent *node, lane mh.Lane) (uint32, error) {
+	if hc.params.NoRetarget {
+		// Regtest harness mode: the difficulty never moves off the floor (NetParams.NoRetarget).
+		return hc.byID[hc.genesis].header.Bits, nil
+	}
 	if hc.params.Active(ForkLaneDifficulty, parent.height+1) {
 		return hc.asertBitsLocked(parent, lane)
 	}

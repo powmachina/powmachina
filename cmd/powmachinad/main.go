@@ -41,6 +41,7 @@ func main() {
 	listenAddr := flag.String("listen", "", "address to listen on (e.g. 127.0.0.1:27696 on regtest; mainnet 7696)")
 	connectAddr := flag.String("connect", "", "address of the peer to sync from")
 	mine := flag.Int("mine", 0, "mine N blocks (regtest only, for development)")
+	fixedDiff := flag.Bool("fixed-difficulty", false, "regtest only: pin every block to the difficulty floor (no retarget) — for propagation/soak harnesses; every node in the cluster must run with it")
 	rpcAddr := flag.String("rpc", "", "address of the RPC server (e.g. 127.0.0.1:27697 on regtest; mainnet 7697); any other than loopback needs POWM_RPC_TOKEN")
 	stratumAddr := flag.String("stratum", "", "stratum server for miners (e.g. 0.0.0.0:27699 on regtest; mainnet 7699)")
 	stratumPay := flag.String("stratum-address", "", "pay every stratum block here (a single-owner farm); otherwise to the address from the miner login")
@@ -113,6 +114,16 @@ func main() {
 		// development shortcut that assembles blocks itself and bypasses stratum.
 		fmt.Fprintln(os.Stderr, "\n-mine is for regtest only; elsewhere use powmachina-miner")
 		os.Exit(2)
+	}
+	if *fixedDiff {
+		// Pins the difficulty to the floor for a regtest harness (NetParams.NoRetarget). It changes
+		// consensus, so it is regtest only and every node in the cluster has to run with it.
+		if params.Magic != chain.RegTest.Magic {
+			fmt.Fprintln(os.Stderr, "\n-fixed-difficulty is for regtest only")
+			os.Exit(2)
+		}
+		params.NoRetarget = true
+		log.Printf("regtest: difficulty pinned to the floor (-fixed-difficulty)")
 	}
 	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork)
 }

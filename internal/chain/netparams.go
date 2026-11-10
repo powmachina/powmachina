@@ -80,6 +80,15 @@ type NetParams struct {
 	// not have to be a key: a placeholder nobody could spend. A network that starts with the fork
 	// on never uses it (DevFeeScriptAt).
 	DevFeeScript []byte
+
+	// NoRetarget pins every block to the difficulty floor (PowLimitBits) and turns the lane
+	// retarget off. It is a regtest-only test convenience: ASERT otherwise makes a lane that mines
+	// ahead of its pace harder, so a harness that produces blocks on demand (generatetoaddress)
+	// slows to minutes per block and its timings stop meaning anything. With this on, every lane
+	// stays trivial for the whole run. It changes consensus, so every node in a regtest cluster
+	// has to run with it — bits are validated by exact match (headerchain.go). Never set outside
+	// regtest. Default off, so no network changes behaviour unless a node asks for it.
+	NoRetarget bool
 }
 
 var (
