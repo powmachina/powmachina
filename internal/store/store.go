@@ -120,12 +120,28 @@ type Options struct {
 	AddrIndex bool
 }
 
+// pebbleCacheBytes is the block cache the store reads lean on. Pebble's default is 8 MiB, which
+// cannot hold the credit tree's inner nodes once the state grows past a few tens of thousands of
+// entries: every CreditNode read then descends into an on-disk SST data block, so a block that
+// settles a couple hundred shares reads a data block per node it touches and a CreditStep at a
+// million entries costs ~130 ms, nearly all of it block reads. A cache large enough to keep the
+// hot nodes resident turns those reads into memory hits. It does not change any consensus value —
+// the credit root is computed from the same bytes either way, only faster.
+const pebbleCacheBytes = 128 << 20
+
+// pebbleOptions are the options every on-disk store opens with.
+func pebbleOptions() *pebble.Options {
+	return &pebble.Options{Cache: pebble.NewCache(pebbleCacheBytes)}
+}
+
 // Open opens or creates the storage in the directory `dir` without the optional indexes.
 func Open(dir string) (*Store, error) { return OpenWith(dir, Options{}) }
 
 // OpenWith opens the storage with the given options.
 func OpenWith(dir string, opt Options) (*Store, error) {
-	db, err := pebble.Open(dir, &pebble.Options{})
+	opts := pebbleOptions()
+	db, err := pebble.Open(dir, opts)
+	opts.Cache.Unref() // the open took its own reference; the cache lives as long as the DB
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
