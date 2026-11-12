@@ -544,3 +544,41 @@ func TestInRangeDoesNotWalkTheRange(t *testing.T) {
 		t.Fatalf("the cap of 3 gave %d", len(got))
 	}
 }
+
+// TestEvictCaughtIsDeterministic checks that when f.caught is full the evicted proof is chosen
+// deterministically — the lowest height, ties broken by the key bytes — so every node drops the same
+// one and none re-admits a different key's weight.
+func TestEvictCaughtIsDeterministic(t *testing.T) {
+	f := NewFinalityState([32]byte{1})
+
+	// Two keys share the lowest height; the one with the smaller bytes must be the victim.
+	keyA := [32]byte{0x01}
+	keyB := [32]byte{0x02}
+	const lowH = uint64(5)
+	f.caught[keyA] = &Equivocation{Key: keyA, Height: lowH}
+	f.caught[keyB] = &Equivocation{Key: keyB, Height: lowH}
+
+	// Fill the rest with strictly higher heights so those two are the only candidates for the lowest.
+	for i := 0; len(f.caught) < MaxCaughtKeys; i++ {
+		k := [32]byte{0xff, byte(i), byte(i >> 8), byte(i >> 16)}
+		if _, dup := f.caught[k]; dup {
+			continue
+		}
+		f.caught[k] = &Equivocation{Key: k, Height: 1000 + uint64(i)}
+	}
+	if len(f.caught) != MaxCaughtKeys {
+		t.Fatalf("setup: %d caught, want %d", len(f.caught), MaxCaughtKeys)
+	}
+
+	f.evictCaughtIfFull()
+
+	if _, ok := f.caught[keyA]; ok {
+		t.Fatal("keyA (lowest height, smallest bytes) should have been evicted")
+	}
+	if _, ok := f.caught[keyB]; !ok {
+		t.Fatal("keyB should have survived")
+	}
+	if len(f.caught) != MaxCaughtKeys-1 {
+		t.Fatalf("after evict: %d caught, want %d", len(f.caught), MaxCaughtKeys-1)
+	}
+}

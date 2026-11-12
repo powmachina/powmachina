@@ -390,17 +390,22 @@ func (f *FinalityState) AddEquivocation(e *Equivocation, q *Quorum) bool {
 	return true
 }
 
-// evictCaughtIfFull drops the lowest-height proof of double signing when f.caught is at MaxCaughtKeys,
-// to make room for a new one. It is called with f.mu held.
+// evictCaughtIfFull drops one proof of double signing when f.caught is at MaxCaughtKeys, to make room
+// for a new one. The victim is chosen deterministically — the lowest height, ties broken by the key
+// bytes — so every node drops the same one: a non-deterministic choice (map iteration order) would
+// re-admit a different key's weight on each node and let them finalize different blocks. The cap is a
+// backstop against unbounded growth, reached only after MaxCaughtKeys distinct double-signers, each
+// paid for with a seat earned by real PoW. Called with f.mu held.
 func (f *FinalityState) evictCaughtIfFull() {
 	if len(f.caught) < MaxCaughtKeys {
 		return
 	}
 	var lowKey [32]byte
 	lowH := ^uint64(0)
+	found := false
 	for k, ev := range f.caught {
-		if ev.Height < lowH {
-			lowH, lowKey = ev.Height, k
+		if !found || ev.Height < lowH || (ev.Height == lowH && string(k[:]) < string(lowKey[:])) {
+			lowH, lowKey, found = ev.Height, k, true
 		}
 	}
 	delete(f.caught, lowKey)
