@@ -103,11 +103,17 @@ func AsertNext(bits uint32, behind int64, powLimit uint32) (uint32, error) {
 // own: the per-lane NetParams.GenesisLaneBits when the network sets one, otherwise the genesis
 // block's own bits. Setting it lets lane C and lane G, whose launch hashrates differ by orders of
 // magnitude, each start near their pace instead of ramping there from one shared genesis difficulty.
+//
+// It is clamped to the floor here. On the parent==genesis path asertBitsLocked returns this seed
+// verbatim, and AddHeader validates a header's bits only by equality with the expected ones, with no
+// independent floor check — so a GenesisLaneBits entry set easier than the floor would otherwise make
+// a lane's first block valid below the PoW floor. Every other path clamps through AsertNext.
 func (hc *HeaderChain) genesisSeedBits(lane mh.Lane) uint32 {
+	seed := hc.byID[hc.genesis].header.Bits
 	if b := hc.params.GenesisLaneBits[lane]; b != 0 {
-		return b
+		seed = b
 	}
-	return hc.byID[hc.genesis].header.Bits
+	return clampBitsToFloor(seed, hc.params.PowLimitBits)
 }
 
 // asertBitsLocked is the target of a lane's next block on top of `parent` under

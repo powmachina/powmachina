@@ -253,6 +253,29 @@ func TestGenesisLaneBitsSeedEachLane(t *testing.T) {
 	}
 }
 
+// TestGenesisSeedBelowFloorIsClamped guards the floor on the parent==genesis path: AddHeader checks a
+// header's bits only by equality with the expected value and never re-checks the floor, so a
+// GenesisLaneBits entry set easier than the floor would otherwise make a lane's first block valid
+// below the PoW floor. genesisSeedBits clamps the seed to the floor.
+func TestGenesisSeedBelowFloorIsClamped(t *testing.T) {
+	floor, err := CompactToBig(RegtestTargetBits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	easier := BigToCompact(new(big.Int).Mul(floor, big.NewInt(2))) // a larger target is easier than the floor
+	params := RegTest
+	params.GenesisLaneBits = [2]uint32{easier, easier}
+	g := *RegtestGenesis()
+	hc := NewHeaderChain(params, &g, nil)
+	hc.now = func() time.Time { return time.Unix(int64(g.Time)+30*86400, 0) }
+
+	for _, lane := range mh.Lanes {
+		if got := nextBits(t, hc, lane); got != RegtestTargetBits {
+			t.Fatalf("lane %s: below-floor seed gave %08x, expected the floor %08x", lane, got, RegtestTargetBits)
+		}
+	}
+}
+
 // A lane that has not mined at all still follows the clock: if the genesis difficulty was set
 // too high for it, it comes down while the other lane mines.
 func TestLaneWithoutABlockGetsEasierWithTime(t *testing.T) {
