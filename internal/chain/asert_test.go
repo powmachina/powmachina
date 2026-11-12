@@ -213,6 +213,46 @@ func TestNoRetargetPinsDifficultyToTheFloor(t *testing.T) {
 	}
 }
 
+// NetParams.GenesisLaneBits seeds each lane's first block from its own target instead of the one
+// genesis difficulty, so a launch can start lane C (CPU) and lane G (GPU) near their very different
+// paces at once. A zero entry falls back to the genesis block's own bits.
+func TestGenesisLaneBitsSeedEachLane(t *testing.T) {
+	const bitsC, bitsG = uint32(0x1e0597a7), uint32(0x1d17dc65) // different per lane, both above the floor
+	params := RegTest
+	params.GenesisLaneBits = [2]uint32{bitsC, bitsG} // [LaneC, LaneG]
+	g := *RegtestGenesis()                           // genesis.Bits is the floor, which the seed overrides
+	hc := NewHeaderChain(params, &g, nil)
+	now := g.Time + 30*86400
+	hc.now = func() time.Time { return time.Unix(int64(now), 0) }
+
+	// Before any block, each lane's first block starts from its own seed, not genesis.Bits.
+	if got := nextBits(t, hc, mh.LaneC); got != bitsC {
+		t.Fatalf("lane C first block: %08x, expected its seed %08x", got, bitsC)
+	}
+	if got := nextBits(t, hc, mh.LaneG); got != bitsG {
+		t.Fatalf("lane G first block: %08x, expected its seed %08x", got, bitsG)
+	}
+
+	// Mine lane C's first block. Lane C now follows its own target; lane G, still unmined, starts
+	// from its own seed nudged by the clock (one lane-time ahead) — proving it seeds from bitsG and
+	// not from genesis.Bits (the floor), which would give a far easier target here.
+	grow(t, hc, mh.LaneC, uint32(now))
+	if want, got := asertNext(t, bitsG, -int64(laneSecs)), nextBits(t, hc, mh.LaneG); got != want {
+		t.Fatalf("lane G still unmined: %08x, expected %08x off its seed", got, want)
+	}
+	if want := asertNext(t, bitsC, -int64(laneSecs)); nextBits(t, hc, mh.LaneC) != want {
+		t.Fatalf("lane C after its first block: %08x, expected %08x off its seed", nextBits(t, hc, mh.LaneC), want)
+	}
+
+	// An unset seed is the old behaviour: the lane starts from the genesis block's own bits.
+	plain := RegtestGenesis()
+	hc2 := NewHeaderChain(RegTest, plain, nil)
+	hc2.now = hc.now
+	if got := nextBits(t, hc2, mh.LaneG); got != plain.Bits {
+		t.Fatalf("unset seed: lane G %08x, expected the genesis bits %08x", got, plain.Bits)
+	}
+}
+
 // A lane that has not mined at all still follows the clock: if the genesis difficulty was set
 // too high for it, it comes down while the other lane mines.
 func TestLaneWithoutABlockGetsEasierWithTime(t *testing.T) {

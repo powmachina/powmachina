@@ -19,6 +19,12 @@ type NetParams struct {
 	Magic [4]byte
 	// PowLimitBits is the lowest allowed difficulty of this network (the floor).
 	PowLimitBits uint32
+	// GenesisLaneBits seeds each lane's first block (indexed by mh.Lane: [LaneC, LaneG]) before the
+	// lane has mined one, in place of the single genesis difficulty. A launch sets it so lane C (CPU)
+	// and lane G (GPU), whose hashrates differ by orders of magnitude, each start near their own pace
+	// instead of ramping there from one shared seed. A zero entry falls back to the genesis block's
+	// own Bits, so a network that leaves it unset is unchanged.
+	GenesisLaneBits [2]uint32
 	// The ports follow one scheme: the base is **7696 = "POWM" on a phone
 	// keypad**, testnet has a 1 in front of it, regtest a 2, and the last digit picks the service —
 	// 6 P2P, 7 RPC, 8 the HTTP block mirror, 9 stratum. Monero uses the same prefix scheme.

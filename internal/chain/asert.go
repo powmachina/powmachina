@@ -99,17 +99,28 @@ func AsertNext(bits uint32, behind int64, powLimit uint32) (uint32, error) {
 	return clampBitsToFloor(BigToCompact(next), powLimit), nil
 }
 
+// genesisSeedBits is the target a lane's first block starts from, before the lane has a block of its
+// own: the per-lane NetParams.GenesisLaneBits when the network sets one, otherwise the genesis
+// block's own bits. Setting it lets lane C and lane G, whose launch hashrates differ by orders of
+// magnitude, each start near their pace instead of ramping there from one shared genesis difficulty.
+func (hc *HeaderChain) genesisSeedBits(lane mh.Lane) uint32 {
+	if b := hc.params.GenesisLaneBits[lane]; b != 0 {
+		return b
+	}
+	return hc.byID[hc.genesis].header.Bits
+}
+
 // asertBitsLocked is the target of a lane's next block on top of `parent` under
 // ForkLaneDifficulty.
 func (hc *HeaderChain) asertBitsLocked(parent *node, lane mh.Lane) (uint32, error) {
 	genesis := hc.byID[hc.genesis]
 	if parent == genesis {
-		return genesis.header.Bits, nil
+		return hc.genesisSeedBits(lane), nil
 	}
 	// The genesis is outside time: it is written long before the first block is mined, so the
 	// network's clock starts at the first block. A lane that has no block yet counts from there
-	// with the genesis difficulty — if that was set too high for it, it comes down by itself.
-	bits, since, relief := genesis.header.Bits, parent.first.header.Time, false
+	// with its genesis seed difficulty — if that was set too high for it, it comes down by itself.
+	bits, since, relief := hc.genesisSeedBits(lane), parent.first.header.Time, false
 	if last := parent.lastOf[lane]; last != nil {
 		bits = last.header.Bits
 		before := hc.byID[last.header.PrevBlock]
