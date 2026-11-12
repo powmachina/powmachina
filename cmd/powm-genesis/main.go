@@ -35,10 +35,9 @@ func main() {
 	log.SetFlags(0)
 
 	var (
-		timeStr   = flag.String("time", "", "launch time, RFC3339 UTC (required, e.g. 2026-12-01T18:00:00Z)")
-		bitsCStr  = flag.String("bits-c", "0x1e0597a7", "lane C (CPU) genesis seed difficulty, compact bits")
-		bitsGStr  = flag.String("bits-g", "0x1d17dc65", "lane G (GPU) genesis seed difficulty, compact bits")
-		floorStr  = flag.String("genesis-bits", "", "the header's own Bits (default: the mainnet floor)")
+		timeStr  = flag.String("time", "", "launch time, RFC3339 UTC (required, e.g. 2026-12-01T18:00:00Z)")
+		bitsCStr = flag.String("bits-c", "0x1e0597a7", "lane C (CPU) genesis seed difficulty, compact bits")
+		bitsGStr = flag.String("bits-g", "0x1d17dc65", "lane G (GPU) genesis seed difficulty, compact bits")
 	)
 	flag.Parse()
 
@@ -54,30 +53,27 @@ func main() {
 		log.Fatalf("-time: %s is out of the uint32 header range", t.UTC())
 	}
 
-	floorBits := chain.MaxTargetBits
-	if *floorStr != "" {
-		floorBits = parseBits(*floorStr, "-genesis-bits")
-	}
 	bitsC := parseBits(*bitsCStr, "-bits-c")
 	bitsG := parseBits(*bitsGStr, "-bits-g")
 
-	// A seed must be at least as hard as the floor, or ASERT would clamp it up on the first block
-	// and the seed would be a lie. The floor is the easiest target (the largest number), so a valid
-	// seed's target is <= the floor's.
-	floorTarget := mustTarget(floorBits, "-genesis-bits")
+	// The genesis header carries the difficulty floor; each lane's real starting difficulty is in
+	// GenesisLaneBits, not here. A seed must be at least as hard as the floor, or ASERT would clamp it
+	// up on the first block and the seed would be a lie. The floor is the easiest target (the largest
+	// number), so a valid seed's target is <= the floor's.
+	floorTarget := mustTarget(chain.MaxTargetBits, "floor")
 	for _, s := range []struct {
 		name string
 		bits uint32
 	}{{"-bits-c", bitsC}, {"-bits-g", bitsG}} {
 		if mustTarget(s.bits, s.name).Cmp(floorTarget) > 0 {
-			log.Fatalf("%s=%#08x is easier than the floor %#08x — it would be clamped to the floor", s.name, s.bits, floorBits)
+			log.Fatalf("%s=%#08x is easier than the floor %#08x — it would be clamped to the floor", s.name, s.bits, chain.MaxTargetBits)
 		}
 	}
 
 	g := &chain.Header{
 		Version: 1,
 		Time:    uint32(t.Unix()),
-		Bits:    floorBits,
+		Bits:    chain.MaxTargetBits,
 		Height:  0,
 		Nonce:   0,
 		Lane:    mh.LaneC,
