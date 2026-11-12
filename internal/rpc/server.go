@@ -243,6 +243,11 @@ func hostIsLocal(host string) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	// A bracketed IPv6 literal with no port (Host: "[::1]") does not split, so strip the brackets
+	// here — net.ParseIP rejects them, and a loopback client is entitled to send that form.
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
 	if host == "localhost" {
 		return true
 	}

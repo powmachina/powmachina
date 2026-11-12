@@ -1180,3 +1180,27 @@ func TestGetShareGeo(t *testing.T) {
 		t.Fatalf("order: %+v", c)
 	}
 }
+
+func TestHostIsLocal(t *testing.T) {
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"", true},
+		{"localhost", true},
+		{"localhost:7697", true},
+		{"127.0.0.1", true},
+		{"127.0.0.1:7697", true},
+		{"::1", true},
+		{"[::1]", true},       // bracketed IPv6 loopback, no port
+		{"[::1]:7697", true},  // bracketed IPv6 loopback with port
+		{"10.0.0.5", true},    // any IP literal reaching the loopback listener is accepted
+		{"evil.example", false},
+		{"[::1", false}, // malformed, not a valid IP
+	}
+	for _, c := range cases {
+		if got := hostIsLocal(c.host); got != c.want {
+			t.Errorf("hostIsLocal(%q) = %v, want %v", c.host, got, c.want)
+		}
+	}
+}
