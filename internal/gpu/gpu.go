@@ -132,9 +132,10 @@ func (p *Plugin) Devices() []DeviceInfo {
 // Device is one card with its own context. The methods are not safe for concurrent use — one goroutine
 // serves each card.
 type Device struct {
-	p     *Plugin
-	ctx   unsafe.Pointer
-	index int
+	p      *Plugin
+	ctx    unsafe.Pointer
+	index  int
+	memory uint64
 }
 
 // Open opens a card.
@@ -144,8 +145,18 @@ func (p *Plugin) Open(index int) (*Device, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("GPU %d: %s", index, C.GoString(&eb[0]))
 	}
-	return &Device{p: p, ctx: ctx, index: index}, nil
+	// The card's VRAM, so the epoch recovery can tell a card too small for a dataset (a restart would
+	// not help) from one that faulted building a dataset it has room for. 0 if it could not be read.
+	var name [128]C.char
+	var mem C.uint64_t
+	var maj, min, sms C.int
+	var peak C.double
+	C.c_info(&p.p, C.int(index), &name[0], 128, &mem, &maj, &min, &sms, &peak)
+	return &Device{p: p, ctx: ctx, index: index, memory: uint64(mem)}, nil
 }
+
+// Memory is the card's VRAM in bytes (0 if it could not be read).
+func (d *Device) Memory() uint64 { return d.memory }
 
 // Close releases a card.
 func (d *Device) Close() {

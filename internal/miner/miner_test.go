@@ -247,6 +247,7 @@ type fakeGPU struct {
 	target [32]byte
 	broken bool
 	index  int
+	memory uint64
 	// failSearch makes every Search return an error — a card hit by a sticky CUDA fault that no
 	// retry in the same process will clear.
 	failSearch bool
@@ -280,6 +281,7 @@ func (g *fakeGPU) Hash(h *[80]byte, n uint64) ([32]byte, error) {
 }
 func (g *fakeGPU) Config() (int, int, uint32) { return 1, 1, 64 }
 func (g *fakeGPU) Index() int                 { return g.index }
+func (g *fakeGPU) Memory() uint64             { return g.memory }
 
 type laneGNode struct{ fakeNode }
 

@@ -36,6 +36,9 @@ type GPU interface {
 	// Index is the card's device ordinal (the nvidia-smi index), for the logs. It is not the
 	// position in the selection — with --gpu-devices 4 the one card is still device 4, not GPU 0.
 	Index() int
+	// Memory is the card's VRAM in bytes (0 if it could not be read). The epoch recovery uses it to
+	// tell a card too small for a dataset from one that faulted building a dataset it has room for.
+	Memory() uint64
 }
 
 // Feed supplies the work and submits the nonces found.
@@ -599,6 +602,12 @@ var gpuEpochRetry = time.Minute
 // lane C mines on and nothing notices. A var so a test can lower it.
 var gpuMaxConsecFail = 30
 
+// gpuMaxEpochFail is how many times a card may fail to build an epoch whose dataset fits its memory
+// before it is given up on. A card merely too small for an epoch sits it out forever instead (a
+// restart would not help); a card that cannot build a dataset it has room for is stuck, and only a
+// supervisor restart brings it back.
+var gpuMaxEpochFail = 3
+
 // gpuGaveUp records that a card has failed gpuMaxConsecFail times in a row and, at the threshold,
 // tells Run to stop the whole miner. It returns true when the caller should give up on the card.
 func (m *Miner) gpuGaveUp(dev, n int, err error) bool {
@@ -623,6 +632,7 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 	var curTighten uint32
 	var nonce uint64
 	var consecFail int // CUDA errors in a row (reset by any successful launch)
+	var epochFail int  // failures to build an epoch that fits the card, in a row (reset by a success)
 	// failed is the epoch the card could not be set up for, and failedAt when.
 	var failed *epochData
 	var failedAt time.Time
@@ -648,16 +658,37 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 				err = verifyGPU(g, t.job, t.epoch.verify)
 			}
 			if err != nil {
-				// The card sits this epoch out, it is not given up on. The epoch comes with the job:
-				// one job for an epoch whose dataset does not fit the card would otherwise switch the
-				// card off until the miner is restarted, with the CPU mining on as if all were well.
-				// Whatever the card has loaded now is not known to be right, so it starts over.
+				// Two reasons SetEpoch can fail, told apart by whether the epoch's dataset fits the
+				// card (its items, plus an eighth for the cache and scratch). If it does not fit, the
+				// card is simply too small for this epoch: it sits the epoch out and comes back for one
+				// it can hold — a restart would not change that — so it is not given up on, the same as
+				// before. If the dataset fits and the build still fails, the card is faulted (the
+				// sticky CUDA state no in-process retry clears), and after gpuMaxEpochFail attempts it
+				// gives up so a supervisor can restart the miner. A card whose memory is unknown (0) is
+				// treated as too small, so an unreadable card is never restart-looped.
+				needBytes := uint64(t.epoch.items) * mh.DagItemBytes
+				if mem := g.Memory(); mem != 0 && needBytes+needBytes/8 <= mem {
+					epochFail++
+					m.opt.Log.Printf("GPU %d: %v — epoch %d fits the card (%d/%d MiB) but would not build; attempt %d of %d",
+						dev, err, t.epoch.epoch, needBytes>>20, mem>>20, epochFail, gpuMaxEpochFail)
+					failed, failedAt, epoch, cur = t.epoch, time.Now(), nil, nil
+					if epochFail >= gpuMaxEpochFail {
+						select {
+						case m.gpuFatal <- fmt.Errorf("GPU %d: epoch %d would not build %d times though its dataset fits the card (last: %v) — lane G is stuck and cannot recover in-process; exiting so a supervisor can restart the miner", dev, t.epoch.epoch, epochFail, err):
+						default:
+						}
+						return
+					}
+					continue
+				}
+				// Too small for this epoch (or its memory is unknown): sit it out, do not give up.
 				m.opt.Log.Printf("GPU %d: %v — the card does not mine epoch %d; it tries again with another epoch or in %v",
 					dev, err, t.epoch.epoch, gpuEpochRetry)
 				failed, failedAt, epoch, cur = t.epoch, time.Now(), nil, nil
 				continue
 			}
 			failed = nil
+			epochFail = 0
 			tpb, blocks, pt := g.Config()
 			m.opt.Log.Printf("GPU %d: epoch %d DAG built and verified against the reference in %v (grid %d×%d, %d per thread)",
 				dev, t.epoch.epoch, time.Since(start).Round(time.Millisecond), blocks, tpb, pt)

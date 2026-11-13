@@ -21,6 +21,7 @@ type pickyGPU struct {
 	tooLarge map[uint64]bool         // the epochs whose dataset does not fit the card
 	failNext int                     // this many of the next attempts fail whatever the epoch
 	attempts int
+	memory   uint64 // the card's VRAM (0 = unknown; a too-small-or-unknown card is not given up on)
 
 	v      *mh.Verifier
 	h      *mh.Hasher
@@ -74,6 +75,7 @@ func (g *pickyGPU) Hash(h *[80]byte, n uint64) ([32]byte, error) {
 }
 func (g *pickyGPU) Config() (int, int, uint32) { return 1, 1, 4 }
 func (g *pickyGPU) Index() int                 { return 0 }
+func (g *pickyGPU) Memory() uint64             { return g.memory }
 
 // laneGMiner is a miner with one card and no feed: the test hands it the jobs itself.
 func laneGMiner(t *testing.T, g GPU, retry time.Duration) (*Miner, *syncBuf) {
@@ -141,5 +143,30 @@ func TestCardTriesTheSameEpochAgainAfterAWhile(t *testing.T) {
 	})
 	if n := g.Attempts(); n != 3 {
 		t.Fatalf("the card was set up after %d attempts, two were to fail", n)
+	}
+}
+
+// A card whose dataset fits its memory but that still cannot build the epoch is not merely too small
+// — it is stuck. After gpuMaxEpochFail attempts it gives up so a supervisor can restart the miner,
+// instead of retrying forever at 0 H/s the way an epoch genuinely too big for the card is left to.
+func TestCardThatFaultsOnAFittingEpochGivesUp(t *testing.T) {
+	oldMax := gpuMaxEpochFail
+	gpuMaxEpochFail = 3
+	t.Cleanup(func() { gpuMaxEpochFail = oldMax })
+
+	g := newPickyGPU()
+	g.failNext = 1 << 30 // never builds, whatever the epoch
+	g.memory = 64 << 20  // 64 MiB — ample for the 8 MiB test dataset, so the failure is a fault, not a fit
+	m, buf := laneGMiner(t, g, time.Millisecond)
+
+	m.setJob(mh.LaneG, &work.Job{Lane: mh.LaneG, Epoch: 0})
+
+	select {
+	case err := <-m.gpuFatal:
+		if !strings.Contains(err.Error(), "stuck") {
+			t.Fatalf("gave up with an unexpected error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the stuck card did not give up after %d attempts\n%s", g.Attempts(), buf.String())
 	}
 }
