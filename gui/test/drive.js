@@ -25,6 +25,10 @@
     await until(() => $("avail").textContent !== "—", "balance");
     ok(/^\d{1,3}(,\d{3})*\.\d{2,8}$/.test($("avail").textContent), "available is a formatted number: " + $("avail").textContent);
     ok(visible("onway") && /unlocks in about/.test($("onway-sub").textContent), "on the way says when: " + $("onway-sub").textContent);
+    // The wait comes from the wallet's blocks_to_maturity, not from a constant in the page: the
+    // reward closest to unlocking has the most confirmations.
+    const next = M.txs.filter((t) => t.category === "immature").sort((a, b) => b.confirmations - a.confirmations)[0];
+    ok($("onway-sub").textContent.includes(dur(next.blocks_to_maturity * 30)), `the wait is ${next.blocks_to_maturity} blocks of 30 s: ` + $("onway-sub").textContent);
     await until(() => document.querySelector("#latest .tag"), "lane tags");
     ok(!!document.querySelector("#latest .tag"), "mining rewards carry a GPU/CPU tag");
     ok(visible("home-mining") && !!document.querySelector("#stream svg polygon"), "the mining stream is drawn");

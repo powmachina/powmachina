@@ -24,8 +24,9 @@ const { invoke } = tauri.core;
 const { listen } = tauri.event;
 
 const COG = 100_000_000n;
-const MATURITY = 100;            // chain.CoinbaseMaturity
-const BLOCK_SECONDS = 120;       // chain.BlockTime
+// chain.BlockTime — only for the "about N minutes" estimate. When a reward unlocks comes from the
+// wallet (maturity_height, blocks_to_maturity), never from a copy of the consensus constant here.
+const BLOCK_SECONDS = 30;
 const POLL_MS = 5000;
 const IDLE_LOCK_MS = 10 * 60 * 1000;
 const HRP = { mainnet: "powm", testnet: "tpowm", regtest: "rpowm" };
@@ -426,10 +427,18 @@ function parseTx(t) {
     address: String(t.address ?? ""), label: String(t.label ?? ""),
     conf: Number(t.confirmations ?? 0), time: Number(t.time ?? 0),
     height: t.blockheight != null ? Number(t.blockheight) : null, hash: t.blockhash ? String(t.blockhash) : "",
+    matAt: t.maturity_height != null ? Number(t.maturity_height) : null,
+    left: t.blocks_to_maturity != null ? Number(t.blocks_to_maturity) : null,
   };
 }
-// A mined reward is spendable once the chain is CoinbaseMaturity blocks past its own block.
-const blocksLeft = (t) => Math.max(1, MATURITY + 1 - t.conf);
+// A mined reward is spendable at maturity_height; the wallet counts the blocks left to it, from the
+// same condition it spends by.
+const blocksLeft = (t) => Math.max(1, t.left ?? 1);
+// How far along the wait is, 0..1 — the wait is maturity_height minus the reward's own block.
+const matured = (t) => {
+  const span = t.matAt != null && t.height != null ? t.matAt - t.height : 0;
+  return span > 0 ? Math.min(1, Math.max(0, 1 - blocksLeft(t) / span)) : 0;
+};
 const waiting = (t) => t.conf === 0 || t.cat === "immature";
 
 // One poll at a time — but a poll that never comes back must not stop all the later ones, so the
@@ -617,7 +626,7 @@ function laneTag(t) {
   return el("span", { class: "tag" }, el("i", { class: lane === "G" ? "sq g" : "sq" }), lane === "G" ? "GPU" : "CPU");
 }
 function segs(t) {
-  const on = Math.min(10, Math.floor((t.conf / (MATURITY + 1)) * 10)), s = el("span", { class: "seg" });
+  const on = Math.min(10, Math.floor(matured(t) * 10)), s = el("span", { class: "seg" });
   for (let i = 0; i < 10; i++) s.append(el("b", { class: i < on ? "on" : "" }));
   return s;
 }
@@ -629,7 +638,10 @@ function stateOf(t) {
 }
 function explain(t) {
   if (t.conf === 0) return "The network has it. It becomes final when the next block includes it — usually within a few minutes.";
-  if (t.cat === "immature") return `You found block ${n0(t.height)}. Freshly mined coins can be spent after ${MATURITY} more blocks — about ${dur(blocksLeft(t) * BLOCK_SECONDS)} to go.`;
+  if (t.cat === "immature") {
+    const n = blocksLeft(t), at = t.matAt != null ? ` at block ${n0(t.matAt)}` : "";
+    return `You found block ${n0(t.height)}. Freshly mined coins can be spent${at} — ${n0(n)} more block${n === 1 ? "" : "s"}, about ${dur(n * BLOCK_SECONDS)} to go.`;
+  }
   if (t.kind === "mined") return `You found block ${n0(t.height)}. This reward is yours to spend.`;
   return t.kind === "sent" ? "This payment is confirmed and cannot be reversed." : "This payment is confirmed and yours to spend.";
 }
@@ -664,7 +676,7 @@ function renderHome() {
     const n = ow.mined.length;
     clear($("ow-text")).append(`${n} mining reward${n === 1 ? " is" : "s are"} unlocking. The next ${fmt(ow.next.cogs)} POWM is yours to spend in about `,
       el("b", null, dur(blocksLeft(ow.next) * BLOCK_SECONDS)), ".");
-    $("ow-bar").style.width = Math.min(100, (ow.next.conf / (MATURITY + 1)) * 100) + "%";
+    $("ow-bar").style.width = matured(ow.next) * 100 + "%";
   }
   renderMining();
   $("home-latest").classList.toggle("hidden", !has);

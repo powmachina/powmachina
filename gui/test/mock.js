@@ -10,10 +10,15 @@
   const hex = (n) => n.toString(16).padStart(64, "0");
   const amt = (c) => (c < 0 ? "-" : "") + (Math.abs(c) / 1e8).toFixed(8);
   if (!flags.has("empty")) {
-    for (let i = 0; i < 46; i++) { const h = M.height - i * 2 - 1; M.txs.push({ txid: hex(h * 7), vout: 0, category: M.height - h + 1 > 100 ? "generate" : "immature", amount: amt((h + 1) * 800000), address: ME, confirmations: M.height - h + 1, time: now() - (M.height - h) * 120, blockheight: h, blockhash: hex(h) }); }
-    for (let i = 0; i < 20; i++) { const h = M.height - 104 - i * 3; M.txs.push({ txid: hex(h * 7), vout: 0, category: "generate", amount: amt((h + 1) * 800000), address: ME, confirmations: M.height - h + 1, time: now() - (M.height - h) * 120, blockheight: h, blockhash: hex(h) }); }
-    M.txs.push({ txid: hex(999001), vout: 1, category: "receive", amount: "40.00000000", address: ME, label: "<img src=x onerror=alert(1)>", confirmations: 48, time: now() - 47 * 120, blockheight: M.height - 47, blockhash: hex(M.height - 47) });
-    M.txs.push({ txid: hex(999002), vout: 0, category: "send", amount: "-25.00000000", fee: "-0.00020000", address: OTHER, confirmations: 13, time: now() - 12 * 120, blockheight: M.height - 12, blockhash: hex(M.height - 12) });
+    // A reward is spendable once the tip is MATURITY blocks past its block (chain.CoinbaseMaturity);
+    // an immature one carries maturity_height and blocks_to_maturity, as wallet-rpc sends them.
+    const MATURITY = 400, BLOCK = 30;
+    const mined = (h, cat) => { const t = { txid: hex(h * 7), vout: 0, category: cat, amount: amt((h + 1) * 800000), address: ME, confirmations: M.height - h + 1, time: now() - (M.height - h) * BLOCK, blockheight: h, blockhash: hex(h) };
+      if (cat === "immature") { t.maturity_height = h + MATURITY; t.blocks_to_maturity = h + MATURITY - M.height; } return t; };
+    for (let i = 0; i < 46; i++) { const h = M.height - i * 2 - 1; M.txs.push(mined(h, M.height >= h + MATURITY ? "generate" : "immature")); }
+    for (let i = 0; i < 20; i++) { const h = M.height - MATURITY - 4 - i * 3; M.txs.push(mined(h, "generate")); }
+    M.txs.push({ txid: hex(999001), vout: 1, category: "receive", amount: "40.00000000", address: ME, label: "<img src=x onerror=alert(1)>", confirmations: 48, time: now() - 47 * 30, blockheight: M.height - 47, blockhash: hex(M.height - 47) });
+    M.txs.push({ txid: hex(999002), vout: 0, category: "send", amount: "-25.00000000", fee: "-0.00020000", address: OTHER, confirmations: 13, time: now() - 12 * 30, blockheight: M.height - 12, blockhash: hex(M.height - 12) });
     M.txs.sort((a, b) => a.time - b.time);
   }
   const bal = () => { let t = 380e8, im = 0; for (const x of M.txs) { const c = Math.round(parseFloat(x.amount) * 1e8); if (x.category === "immature") im += c; else t += c + (x.fee ? Math.round(parseFloat(x.fee) * 1e8) : 0); } return { trusted: flags.has("empty") ? "0.00000000" : amt(t), immature: amt(im), locked: "0.00000000", untrusted_pending: "0.00000000" }; };

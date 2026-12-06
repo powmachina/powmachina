@@ -310,3 +310,51 @@ func TestBatch(t *testing.T) {
 		t.Fatalf("batch: %v %+v", err, out)
 	}
 }
+
+// A fresh coinbase is "immature" with maturity_height = its height + CoinbaseMaturity and
+// blocks_to_maturity counting down to 1, and turns "generate" on the very block that makes it
+// spendable — the same condition the wallet uses to spend it. The GUI reads these fields instead of
+// its own copy of the constant (it had 100 when the chain requires 400).
+func TestImmatureCoinbaseCountsDownToMaturity(t *testing.T) {
+	e := setup(t)
+	addr, _ := e.w.NewAddress("")
+	pk, _ := e.w.DecodeAddress(addr)
+	e.node.Mine(&pk, nil)
+	if _, err := e.w.Sync(e.node); err != nil {
+		t.Fatal(err)
+	}
+	found := e.w.Status().Height
+
+	entry := func() map[string]any {
+		t.Helper()
+		var hist []map[string]any
+		json.Unmarshal(e.ok("listtransactions", "*", 1000), &hist)
+		for _, h := range hist {
+			if h["address"] == addr {
+				return h
+			}
+		}
+		t.Fatal("the new reward is not in the history")
+		return nil
+	}
+	num := func(v any) uint64 { f, _ := v.(float64); return uint64(f) }
+
+	for e.w.Status().Height < found+chain.CoinbaseMaturity-2 {
+		e.mine()
+	}
+	for _, left := range []uint64{2, 1} {
+		h := entry()
+		if h["category"] != "immature" || num(h["maturity_height"]) != found+chain.CoinbaseMaturity ||
+			num(h["blocks_to_maturity"]) != left {
+			t.Fatalf("at height %d (H+%d): %+v", e.w.Status().Height, e.w.Status().Height-found, h)
+		}
+		e.mine()
+	}
+	h := entry()
+	if h["category"] != "generate" || h["maturity_height"] != nil || h["blocks_to_maturity"] != nil {
+		t.Fatalf("at H+%d the reward should be spendable: %+v", e.w.Status().Height-found, h)
+	}
+	if e.w.Status().Height != found+chain.CoinbaseMaturity {
+		t.Fatalf("matured at H+%d, not H+%d", e.w.Status().Height-found, chain.CoinbaseMaturity)
+	}
+}

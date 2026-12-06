@@ -871,6 +871,15 @@ func (s *walletCtx) entries(t wallet.TxView) []map[string]any {
 			m["category"] = "generate"
 		default:
 			m["category"] = "immature"
+			// When it becomes spendable, from the same condition as the category above, so a
+			// client never needs its own copy of the consensus constant (the GUI had one, and it
+			// went stale: 100 blocks when the chain requires 400). An unconfirmed coinbase cannot
+			// happen, so the height is always known here.
+			if t.Height > 0 {
+				at := t.Height + chain.CoinbaseMaturity
+				m["maturity_height"] = at
+				m["blocks_to_maturity"] = at - st.Height
+			}
 		}
 		out = append(out, m)
 	}
