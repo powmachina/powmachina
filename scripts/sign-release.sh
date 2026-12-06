@@ -61,5 +61,13 @@ echo "== uploading the signature"
 gh release upload "$VERSION" SHA256SUMS.minisig --repo "$REPO" --clobber
 
 echo
-echo "signed. Look at the release, then publish it:"
+# The workflow leaves a TODO line where the changes go; a release published with it says nothing
+# about itself. Refuse to say "publish" while it is there.
+if gh release view "$VERSION" --repo "$REPO" --json body --jq .body | grep -q 'TODO before publishing'; then
+	echo "signed, but the notes still have the TODO line — write what changed first:"
+	echo "  gh release edit $VERSION --repo $REPO --notes-file <notes.md>"
+	echo "then publish it:"
+else
+	echo "signed. Look at the release, then publish it:"
+fi
 echo "  gh release edit $VERSION --repo $REPO --draft=false"

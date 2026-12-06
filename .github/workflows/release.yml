@@ -241,18 +241,21 @@ jobs:
           set -eu
           V="${{ needs.version.outputs.version }}"
           # A draft prerelease: nothing is visible until the signature is on and somebody has run it.
+          # The body is written as it should read once published — the draft is not public, so it
+          # does not need to warn anybody, and a warning left in it went out with two releases.
+          # The changes are written by hand on the draft before it is published (see the TODO line).
           # --notes-file keeps the body out of the shell.
+          KEY=$(grep -oE 'RWR[A-Za-z0-9+/]{50,}' scripts/verify-release.sh | head -1)
+          [ -n "$KEY" ] || { echo "no public key in scripts/verify-release.sh" >&2; exit 1; }
           cat > notes.md <<EOF
           PowMachina $V — testnet.
 
-          **Not signed yet.** Run \`scripts/sign-release.sh $V\` on the machine that holds the
-          minisign key, then publish this release. Until the signature is attached, do not hand
-          these files to anybody: the checksum list is only worth what its signature says.
+          TODO before publishing: what changed, in a few lines.
 
-          Verifying (the public key is published at powmachina.com):
+          **Verify before you run anything** (the public key is also published at powmachina.com):
 
           \`\`\`
-          minisign -Vm SHA256SUMS -P <public key>
+          minisign -Vm SHA256SUMS -P $KEY
           sha256sum --ignore-missing -c SHA256SUMS
           \`\`\`
 
@@ -261,7 +264,8 @@ jobs:
           (and \`powm-cuda-pascal.dll\` on Windows): download it, put it beside the miner and run with
           \`--cuda-lib <path-to-the-pascal-plugin>\`.
 
-          Testnet coins have no value.
+          Testnet coins do not move to mainnet, which starts from a new genesis. What each address
+          mines is kept in a snapshot before every testnet reset, so mine to an address you keep.
           EOF
           gh release create "$V" --draft --prerelease --title "PowMachina $V" --notes-file notes.md
           find out -type f -print0 | xargs -0 gh release upload "$V" --clobber
