@@ -39,8 +39,9 @@ var ErrMempoolDumpFormat = errors.New("mempool: the file is not a mempool dump i
 
 // Dump writes the mempool out. It returns the number of transactions written.
 //
-// The order is by the time of acceptance, so that on loading a parent comes before its child —
-// otherwise the child would look like an orphan the first time and the whole chain would be lost.
+// The order is by the time of acceptance, so that on loading a parent usually comes before its
+// child. Load does not rely on it: the time is kept only to the second, and a child that comes
+// first waits for its parent.
 func (m *Mempool) Dump(w io.Writer) (int, error) {
 	m.mu.RLock()
 	list := make([]*MempoolEntry, 0, len(m.entries))
@@ -100,20 +101,65 @@ func (m *Mempool) Load(r io.Reader, utxo CoinView, height uint64, now time.Time)
 
 	cutoff := now.Add(-MempoolExpiry)
 	var loaded, dropped int
+
+	// A child can come before its parent: the dump of an older node sorts by the time of
+	// acceptance, and that is only kept to the second, so a parent and its child from the same
+	// second fall in txid order. A child whose parent has not passed yet waits for it instead of
+	// being dropped, and is tried again the moment the parent is accepted. It waits under one
+	// missing parent at a time; when another one is still missing it moves on to that one. Each
+	// retry is paid for by an accepted parent, so a planted file cannot make this quadratic.
+	type pending struct {
+		tx    *Tx
+		added time.Time
+	}
+	waiting := make(map[[32]byte][]pending)
+	parked := 0
+	accept := func(p pending) {
+		queue := []pending{p}
+		for len(queue) > 0 {
+			p := queue[0]
+			queue = queue[1:]
+			e, err := m.Accept(p.tx, utxo, height)
+			if err != nil {
+				var miss *MissingInputs
+				if errors.As(err, &miss) {
+					parent := miss.Outpoints[0].TxID
+					waiting[parent] = append(waiting[parent], p)
+					parked++
+				} else {
+					dropped++
+				}
+				continue
+			}
+			// The time of acceptance is carried over, otherwise a restart would make the whole
+			// pool young again and expiry would never be reached. A time from the future is
+			// ignored — the file does not get to dictate that.
+			if p.added.Before(now) {
+				m.setAdded(e.TxID, p.added)
+			}
+			loaded++
+			if kids, ok := waiting[e.TxID]; ok {
+				delete(waiting, e.TxID)
+				parked -= len(kids)
+				queue = append(queue, kids...)
+			}
+		}
+	}
+
 	for i := uint32(0); i < count; i++ {
 		var rec [12]byte
 		if _, err := io.ReadFull(r, rec[:]); err != nil {
-			return loaded, dropped, fmt.Errorf("%w: %v", ErrMempoolDumpFormat, err)
+			return loaded, dropped + parked, fmt.Errorf("%w: %v", ErrMempoolDumpFormat, err)
 		}
 		size := binary.LittleEndian.Uint32(rec[8:])
 		// A cap per transaction: without it the header could request a gigabyte of memory.
 		if size == 0 || size > MaxBlockBytes {
-			return loaded, dropped, fmt.Errorf("%w: a transaction reports %d bytes",
+			return loaded, dropped + parked, fmt.Errorf("%w: a transaction reports %d bytes",
 				ErrMempoolDumpFormat, size)
 		}
 		raw := make([]byte, size)
 		if _, err := io.ReadFull(r, raw); err != nil {
-			return loaded, dropped, fmt.Errorf("%w: %v", ErrMempoolDumpFormat, err)
+			return loaded, dropped + parked, fmt.Errorf("%w: %v", ErrMempoolDumpFormat, err)
 		}
 		added := time.Unix(int64(binary.LittleEndian.Uint64(rec[0:])), 0)
 		if added.Before(cutoff) {
@@ -125,20 +171,10 @@ func (m *Mempool) Load(r io.Reader, utxo CoinView, height uint64, now time.Time)
 			dropped++
 			continue
 		}
-		e, err := m.Accept(tx, utxo, height)
-		if err != nil {
-			dropped++
-			continue
-		}
-		// The time of acceptance is carried over, otherwise a restart would make the whole pool
-		// young again and expiry would never be reached. A time from the future is ignored — the
-		// file does not get to dictate that.
-		if added.Before(now) {
-			m.setAdded(e.TxID, added)
-		}
-		loaded++
+		accept(pending{tx: tx, added: added})
 	}
-	return loaded, dropped, nil
+	// Whatever still waits has a parent that is neither in the chain nor in the file.
+	return loaded, dropped + parked, nil
 }
 
 // setAdded overwrites the time of acceptance. Only loading a dump uses it.

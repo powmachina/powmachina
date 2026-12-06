@@ -51,6 +51,83 @@ func TestMempoolDumpLoadRoundTrip(t *testing.T) {
 	}
 }
 
+// A chain of transactions accepted within one second. The dump keeps the time only to the
+// second, so after the first restart they all carry the same time and the next dump puts them in
+// txid order — children before parents. Every one of them has to survive two restarts.
+func TestMempoolDumpLoadChainSameSecond(t *testing.T) {
+	const n = 25
+	m, u, sk, pk, op, coin := poolSetup(t)
+	value := coin.Value
+	ids := make([][32]byte, 0, n)
+	for i := 0; i < n; i++ {
+		value -= 10_000
+		tx := signedSpend(t, sk, op, coin, []TxOut{{Value: value, Script: pk}})
+		if _, err := m.Accept(tx, u, 10); err != nil {
+			t.Fatalf("tx %d: %v", i, err)
+		}
+		id := tx.TxID()
+		ids = append(ids, id)
+		op = Outpoint{TxID: id, Index: 0}
+		coin = Coin{Value: value, Script: pk, Height: 10}
+	}
+	same := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for _, id := range ids {
+		e, _ := m.Get(id)
+		e.Added = same
+	}
+
+	pool := m
+	for restart := 1; restart <= 2; restart++ {
+		var buf bytes.Buffer
+		if _, err := pool.Dump(&buf); err != nil {
+			t.Fatal(err)
+		}
+		fresh := NewMempool(RegTest)
+		loaded, dropped, err := fresh.Load(bytes.NewReader(buf.Bytes()), u, 10, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if loaded != n || dropped != 0 {
+			t.Fatalf("restart %d: %d loaded, %d dropped — expected %d and 0", restart, loaded, dropped, n)
+		}
+		pool = fresh
+	}
+	for i, id := range ids {
+		if _, ok := pool.Get(id); !ok {
+			t.Errorf("tx %d (%x) is missing after two restarts", i, id[:6])
+		}
+	}
+}
+
+// A child whose parent is not in the file nor in the chain is dropped, and counted as dropped.
+func TestMempoolLoadDropsChildWithoutParent(t *testing.T) {
+	m, u, sk, pk, op, coin := poolSetup(t)
+	parent := signedSpend(t, sk, op, coin, []TxOut{{Value: 900_000, Script: pk}})
+	if _, err := m.Accept(parent, u, 10); err != nil {
+		t.Fatal(err)
+	}
+	child := signedSpend(t, sk, Outpoint{TxID: parent.TxID(), Index: 0},
+		Coin{Value: 900_000, Script: pk, Height: 10}, []TxOut{{Value: 800_000, Script: pk}})
+	if _, err := m.Accept(child, u, 10); err != nil {
+		t.Fatal(err)
+	}
+	// Only the child goes into the file.
+	only := NewMempool(RegTest)
+	only.entries[child.TxID()] = &MempoolEntry{Tx: child, TxID: child.TxID(), Added: time.Now()}
+	var buf bytes.Buffer
+	if _, err := only.Dump(&buf); err != nil {
+		t.Fatal(err)
+	}
+	fresh := NewMempool(RegTest)
+	loaded, dropped, err := fresh.Load(bytes.NewReader(buf.Bytes()), u, 10, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded != 0 || dropped != 1 || fresh.Len() != 0 {
+		t.Fatalf("%d loaded, %d dropped, %d in the pool — expected 0, 1, 0", loaded, dropped, fresh.Len())
+	}
+}
+
 // The time of acceptance has to be carried over. If a restart made it young again, a transaction
 // would stay in the pool forever: expiry would be counted from scratch at every restart.
 func TestMempoolLoadKeepsAddedTime(t *testing.T) {
