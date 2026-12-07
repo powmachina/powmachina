@@ -75,10 +75,12 @@ if [[ " $TARGETS " == *" linux "* ]]; then
     echo "bin/libpowm-hip.so"
 fi
 
-# 3. Windows: posix threads for std::call_once, everything static → one DLL, no runtime DLLs.
+# 3. Windows: posix threads for std::call_once, everything static → one DLL, no runtime DLLs. No link
+#    timestamp in the PE header, so the DLL comes out byte for byte the same here and in CI.
 if [[ " $TARGETS " == *" windows "* ]]; then
     docker run --rm -u "$U" -v "$PWD:/w" -w /w powm-hip-host:bookworm \
         x86_64-w64-mingw32-g++-posix $CXXFLAGS -shared -static -static-libgcc -static-libstdc++ \
+        -Wl,--no-insert-timestamp \
         -o bin/powm-hip.dll hip/powm_hip.cpp
     echo "bin/powm-hip.dll"
 fi
