@@ -132,31 +132,52 @@ else
 fi
 
 # The Windows plugin the same way: from the cuda-windows workflow artifact, verified on a card first.
-# With it the all-in-one miner archive is made — the one file a Windows user unpacks and runs.
+# With it the all-in-one miner archive is made — the one file a Windows user unpacks and runs. The AMD
+# plugin (hip/build.sh, the hip-plugin job) goes in beside it when it is there; the miner tries NVIDIA
+# first, then AMD.
 if [ -f "$ROOT/machinahash-cuda/bin/powm-cuda.dll" ]; then
 	cp "$ROOT/machinahash-cuda/bin/powm-cuda.dll" "$OUT/windows-amd64/"
+	files=(README.txt powm-cuda.dll powmachina-miner.exe)
+	if [ -f "$ROOT/machinahash-cuda/bin/powm-hip.dll" ]; then
+		cp "$ROOT/machinahash-cuda/bin/powm-hip.dll" "$OUT/windows-amd64/"
+		files=(README.txt powm-cuda.dll powm-hip.dll powmachina-miner.exe)
+	else
+		echo "⚠ powm-hip.dll is missing — the Windows miner archive will have no AMD plugin (run machinahash-cuda/hip/build.sh)" >&2
+	fi
 	pack=$(mktemp -d)
-	cp "$OUT/windows-amd64/powmachina-miner.exe" "$OUT/windows-amd64/powm-cuda.dll" "$pack/"
+	for f in "${files[@]}"; do
+		[ "$f" = README.txt ] || cp "$OUT/windows-amd64/$f" "$pack/"
+	done
 	cp "$ROOT/scripts/miner-windows-README.txt" "$pack/README.txt"
 	# -X and a fixed mtime: the archive must not change just because it was packed at another time.
 	find "$pack" -type f -exec touch -d "$(git -C "$ROOT" show -s --format=%cI HEAD)" {} +
-	( cd "$pack" && zip -q -X "$OUT/windows-amd64/powmachina-miner-windows-x64-$VERSION.zip" README.txt powm-cuda.dll powmachina-miner.exe )
+	( cd "$pack" && zip -q -X "$OUT/windows-amd64/powmachina-miner-windows-x64-$VERSION.zip" "${files[@]}" )
 	rm -rf "$pack"
 else
 	echo "⚠ powm-cuda.dll is missing — the Windows miner will mine lane C only (download the cuda-windows artifact)" >&2
 fi
 
-# The same all-in-one archive for Linux. Two files and a README: what somebody who wants to mine
-# downloads, instead of picking the miner and the plugin out of a directory of six binaries.
+# The same all-in-one archive for Linux. The miner, its GPU plugins and a README: what somebody who
+# wants to mine downloads, instead of picking the miner and the plugins out of a directory of binaries.
+if [ -f "$ROOT/machinahash-cuda/bin/libpowm-hip.so" ]; then
+	cp "$ROOT/machinahash-cuda/bin/libpowm-hip.so" "$OUT/linux-amd64/"
+else
+	echo "⚠ libpowm-hip.so is missing — the Linux miner archive will have no AMD plugin (run machinahash-cuda/hip/build.sh)" >&2
+fi
 if [ -f "$OUT/linux-amd64/libpowm-cuda.so" ]; then
+	files=(README.txt libpowm-cuda.so powmachina-miner)
+	[ -f "$OUT/linux-amd64/libpowm-hip.so" ] && files=(README.txt libpowm-cuda.so libpowm-hip.so powmachina-miner)
 	pack=$(mktemp -d)
-	cp "$OUT/linux-amd64/powmachina-miner" "$OUT/linux-amd64/libpowm-cuda.so" "$pack/"
+	for f in "${files[@]}"; do
+		[ "$f" = README.txt ] || cp "$OUT/linux-amd64/$f" "$pack/"
+	done
 	cp "$ROOT/scripts/miner-linux-README.txt" "$pack/README.txt"
 	chmod 0755 "$pack/powmachina-miner"
 	# A fixed mtime and a sorted file list: the archive must not change just because it was packed
 	# at another time or on another filesystem.
 	touch -d "$(git -C "$ROOT" show -s --format=%cI HEAD)" "$pack"/*
-	tar --sort=name --owner=0 --group=0 --numeric-owner --format=gnu 		-czf "$OUT/linux-amd64/powmachina-miner-linux-x64-$VERSION.tar.gz" 		-C "$pack" README.txt libpowm-cuda.so powmachina-miner
+	tar --sort=name --owner=0 --group=0 --numeric-owner --format=gnu \
+		-czf "$OUT/linux-amd64/powmachina-miner-linux-x64-$VERSION.tar.gz" -C "$pack" "${files[@]}"
 	rm -rf "$pack"
 fi
 
