@@ -49,6 +49,12 @@ type Node struct {
 	// when the block being applied started (under applyMu).
 	stats      netStats
 	applyStart time.Time
+
+	// applyLogAt, applyLogged: when the last "applied … bodies" line went out and how many bodies it
+	// has not reported yet (under applyMu) — catching up, the line is written at most every 10 s.
+	applyLogAt  time.Time
+	applyLogged int
+
 	noAttest   bool // the node keeps its key in its blocks but does not sign (tests)
 	seatMu     sync.Mutex
 	seats      map[[32]byte]chain.Seat    // block id → its seat (guarded by seatMu)

@@ -586,8 +586,16 @@ func (n *Node) ApplyReadyBodies() error {
 			},
 		})
 		if applied > 0 {
+			// A batch is often a single block, so catching up on a long history wrote one line
+			// per block. Behind the headers the line goes out at most every 10 s with everything
+			// applied since the last one; at the tip each block still gets its own.
 			tip, _ := n.store.Tip()
-			log.Printf("applied %d bodies, the UTXO set is at height %d (%d outputs)", applied, tip.Height, n.coinCount())
+			n.applyLogged += applied
+			if tip.Height >= headerTip || time.Since(n.applyLogAt) >= 10*time.Second {
+				log.Printf("applied %d bodies, the UTXO set is at height %d of %d (%d outputs)",
+					n.applyLogged, tip.Height, headerTip, n.coinCount())
+				n.applyLogged, n.applyLogAt = 0, time.Now()
+			}
 		}
 		if err == nil {
 			return nil
