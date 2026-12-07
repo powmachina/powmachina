@@ -37,7 +37,8 @@ MH_MAINNET=1 go run ./cmd/mh-dumpdag <dir> # mainnet: the cache + spot checks
 
 ## The miner's plugin
 
-`plugin/powm_cuda.cu` → `bin/libpowm-cuda.so` (`plugin/build.sh`) — the miner loads it through
+`plugin/powm_cuda.cu` → `bin/libpowm-cuda.so` (`plugin/build.sh`; in a container by default,
+`NO_DOCKER=1 plugin/build.sh` uses a local CUDA 13 nvcc with the same flags) — the miner loads it through
 dlopen. The search kernel is `src/mh1_fast.cuh`: a warp loads the DAG items together (16 threads ×
 16 B = one coalesced 256 B read), and the BLAKE3 inputs are assembled word by word in registers.
 `test_lanes` with `-DMH_FAST` verifies 500/500 vectors on this path too.
