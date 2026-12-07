@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PowMachina — builds the node and the tools into bin/.
+# PowMachina — builds the node, the miner, the wallets and the tools into bin/.
 #
 # It does what `make` does, only without `make` — on minimal systems and on Windows (git-bash)
 # you often do not have it.
@@ -22,10 +22,20 @@ need() {
 need go "install Go 1.27+: https://go.dev/dl  (or use 'docker build .')"
 need cc "a C compiler is missing — RandomX is C++ (apt install build-essential)"
 
-echo "[1/2] node…"
-go build -o bin/powmachinad ./cmd/powmachinad
+# The version stamped into the node and the miner: a source build of a release tag reports that tag,
+# so the stratum update notice works for it too. VERSION=… overrides it.
+VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
+LDFLAGS="-X main.version=$VERSION"
 
-echo "[2/2] tools…"
+echo "[1/3] node ($VERSION)…"
+go build -ldflags "$LDFLAGS" -o bin/powmachinad ./cmd/powmachinad
+
+echo "[2/3] miner and wallets…"
+for t in powmachina-miner powmachina-wallet-cli powmachina-wallet-rpc; do
+    go build -ldflags "$LDFLAGS" -o "bin/$t" "./cmd/$t"
+done
+
+echo "[3/3] tools…"
 for t in mh-bench mh-vectors mh-dumpdag mh-refvals; do
     go build -o "bin/$t" "./cmd/$t"
 done

@@ -9,18 +9,29 @@ SHELL := /bin/bash
 BIN   := bin
 GO    := go
 TOOLS := mh-bench mh-vectors mh-dumpdag mh-refvals
+APPS  := powmachina-miner powmachina-wallet-cli powmachina-wallet-rpc
+# The version stamped into the node and the miner. A source build of a release tag reports that tag, so
+# the stratum update notice works for it too; `make VERSION=…` overrides it.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -X main.version=$(VERSION)
 
-.PHONY: all build node tools test conformance fuzz check fmt clean docker help
+.PHONY: all build node apps tools test conformance fuzz check fmt clean docker help
 
 all: build
 
-## build: builds the node and the tools into bin/
-build: node tools
+## build: builds the node, the miner, the wallets and the tools into bin/
+build: node apps tools
 
 ## node: the powmachinad daemon
 node: | $(BIN)
-	$(GO) build -o $(BIN)/powmachinad ./cmd/powmachinad
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN)/powmachinad ./cmd/powmachinad
 	@echo "→ $(BIN)/powmachinad"
+
+## apps: powmachina-miner, powmachina-wallet-cli, powmachina-wallet-rpc
+apps: | $(BIN)
+	@for t in $(APPS); do \
+		$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN)/$$t ./cmd/$$t && echo "→ $(BIN)/$$t"; \
+	done
 
 ## tools: mh-bench (calibration), mh-vectors, mh-dumpdag, mh-refvals
 tools: | $(BIN)
