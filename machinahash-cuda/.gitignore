@@ -1,2 +1,4 @@
 bin/
 fixtures/
+hip/obj/
+hip/kernels_blob.h

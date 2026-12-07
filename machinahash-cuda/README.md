@@ -48,6 +48,30 @@ dlopen. The search kernel is `src/mh1_fast.cuh`: a warp loads the DAG items toge
 | RTX 3090 | 380 kH/s (43 %) | **847 kH/s (95 % of the ceiling)** |
 | RTX PRO 6000 | 1.08 MH/s | **1.79 MH/s** |
 
+## AMD (HIP, 2026-12-07)
+
+The same kernels run on AMD RDNA cards (wave32: RX 5000–9000 and the RDNA APUs). There is no AMD
+copy of the algorithm: `hip/kernels.hip` only includes `src/`, and the few spellings that differ
+between nvcc and hipcc are in `src/compat.cuh`. The search kernels (`src/search.cuh`) are shared by
+both plugins.
+
+`hip/build.sh` → `bin/libpowm-hip.so` and `bin/powm-hip.dll`, all in containers (ROCm pinned):
+hipcc compiles one code object for every RDNA target, the host (`hip/powm_hip.cpp`) is plain C++
+that loads the AMD runtime at run time (`amdhip64_6/7.dll` from the driver, `libamdhip64` from ROCm)
+and puts the code object on the card. The interface is the CUDA plugin's (`plugin/powm_cuda.h`); the
+miner tries `powm-cuda` first, then `powm-hip`.
+
+Verify on a card before mining with it — the same test works for both plugins:
+
+```
+POWM_GPU_TEST_LIB=/abs/path/libpowm-hip.so go test ./internal/gpu -run Plugin -v
+```
+
+It checks the 500 vectors through `pmc_hash`, every nonce `pmc_search` reports against
+`internal/mh`, and a real ~1 GiB epoch against the light verifier. On Windows the same tests run
+from a cross-compiled `go test -c` binary. First result: RX 6800 (gfx1030), 500/500, 528 kH/s with
+the official miner (2026-12-07).
+
 ## Measured
 
 **500 of 500 lane G vectors match bit-exact on both cards** (sm_86 and sm_120).
