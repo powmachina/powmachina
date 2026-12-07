@@ -455,7 +455,7 @@ func (m *Miner) setJob(id mh.Lane, j *work.Job) {
 		m.opt.Log.Printf("lane C: RandomX ready in %v (large pages: %v), %d threads",
 			time.Since(start).Round(time.Millisecond), rx.UsesLargePages(), m.opt.Threads)
 		if m.opt.LargePages && !rx.UsesLargePages() && !m.opt.Light {
-			m.opt.Log.Printf("lane C: tip — large pages make RandomX up to 2× faster: sudo sysctl -w vm.nr_hugepages=%d", 1280+64*m.opt.Threads)
+			m.opt.Log.Printf("lane C: tip — large pages make RandomX up to 2× faster: %s", hugepagesTip(1280+64*m.opt.Threads))
 		}
 		l.job.Store(t)
 		m.startWorkers()
