@@ -65,40 +65,38 @@ import (
 // ABI is the version of the plugin interface the miner can speak.
 const ABI = 1
 
-// LibName is the plugin's file name.
-const LibName = "libpowm-cuda.so"
+// LibNames are the plugins' file names, in the order Load tries them: NVIDIA (CUDA), then AMD (HIP).
+var LibNames = []string{"libpowm-cuda.so", "libpowm-hip.so"}
 
 // Plugin is a loaded GPU plugin.
 type Plugin struct {
 	p C.pmc_t
+	// Path is the file it was loaded from.
+	Path string
 }
 
-// Load loads the plugin. An empty path means next to the miner binary, then the system paths (dlopen).
-func Load(path string) (*Plugin, error) {
-	candidates := []string{path}
-	if path == "" {
-		candidates = nil
-		if exe, err := os.Executable(); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), LibName))
-		}
-		candidates = append(candidates, LibName)
+// candidates are the paths to try for one plugin name: next to the miner binary, then the system paths (dlopen).
+func candidates(name string) []string {
+	var out []string
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, filepath.Join(filepath.Dir(exe), name))
 	}
-	var lastErr error
-	for _, c := range candidates {
-		pl := &Plugin{}
-		cs := C.CString(c)
-		msg := C.pmc_load(&pl.p, cs)
-		C.free(unsafe.Pointer(cs))
-		if msg != nil {
-			lastErr = fmt.Errorf("%s: %s", c, C.GoString(msg))
-			continue
-		}
-		if v := int(C.c_abi(&pl.p)); v != ABI {
-			return nil, fmt.Errorf("%s has interface v%d, the miner expects v%d — use the plugin from the same release", c, v, ABI)
-		}
-		return pl, nil
+	return append(out, name)
+}
+
+// loadOne loads the plugin from exactly this path.
+func loadOne(c string) (*Plugin, error) {
+	pl := &Plugin{Path: c}
+	cs := C.CString(c)
+	msg := C.pmc_load(&pl.p, cs)
+	C.free(unsafe.Pointer(cs))
+	if msg != nil {
+		return nil, fmt.Errorf("%s: %s", c, C.GoString(msg))
 	}
-	return nil, lastErr
+	if v := int(C.c_abi(&pl.p)); v != ABI {
+		return nil, fmt.Errorf("%s has interface v%d, the miner expects v%d — use the plugin from the same release", c, v, ABI)
+	}
+	return pl, nil
 }
 
 // DeviceInfo describes a card.

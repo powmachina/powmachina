@@ -1,14 +1,19 @@
 PowMachina miner for Linux (x86-64)
 ===================================
 
-Two files, kept in the same directory:
+Three files, kept in the same directory:
 
   powmachina-miner      the miner
-  libpowm-cuda.so       the GPU plugin (NVIDIA)
+  libpowm-cuda.so       the GPU plugin for NVIDIA
+  libpowm-hip.so        the GPU plugin for AMD
 
-The miner mines lane C on the CPU and lane G on every NVIDIA card it finds, both at once.
-No CUDA install is needed, only an NVIDIA driver 580 or newer. Without a card, or without the
-plugin next to the miner, it mines on the CPU only.
+The miner mines lane C on the CPU and lane G on the GPUs it finds, both at once. It looks for
+NVIDIA cards first and AMD cards next, and mines on whichever it finds (on a machine with both,
+pass --cuda-lib ./libpowm-hip.so to use the AMD ones). Without a card it mines on the CPU only.
+
+NVIDIA: no CUDA install is needed, only a driver 580 or newer.
+AMD: Radeon RX 5000, 6000, 7000 and 9000 series (RDNA) with ROCm 6 or 7 installed (the plugin
+loads libamdhip64 from it). Older Vega/Polaris cards are not supported.
 
 Quick start
 -----------

@@ -615,7 +615,7 @@ func (m *Miner) gpuGaveUp(dev, n int, err error) bool {
 		return false
 	}
 	select {
-	case m.gpuFatal <- fmt.Errorf("GPU %d: %d CUDA failures in a row (last: %v) — lane G is stuck and cannot recover in-process; exiting so a supervisor can restart the miner", dev, n, err):
+	case m.gpuFatal <- fmt.Errorf("GPU %d: %d GPU failures in a row (last: %v) — lane G is stuck and cannot recover in-process; exiting so a supervisor can restart the miner", dev, n, err):
 	default:
 	}
 	return true

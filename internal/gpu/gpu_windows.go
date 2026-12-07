@@ -67,46 +67,43 @@ import (
 // ABI is the version of the plugin interface the miner can speak.
 const ABI = 1
 
-// LibName is the plugin's file name.
-const LibName = "powm-cuda.dll"
+// LibNames are the plugins' file names, in the order Load tries them: NVIDIA (CUDA), then AMD (HIP).
+var LibNames = []string{"powm-cuda.dll", "powm-hip.dll"}
 
 // Plugin is a loaded GPU plugin.
 type Plugin struct {
 	p C.pmc_t
+	// Path is the file it was loaded from.
+	Path string
 }
 
-// Load loads the plugin. An empty path means next to the miner binary, then the bare name, so that the
+// candidates are the paths to try for one plugin name: next to the miner binary, then the bare name, so that the
 // normal DLL search path applies. The current working directory is deliberately not a candidate.
-func Load(path string) (*Plugin, error) {
-	candidates := []string{path}
-	if path == "" {
-		candidates = nil
-		if exe, err := os.Executable(); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), LibName))
-		}
-		candidates = append(candidates, LibName)
+func candidates(name string) []string {
+	var out []string
+	if exe, err := os.Executable(); err == nil {
+		out = append(out, filepath.Join(filepath.Dir(exe), name))
 	}
-	var lastErr error
-	for _, c := range candidates {
-		pl := &Plugin{}
-		cs := C.CString(c)
-		var code C.ulong
-		msg := C.pmc_load(&pl.p, cs, &code)
-		C.free(unsafe.Pointer(cs))
-		if msg != nil {
-			if code != 0 {
-				lastErr = fmt.Errorf("%s: %s, error %d", c, C.GoString(msg), uint32(code))
-			} else {
-				lastErr = fmt.Errorf("%s: %s", c, C.GoString(msg))
-			}
-			continue
+	return append(out, name)
+}
+
+// loadOne loads the plugin from exactly this path.
+func loadOne(c string) (*Plugin, error) {
+	pl := &Plugin{Path: c}
+	cs := C.CString(c)
+	var code C.ulong
+	msg := C.pmc_load(&pl.p, cs, &code)
+	C.free(unsafe.Pointer(cs))
+	if msg != nil {
+		if code != 0 {
+			return nil, fmt.Errorf("%s: %s, error %d", c, C.GoString(msg), uint32(code))
 		}
-		if v := int(C.c_abi(&pl.p)); v != ABI {
-			return nil, fmt.Errorf("%s has interface v%d, the miner expects v%d — use the plugin from the same release", c, v, ABI)
-		}
-		return pl, nil
+		return nil, fmt.Errorf("%s: %s", c, C.GoString(msg))
 	}
-	return nil, lastErr
+	if v := int(C.c_abi(&pl.p)); v != ABI {
+		return nil, fmt.Errorf("%s has interface v%d, the miner expects v%d — use the plugin from the same release", c, v, ABI)
+	}
+	return pl, nil
 }
 
 // DeviceInfo describes a card.

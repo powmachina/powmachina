@@ -1,5 +1,5 @@
 // powmachina-miner — the PowMachina miner: lane C on the CPU (RandomX v2) and lane G on the
-// GPU (the CUDA plugin next to the binary) at the same time. Solo against your own node (RPC),
+// GPU (the CUDA or HIP plugin next to the binary) at the same time. Solo against your own node (RPC),
 // or over stratum to a node with a stratum port or to a pool.
 //
 //	POWM_RPC_TOKEN=… powmachina-miner --address powm1… [--node 127.0.0.1:7697]
@@ -43,9 +43,9 @@ func main() {
 	threads := flag.Int("threads", miner.DefaultThreads(), "CPU threads for lane C (default: cores, capped at L3 cache / 2 MiB)")
 	noAff := flag.Bool("no-affinity", false, "do not pin CPU threads to cores")
 	cpu := flag.Bool("cpu", true, "mine lane C on the CPU")
-	gpuFlag := flag.String("gpu", "auto", "mine lane G on GPUs: auto (if the CUDA plugin and a card are present), on, off")
+	gpuFlag := flag.String("gpu", "auto", "mine lane G on GPUs: auto (if a GPU plugin and a card are present), on, off")
 	gpuDevs := flag.String("gpu-devices", "", "GPU indexes to use, e.g. 0,2 (default: all)")
-	cudaLib := flag.String("cuda-lib", "", "path to the GPU plugin, libpowm-cuda.so or powm-cuda.dll (default: next to the miner)")
+	cudaLib := flag.String("cuda-lib", "", "path to the GPU plugin: powm-cuda (NVIDIA) or powm-hip (AMD), .so or .dll (default: next to the miner, NVIDIA first)")
 	gpuDuty := flag.Int("gpu-duty", 100, "share of GPU time to use, in percent (20 = mine a fifth of the time, leave the rest to other work)")
 	testnet := flag.Bool("testnet", false, "testnet")
 	regtest := flag.Bool("regtest", false, "regtest")
@@ -180,8 +180,8 @@ func report(m *miner.Miner, logger *log.Logger, quit <-chan struct{}, cpu bool, 
 	}
 }
 
-// openGPUs loads the CUDA plugin and opens the cards. Without the plugin or a card only the CPU
-// mines (with --gpu=on that is an error).
+// openGPUs loads the GPU plugin (NVIDIA or AMD) and opens the cards. Without a plugin or a card only
+// the CPU mines (with --gpu=on that is an error).
 func openGPUs(mode, devs, lib string, logger *log.Logger) ([]miner.GPU, []string) {
 	if mode == "off" {
 		return nil, nil
@@ -191,15 +191,15 @@ func openGPUs(mode, devs, lib string, logger *log.Logger) ([]miner.GPU, []string
 		if mode == "on" {
 			die(logger, "GPU: %v", err)
 		}
-		logger.Printf("GPU: CUDA plugin not found (%s) — CPU only", gpu.LibName)
+		logger.Printf("GPU: no GPU plugin found (%s) — CPU only", strings.Join(gpu.LibNames, ", "))
 		return nil, nil
 	}
 	all := pl.Devices()
 	if len(all) == 0 {
 		if mode == "on" {
-			die(logger, "GPU: no NVIDIA card found")
+			die(logger, "GPU: no supported card found (NVIDIA, or AMD RDNA)")
 		}
-		logger.Printf("GPU: no NVIDIA card — CPU only")
+		logger.Printf("GPU: no supported card (NVIDIA, or AMD RDNA) — CPU only")
 		return nil, nil
 	}
 	want := map[int]bool{}
@@ -223,8 +223,7 @@ func openGPUs(mode, devs, lib string, logger *log.Logger) ([]miner.GPU, []string
 			logger.Printf("GPU %d: %v", d.Index, err)
 			continue
 		}
-		logger.Printf("GPU %d: %s, %.0f GB, sm_%s, %d SM, memory %.0f GB/s",
-			d.Index, d.Name, float64(d.Memory)/1e9, strings.ReplaceAll(d.SM, ".", ""), d.SMCount, d.PeakGBps)
+		logger.Printf("GPU %d: %s", d.Index, pl.Describe(d))
 		out = append(out, dev)
 		names = append(names, d.Name)
 	}

@@ -447,7 +447,7 @@ func probe() wizardEnv {
 		env.GPUs = append(env.GPUs, fmt.Sprintf("%s, %.0f GB", d.Name, float64(d.Memory)/1e9))
 	}
 	if len(env.GPUs) == 0 {
-		env.GPUNote = "no NVIDIA card was found"
+		env.GPUNote = "no supported GPU was found (NVIDIA, or AMD RDNA)"
 	}
 	return env
 }

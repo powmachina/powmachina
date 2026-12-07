@@ -1,14 +1,19 @@
 PowMachina miner for Windows (x64)
 ==================================
 
-Two files, kept in the same folder:
+Three files, kept in the same folder:
 
   powmachina-miner.exe   the miner
-  powm-cuda.dll          the GPU plugin (NVIDIA)
+  powm-cuda.dll          the GPU plugin for NVIDIA
+  powm-hip.dll           the GPU plugin for AMD
 
-The miner mines lane C on the CPU and lane G on every NVIDIA card it finds, both at once.
-No CUDA install is needed, only an NVIDIA driver 580 or newer. Without a card, or without the
-DLL next to the miner, it mines on the CPU only.
+The miner mines lane C on the CPU and lane G on the GPUs it finds, both at once. It looks for
+NVIDIA cards first and AMD cards next, and mines on whichever it finds (on a machine with both,
+pass --cuda-lib powm-hip.dll to use the AMD ones). Without a card it mines on the CPU only.
+
+NVIDIA: no CUDA install is needed, only a driver 580 or newer.
+AMD: Radeon RX 5000, 6000, 7000 and 9000 series (RDNA); the plugin uses the HIP runtime that the
+AMD Adrenalin driver installs, no HIP SDK is needed. Older Vega/Polaris cards are not supported.
 
 Quick start
 -----------
@@ -56,4 +61,5 @@ Control, where it is on, blocks them outright. The release is signed with minisi
 verify SHA256SUMS against the public key published at powmachina.com before you run anything.
 
 "powm-cuda.dll: LoadLibrary failed, error 126" means the DLL or the NVIDIA driver is missing;
-"error 193" means the DLL is not a 64-bit one.
+"error 193" means the DLL is not a 64-bit one. "no supported card" on an AMD machine usually means
+the AMD driver is too old to have the HIP runtime (amdhip64_6.dll in C:\Windows\System32).
