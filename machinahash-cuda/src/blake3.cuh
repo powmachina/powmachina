@@ -7,6 +7,8 @@
 // would be worse than a crash.
 #pragma once
 #include <assert.h>
+
+#include "compat.cuh"
 #include <stdint.h>
 
 #define B3_CHUNK_START 1u

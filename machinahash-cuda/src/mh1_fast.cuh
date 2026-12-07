@@ -146,7 +146,7 @@ __device__ __forceinline__ void b_core(const uint32_t seed[8], const uint32_t *d
 #pragma unroll
                 for (int it = 0; it < 8; it++) {
                     uint32_t owner = (uint32_t)(ph * 8 + it) * 2u + half;
-                    uint32_t oidx = __shfl_sync(0xffffffffu, idx, owner);
+                    uint32_t oidx = MH_SHFL(idx, owner);
                     v[it] = __ldg((const uint4 *)(dag + (size_t)oidx * DAG_ITEM_WORDS) + part);
                 }
 #pragma unroll

@@ -7,6 +7,8 @@
 #pragma once
 #include <stdint.h>
 
+#include "compat.cuh"
+
 
 #define DAG_ITEM_BYTES 256
 #define DAG_ITEM_WORDS 64

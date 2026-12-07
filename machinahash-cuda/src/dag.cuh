@@ -72,7 +72,7 @@ __device__ __forceinline__ void mh_dag_item(uint32_t idx, const uint32_t *cache,
 }
 
 // One thread = one dataset item.
-__global__ void k_dag_build(const uint32_t *cache, uint32_t cache_items, uint32_t *dataset,
+MH_KERNEL void k_dag_build(const uint32_t *cache, uint32_t cache_items, uint32_t *dataset,
                             uint32_t dataset_items) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dataset_items) return;
