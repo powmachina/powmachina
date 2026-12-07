@@ -65,7 +65,7 @@ func TestReconcileUTXOToIndexAfterReorgCrash(t *testing.T) {
 	branchA = append(branchA, blkOn(branchA[0].Header.ID(), 4, 0xaa))
 
 	cases := []struct {
-		name   string
+		name    string
 		branchB func() []*chain.Block // the new active branch, by its SetActiveBranch entries
 	}{
 		{
