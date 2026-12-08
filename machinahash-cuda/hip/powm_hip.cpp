@@ -182,7 +182,7 @@ void autotune(Ctx *c) {
     a->hipMemcpy(c->target, zero, 32, hipMemcpyHostToDevice);
     a->hipMemcpy(c->header, hdr, 80, hipMemcpyHostToDevice);
     PmhGrid g = pmh_autotune(
-        cu,
+        c->dev, cu,
         [&](int tpb, int blocks, uint32_t pt) {
             a->hipMemsetAsync(c->count, 0, 4, c->stream);
             if (launch_search(c, 1ull << 40, tpb, blocks, pt) != hipSuccess) return false;

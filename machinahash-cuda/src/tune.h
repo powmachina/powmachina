@@ -2,8 +2,9 @@
 // HIP plugin (hip/powm_hip.cpp), so that both pick the grid the same way.
 //
 // A launch is threads per block × blocks × per_thread hashes. The tuning picks the grid with the best
-// throughput, then per_thread so that one launch takes ~PMH_TUNE_TARGET_S: enough to make the launch
-// overhead negligible, little enough that the card switches to a new block quickly.
+// throughput, then per_thread so that one launch takes ~PMH_TUNE_TARGET_S: long enough that the time the
+// card stands still between two launches does not matter, short enough that the card switches to a new
+// block quickly.
 //
 // Every time is taken by the host clock around a launch and its synchronisation, not by GPU events. A
 // host time can come out too long (the thread was descheduled), never too short, so a busy CPU can
@@ -11,32 +12,65 @@
 // measurement under 22 busy CPU threads came out ~2000× too fast on an RX 6800 and the tuning picked
 // 58 million hashes per launch — about two minutes on that card.
 //
-// After the choice, real launches are timed again and the launch is cut down until it fits
-// PMH_TUNE_MAX_S; a measurement that slipped through is caught there.
+// Three steps:
+//   1. A sweep over the grids with short launches; it keeps the best PMH_TUNE_FINALISTS.
+//   2. A final between them at the real launch size, measured the way the miner mines: a launch timed
+//      by the host clock from before it is issued until the host thread is back after it. The card stands still between two launches while
+//      the host thread wakes up — ~10 ms on Windows with 22 busy CPU threads on a Ryzen 5900X — and
+//      the sweep does not see that, because it keeps the fastest of its tries. On an RX 6800 the sweep
+//      put 240×128 and 960×128 within noise of each other, and in mining one gave 456 kH/s and the other
+//      512 kH/s. The rounds alternate between the finalists, the median decides, and when they come
+//      within PMH_TUNE_CLOSE of each other two more rounds are added.
+//   3. The winner's launch is timed again and cut down until it fits PMH_TUNE_MAX_S; a measurement that
+//      slipped through is caught there.
 //
-// PMH_TUNE_MAX_S is not the aim, it is the ceiling, and it must leave room for a big grid at one hash
-// per thread: an RX 6800 needs 960×128 threads in flight to hide the DAG latency, and that launch takes
-// ~0.24 s. With a 0.1 s ceiling the tuning fell back to 240×128 and the card lost 15 %. A new job waits
-// for the launch in flight, so 0.5 s costs at most ~1 % of a 30 s block.
+// PMH_TUNE_TARGET_S is 0.25 s because of that pause: at 50 ms a 10 ms pause costs ~17 %, at 0.25 s ~4 %.
+// A new job waits for the launch in flight, so 0.25 s costs ~0.4 % of a 30 s block on average.
+// PMH_TUNE_MAX_S is not the aim, it is the ceiling, and it must leave room for a big grid at one hash per
+// thread: 960×128 at one hash per thread takes ~0.24 s on an RX 6800.
+//
+// POWM_GPU_TUNE_LOG=1 prints every measurement to stderr — what the sweep saw and how the final went.
 #pragma once
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
 
-static const double PMH_TUNE_TARGET_S = 0.050;  // the aim for one launch
+static const double PMH_TUNE_TARGET_S = 0.250;  // the aim for one launch
 static const double PMH_TUNE_MAX_S = 0.500;     // the most a launch may take after tuning
+static const double PMH_TUNE_CLOSE = 0.03;      // finalists closer than this get two more rounds
+static const int PMH_TUNE_FINALISTS = 2;
+static const int PMH_TUNE_ROUNDS = 3;
+static const int PMH_TUNE_EXTRA_ROUNDS = 2;
 
 struct PmhGrid {
     int tpb, blocks;
     uint32_t per_thread;
 };
 
+static inline bool pmh_tune_log_on() {
+    const char *v = getenv("POWM_GPU_TUNE_LOG");
+    return v && v[0] && !(v[0] == '0' && v[1] == 0);
+}
+
+// per_thread for a launch of ~PMH_TUNE_TARGET_S at the speed hs (H/s), at least 1
+static inline uint32_t pmh_tune_per_thread(double hs, double threads) {
+    double pt = hs * PMH_TUNE_TARGET_S / threads;
+    if (pt < 1) return 1;
+    if (pt > 4.0e9) return 4000000000u;
+    return (uint32_t)pt;
+}
+
 // run(tpb, blocks, per_thread) makes one launch, waits for it and returns false on an error. fits(tpb)
-// says whether a block of that size fits the card (shared memory). units = SMs or CUs.
+// says whether a block of that size fits the card (shared memory). units = SMs or CUs; dev only names
+// the card in the log.
 template <class Run, class Fits>
-PmhGrid pmh_autotune(int units, Run run, Fits fits) {
+PmhGrid pmh_autotune(int dev, int units, Run run, Fits fits) {
     using clk = std::chrono::steady_clock;
+    const bool log = pmh_tune_log_on();
     // seconds of one launch: the fastest of `reps` (a descheduled thread only adds time); <0 = an error
     auto timed = [&](int tpb, int blocks, uint32_t pt, int reps) {
         double best = -1;
@@ -53,6 +87,15 @@ PmhGrid pmh_autotune(int units, Run run, Fits fits) {
     run(g.tpb, g.blocks, 1);  // warm-up
     double s0 = timed(g.tpb, g.blocks, 1, 3);
     double est = s0 > 0 ? (double)g.blocks * g.tpb / s0 : 1e5;
+    if (log) fprintf(stderr, "powm tune GPU %d: %d units, first estimate %.0f H/s\n", dev, units, est);
+
+    // 1. The sweep.
+    struct Cand {
+        int tpb, blocks;
+        double hs;
+    };
+    Cand cand[32];
+    int nc = 0;
     const int TPB[] = {32, 64, 128, 256};
     const int BPS[] = {1, 2, 4, 8, 16, 32};
     double best = 0;
@@ -68,19 +111,114 @@ PmhGrid pmh_autotune(int units, Run run, Fits fits) {
             double s = timed(tpb, blocks, pt, 2);
             if (s <= 0) continue;
             double hs = threads * pt / s;
-            if (hs > best * 1.01) {
-                best = hs;
-                g.tpb = tpb;
-                g.blocks = blocks;
-            }
+            if (log)
+                fprintf(stderr, "powm tune GPU %d: sweep %dx%dx%u  %.1f ms  %.1f kH/s\n", dev, blocks, tpb,
+                        pt, s * 1e3, hs / 1e3);
+            if (hs > best) best = hs;
+            if (nc < 32) cand[nc++] = {tpb, blocks, hs};
         }
     }
-    if (best <= 0) best = est;
-    double threads = (double)g.tpb * g.blocks;
-    g.per_thread = (uint32_t)std::max(1.0, best * PMH_TUNE_TARGET_S / threads);
-    // The check with real launches: while one takes too long, cut per_thread (then the grid) to fit.
+    if (nc == 0) {
+        if (log) fprintf(stderr, "powm tune GPU %d: no grid ran, the default one stays\n", dev);
+        g.per_thread = pmh_tune_per_thread(est, (double)g.tpb * g.blocks);
+        return g;
+    }
+    // the best first; equal speeds keep the sweep order
+    std::stable_sort(cand, cand + nc, [](const Cand &a, const Cand &b) { return a.hs > b.hs; });
+    int nf = std::min(nc, PMH_TUNE_FINALISTS);
+
+    // 2. The final, at the real launch size and the way the miner runs it.
+    struct Fin {
+        int tpb, blocks;
+        uint32_t pt;
+        double rate[PMH_TUNE_ROUNDS + PMH_TUNE_EXTRA_ROUNDS];
+        int n;
+        bool failed;
+    };
+    Fin fin[PMH_TUNE_FINALISTS];
+    for (int i = 0; i < nf; i++) {
+        double threads = (double)cand[i].tpb * cand[i].blocks;
+        fin[i] = {cand[i].tpb, cand[i].blocks, pmh_tune_per_thread(cand[i].hs, threads), {0}, 0, false};
+        if (!run(fin[i].tpb, fin[i].blocks, fin[i].pt)) fin[i].failed = true;  // warm-up at this size
+    }
+    auto median = [](const Fin &f) {
+        double v[PMH_TUNE_ROUNDS + PMH_TUNE_EXTRA_ROUNDS];
+        int n = 0;
+        for (int k = 0; k < f.n && n < PMH_TUNE_ROUNDS + PMH_TUNE_EXTRA_ROUNDS; k++) {
+            int j = n++;  // insertion sort: at most five values
+            for (; j > 0 && v[j - 1] > f.rate[k]; j--) v[j] = v[j - 1];
+            v[j] = f.rate[k];
+        }
+        if (n == 0) return 0.0;
+        return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2;
+    };
+    auto round = [&]() {
+        for (int i = 0; i < nf; i++) {
+            Fin &f = fin[i];
+            if (f.failed) continue;
+            if (f.n >= PMH_TUNE_ROUNDS + PMH_TUNE_EXTRA_ROUNDS) continue;
+            // one launch, from before it is issued to after the host thread is back: what the miner
+            // pays per launch, the pause included
+            clk::time_point t0 = clk::now();
+            if (!run(f.tpb, f.blocks, f.pt)) {
+                f.failed = true;
+                continue;
+            }
+            double s = std::chrono::duration<double>(clk::now() - t0).count();
+            if (s > 0) f.rate[f.n++] = (double)f.tpb * f.blocks * f.pt / s;
+        }
+    };
+    int win = 0;
+    if (nf > 1) {
+        for (int r = 0; r < PMH_TUNE_ROUNDS; r++) round();
+        auto decide = [&]() {
+            int w = -1;
+            double m[PMH_TUNE_FINALISTS] = {0};
+            for (int i = 0; i < nf; i++) {
+                if (fin[i].failed || fin[i].n == 0) continue;
+                m[i] = median(fin[i]);
+                if (w < 0 || m[i] > m[w]) w = i;
+            }
+            double second = 0;
+            for (int i = 0; i < nf; i++)
+                if (i != w && m[i] > second) second = m[i];
+            return std::make_pair(w, w >= 0 && second > 0 && m[w] < second * (1 + PMH_TUNE_CLOSE));
+        };
+        auto d = decide();
+        if (d.second) {
+            for (int r = 0; r < PMH_TUNE_EXTRA_ROUNDS; r++) round();
+            d = decide();
+        }
+        win = d.first >= 0 ? d.first : 0;
+    }
+    if (log) {
+        for (int i = 0; i < nf; i++) {
+            const Fin &f = fin[i];
+            double threads = (double)f.tpb * f.blocks;
+            fprintf(stderr, "powm tune GPU %d: final %dx%dx%u (%.0f hashes per launch)", dev, f.blocks, f.tpb,
+                    f.pt, threads * f.pt);
+            if (f.failed) {
+                fprintf(stderr, " failed\n");
+                continue;
+            }
+            for (int k = 0; k < f.n; k++) fprintf(stderr, "  %.1f", f.rate[k] / 1e3);
+            if (f.n > 0)
+                fprintf(stderr, "  -> median %.1f kH/s, %.1f ms per launch%s\n", median(f) / 1e3,
+                        threads * f.pt / median(f) * 1e3, i == win ? "  (chosen)" : "");
+            else
+                fprintf(stderr, "%s\n", i == win ? "  (chosen)" : "");
+        }
+    }
+    g.tpb = fin[win].tpb;
+    g.blocks = fin[win].blocks;
+    g.per_thread = fin[win].pt;
+
+    // 3. The check with real launches: while one takes too long, cut per_thread (then the grid) to fit.
     for (int i = 0; i < 8; i++) {
         double s = timed(g.tpb, g.blocks, g.per_thread, 3);
+        if (log)
+            fprintf(stderr, "powm tune GPU %d: check %dx%dx%u  %.1f ms\n", dev, g.blocks, g.tpb, g.per_thread,
+                    s * 1e3);
         if (s < 0 || s <= PMH_TUNE_MAX_S) break;
         if (g.per_thread > 1) {
             g.per_thread = (uint32_t)std::max(1.0, g.per_thread * PMH_TUNE_TARGET_S / s);

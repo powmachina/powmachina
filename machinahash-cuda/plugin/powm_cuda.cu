@@ -102,7 +102,7 @@ static void autotune(Ctx *c) {
     cudaMemcpy(c->target, zero, 32, cudaMemcpyHostToDevice);
     cudaMemcpy(c->header, hdr, 80, cudaMemcpyHostToDevice);
     PmhGrid g = pmh_autotune(
-        p.multiProcessorCount,
+        c->dev, p.multiProcessorCount,
         [&](int tpb, int blocks, uint32_t pt) {
             cudaMemsetAsync(c->count, 0, 4, c->stream);
             k_search<<<blocks, tpb, smem_for(tpb), c->stream>>>(c->header, c->target, 1ull << 40, pt, c->dag,
