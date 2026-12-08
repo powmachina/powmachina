@@ -51,10 +51,11 @@ echo "== signing"
 if command -v minisign >/dev/null; then
 	printf '%s\n' "${POWMACHINA_SIGN_PASSWORD:-}" | minisign -S -s "$SIGN_KEY" -m SHA256SUMS -t "PowMachina $VERSION"
 else
-	printf '%s\n' "${POWMACHINA_SIGN_PASSWORD:-}" | docker run --rm -i -v "$(dirname "$SIGN_KEY")":/keys -v "$work":/out \
+	# As our own user: the key is readable only by us (0600), and the image no longer runs as root.
+	printf '%s\n' "${POWMACHINA_SIGN_PASSWORD:-}" | docker run --rm -i -u "$(id -u):$(id -g)" \
+		-v "$(dirname "$SIGN_KEY")":/keys:ro -v "$work":/out \
 		jedisct1/minisign -S -s "/keys/$(basename "$SIGN_KEY")" \
 		-m /out/SHA256SUMS -t "PowMachina $VERSION"
-	docker run --rm -v "$work":/out alpine chown "$(id -u):$(id -g)" /out/SHA256SUMS.minisig
 fi
 
 echo "== uploading the signature"
