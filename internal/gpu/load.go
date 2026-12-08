@@ -7,7 +7,8 @@ import (
 )
 
 // Load loads a GPU plugin. A path loads exactly that file. An empty path tries the plugins in LibNames
-// order (NVIDIA, then AMD) and takes the first one that sees a card; when none sees one, it returns
+// order (NVIDIA, then AMD), skipping a plugin whose vendor has no card in the system (skipPlugin), and
+// takes the first one that sees a card; when none sees one, it returns
 // the first plugin that loaded at all (with no devices), so the caller can say "no card" rather than
 // "no plugin".
 //
@@ -19,7 +20,12 @@ func Load(path string) (*Plugin, error) {
 	}
 	var first *Plugin
 	var errs []string
+	present := displayVendors()
 	for _, name := range LibNames {
+		if skipPlugin(name, present) {
+			errs = append(errs, name+": no card of its vendor in the system")
+			continue
+		}
 		for _, c := range candidates(name) {
 			pl, err := loadOne(c)
 			if err != nil {
