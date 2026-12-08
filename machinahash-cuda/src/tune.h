@@ -56,12 +56,14 @@ static inline bool pmh_tune_log_on() {
     return v && v[0] && !(v[0] == '0' && v[1] == 0);
 }
 
-// per_thread for a launch of ~PMH_TUNE_TARGET_S at the speed hs (H/s), at least 1
+// per_thread for a launch of ~PMH_TUNE_TARGET_S at the speed hs (H/s), at least 1. Rounded to the
+// nearest, not down: 1.9 used to become 1, so a grid ran ~0.13 s launches and met the other finalist,
+// at ~0.25 s, with twice the share of the pause between launches.
 static inline uint32_t pmh_tune_per_thread(double hs, double threads) {
     double pt = hs * PMH_TUNE_TARGET_S / threads;
-    if (pt < 1) return 1;
+    if (pt < 1.5) return 1;
     if (pt > 4.0e9) return 4000000000u;
-    return (uint32_t)pt;
+    return (uint32_t)(pt + 0.5);
 }
 
 // run(tpb, blocks, per_thread) makes one launch, waits for it and returns false on an error. fits(tpb)
