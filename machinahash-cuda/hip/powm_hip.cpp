@@ -23,6 +23,7 @@
 #endif
 
 #include "../plugin/powm_cuda.h"
+#include "../src/tune.h"
 #include "kernels_blob.h"  // const unsigned char pmh_code[]; unsigned int pmh_code_len — built by build.sh
 #include "layout.h"
 
@@ -172,63 +173,25 @@ hipError_t launch_search(Ctx *c, uint64_t start, int tpb, int blocks, uint32_t p
                                     (unsigned)smem_for(tpb), c->stream, args, nullptr);
 }
 
-// One grid measurement: it returns H/s.
-double measure(Ctx *c, int tpb, int blocks, uint32_t per_thread) {
-    Api *a = &g_api;
-    hipEvent_t t0, t1;
-    if (a->hipEventCreate(&t0) != hipSuccess) return 0;
-    if (a->hipEventCreate(&t1) != hipSuccess) {
-        a->hipEventDestroy(t0);
-        return 0;
-    }
-    a->hipMemsetAsync(c->count, 0, 4, c->stream);
-    a->hipEventRecord(t0, c->stream);
-    hipError_t e = launch_search(c, 1ull << 40, tpb, blocks, per_thread);
-    a->hipEventRecord(t1, c->stream);
-    a->hipEventSynchronize(t1);
-    float ms = 0;
-    a->hipEventElapsedTime(&ms, t0, t1);
-    a->hipEventDestroy(t0);
-    a->hipEventDestroy(t1);
-    if (e != hipSuccess || ms <= 0) return 0;
-    return (double)blocks * tpb * per_thread / (ms / 1000.0);
-}
-
-// The same tuning as the CUDA plugin: threads per block x blocks per CU with a zero target, ~20 ms per
-// measurement, then per_thread for ~50 ms per launch.
+// The grid tuning (src/tune.h, the same as the CUDA plugin) with a zero target, so nothing is ever found.
 void autotune(Ctx *c) {
     Api *a = &g_api;
     int cu = 0;
     a->hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, c->dev);
-    if (cu <= 0) cu = 1;
     uint8_t zero[32] = {0}, hdr[80] = {0};
     a->hipMemcpy(c->target, zero, 32, hipMemcpyHostToDevice);
     a->hipMemcpy(c->header, hdr, 80, hipMemcpyHostToDevice);
-    measure(c, 64, cu * 4, 1);  // warm-up
-    double est = measure(c, 64, cu * 4, 1);
-    if (est <= 0) est = 1e5;
-    const int TPB[] = {32, 64, 128, 256};
-    const int BPS[] = {1, 2, 4, 8, 16, 32};
-    double best = 0;
-    c->tpb = 64;
-    c->blocks = cu * 4;
-    for (int tpb : TPB) {
-        if (c->smem_max > 0 && smem_for(tpb) > (size_t)c->smem_max) continue;
-        for (int bps : BPS) {
-            int blocks = cu * bps;
-            double threads = (double)blocks * tpb;
-            uint32_t pt = (uint32_t)(est * 0.02 / threads);
-            if (pt < 1) pt = 1;
-            double hs = measure(c, tpb, blocks, pt);
-            if (hs > best * 1.01) {
-                best = hs;
-                c->tpb = tpb;
-                c->blocks = blocks;
-            }
-        }
-    }
-    uint32_t pt = (uint32_t)(best * 0.05 / ((double)c->tpb * c->blocks));
-    c->per_thread = pt < 1 ? 1 : pt;
+    PmhGrid g = pmh_autotune(
+        cu,
+        [&](int tpb, int blocks, uint32_t pt) {
+            a->hipMemsetAsync(c->count, 0, 4, c->stream);
+            if (launch_search(c, 1ull << 40, tpb, blocks, pt) != hipSuccess) return false;
+            return a->hipStreamSynchronize(c->stream) == hipSuccess;
+        },
+        [&](int tpb) { return c->smem_max <= 0 || smem_for(tpb) <= (size_t)c->smem_max; });
+    c->tpb = g.tpb;
+    c->blocks = g.blocks;
+    c->per_thread = g.per_thread;
 }
 
 void free_ctx(Ctx *c) {

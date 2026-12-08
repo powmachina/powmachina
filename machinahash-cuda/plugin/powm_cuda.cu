@@ -8,6 +8,7 @@
 #include "../src/mh1.cuh"
 #include "../src/mh1_fast.cuh"
 #include "../src/search.cuh"
+#include "../src/tune.h"
 #include "powm_cuda.h"
 
 struct Ctx {
@@ -93,62 +94,26 @@ extern "C" PMC_API void pmc_destroy(void *p) {
 
 static size_t smem_for(int tpb) { return (size_t)tpb * MHF_MIX_STRIDE * sizeof(uint32_t); }
 
-// One grid measurement: it returns H/s.
-static double measure(Ctx *c, int tpb, int blocks, uint32_t per_thread) {
-    cudaEvent_t t0, t1;
-    cudaEventCreate(&t0);
-    cudaEventCreate(&t1);
-    cudaMemsetAsync(c->count, 0, 4, c->stream);
-    cudaEventRecord(t0, c->stream);
-    k_search<<<blocks, tpb, smem_for(tpb), c->stream>>>(c->header, c->target, 1ull << 40,
-                                                        per_thread, c->dag, c->items, c->hits,
-                                                        c->count);
-    cudaEventRecord(t1, c->stream);
-    cudaEventSynchronize(t1);
-    float ms = 0;
-    cudaEventElapsedTime(&ms, t0, t1);
-    cudaEventDestroy(t0);
-    cudaEventDestroy(t1);
-    if (cudaGetLastError() != cudaSuccess || ms <= 0) return 0;
-    return (double)blocks * tpb * per_thread / (ms / 1000.0);
-}
-
-// Tuning: threads per block x blocks per SM, with a zero target (nothing is ever found). Each
-// measurement has ~20 ms of work (per_thread from an estimate), so the whole tuning takes under a
-// second even on the biggest card. Then per_thread is picked so that one launch takes ~50 ms — enough
-// for negligible overhead, little enough not to switch slowly after a new block.
+// The grid tuning (src/tune.h, the same as the HIP plugin) with a zero target, so nothing is ever found.
 static void autotune(Ctx *c) {
     cudaDeviceProp p;
     cudaGetDeviceProperties(&p, c->dev);
     uint8_t zero[32] = {0}, hdr[80] = {0};
     cudaMemcpy(c->target, zero, 32, cudaMemcpyHostToDevice);
     cudaMemcpy(c->header, hdr, 80, cudaMemcpyHostToDevice);
-    int sm = p.multiProcessorCount;
-    measure(c, 64, sm * 4, 1);  // warm-up
-    double est = measure(c, 64, sm * 4, 1);
-    if (est <= 0) est = 1e5;
-    const int TPB[] = {32, 64, 128, 256};
-    const int BPS[] = {1, 2, 4, 8, 16, 32};
-    double best = 0;
-    c->tpb = 64;
-    c->blocks = sm * 4;
-    for (int tpb : TPB) {
-        if (smem_for(tpb) > (size_t)p.sharedMemPerBlock) continue;
-        for (int bps : BPS) {
-            int blocks = sm * bps;
-            double threads = (double)blocks * tpb;
-            uint32_t pt = (uint32_t)(est * 0.02 / threads);
-            if (pt < 1) pt = 1;
-            double hs = measure(c, tpb, blocks, pt);
-            if (hs > best * 1.01) {
-                best = hs;
-                c->tpb = tpb;
-                c->blocks = blocks;
-            }
-        }
-    }
-    uint32_t pt = (uint32_t)(best * 0.05 / ((double)c->tpb * c->blocks));
-    c->per_thread = pt < 1 ? 1 : pt;
+    PmhGrid g = pmh_autotune(
+        p.multiProcessorCount,
+        [&](int tpb, int blocks, uint32_t pt) {
+            cudaMemsetAsync(c->count, 0, 4, c->stream);
+            k_search<<<blocks, tpb, smem_for(tpb), c->stream>>>(c->header, c->target, 1ull << 40, pt, c->dag,
+                                                                c->items, c->hits, c->count);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            return cudaStreamSynchronize(c->stream) == cudaSuccess;
+        },
+        [&](int tpb) { return smem_for(tpb) <= (size_t)p.sharedMemPerBlock; });
+    c->tpb = g.tpb;
+    c->blocks = g.blocks;
+    c->per_thread = g.per_thread;
 }
 
 extern "C" PMC_API int pmc_set_epoch(void *p, const uint32_t *cache, uint32_t cache_words,
