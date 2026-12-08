@@ -50,6 +50,10 @@ run powmachinad on its own, or mine to a pool.
 Useful flags: --gpu on|off|auto, --gpu-devices 0,2, --gpu-duty 20 (use the card 20 % of the
 time), --cpu=false (GPU only), --threads N.
 
+CPU and GPU together: the default --threads (one per core) leaves room for the thread that feeds
+the card. If you raise it to every hardware thread, leave one or two free, or the card waits for
+the CPU and loses a few per cent.
+
 At every epoch the miner checks the card's hashes against the reference implementation. A card
 that returns a different hash is switched off with a message — it is never left to mine blocks
 the network would reject.
