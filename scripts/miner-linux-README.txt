@@ -62,12 +62,14 @@ Large pages
 -----------
 
 Lane C is roughly a third faster with large pages. The miner tries them and says at startup
-whether it got them. To grant them (2 MiB pages, ~1 per mining thread plus the dataset):
+whether it got them. When it did not, it prints the exact command: RandomX needs 1280 pages of
+2 MiB plus 64 per mining thread, added to what other programs have reserved already. With 8
+mining threads and nothing reserved before, for example:
 
-  sudo sysctl -w vm.nr_hugepages=1280
+  sudo sysctl -w vm.nr_hugepages=1792
 
-Make it survive a reboot by putting `vm.nr_hugepages=1280` in /etc/sysctl.d/. Use
---no-large-pages to skip the attempt.
+Make it survive a reboot by putting the same value (`vm.nr_hugepages=...`) in a file in
+/etc/sysctl.d/. Use --no-large-pages to skip the attempt.
 
 Verifying the download
 ----------------------

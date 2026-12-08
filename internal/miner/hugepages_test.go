@@ -3,13 +3,15 @@ package miner
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 // The tip adds to what is reserved, so it never shrinks the large pages another program holds.
 func TestHugepagesTipAddsToCurrent(t *testing.T) {
-	old := nrHugepagesPath
-	t.Cleanup(func() { nrHugepagesPath = old })
+	old, oldOS := nrHugepagesPath, tipGOOS
+	t.Cleanup(func() { nrHugepagesPath, tipGOOS = old, oldOS })
+	tipGOOS = "linux"
 	dir := t.TempDir()
 
 	nrHugepagesPath = filepath.Join(dir, "missing")
@@ -27,6 +29,24 @@ func TestHugepagesTipAddsToCurrent(t *testing.T) {
 		}
 		if got := hugepagesTip(1792); got != c.want {
 			t.Errorf("reserved %q: %q, want %q", c.cur, got, c.want)
+		}
+	}
+}
+
+// A sysctl means nothing outside Linux: Windows gets the user right RandomX needs, others nothing.
+func TestHugepagesTipPerSystem(t *testing.T) {
+	old, oldOS := nrHugepagesPath, tipGOOS
+	t.Cleanup(func() { nrHugepagesPath, tipGOOS = old, oldOS })
+	nrHugepagesPath = filepath.Join(t.TempDir(), "missing")
+
+	tipGOOS = "windows"
+	if got := hugepagesTip(1792); got != windowsLargePagesTip || strings.Contains(got, "sysctl") {
+		t.Errorf("windows: %q", got)
+	}
+	for _, goos := range []string{"darwin", "freebsd"} {
+		tipGOOS = goos
+		if got := hugepagesTip(1792); got != "" {
+			t.Errorf("%s: %q, want no tip", goos, got)
 		}
 	}
 }

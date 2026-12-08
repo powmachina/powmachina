@@ -57,6 +57,18 @@ At every epoch the miner checks the card's hashes against the reference implemen
 that returns a different hash is switched off with a message — it is never left to mine blocks
 the network would reject.
 
+Large pages
+-----------
+
+Lane C is roughly a third faster with large pages. The miner tries them and says at startup
+whether it got them. Windows gives them only to an account with the "Lock pages in memory" right:
+
+  secpol.msc → Local Policies → User Rights Assignment → Lock pages in memory → add your account
+
+then sign out and back in (the right reaches a program only after a new sign-in). Windows Home
+has no secpol.msc. Large pages also need free contiguous memory, so after a long uptime they can
+fail until a restart. Use --no-large-pages to skip the attempt.
+
 If Windows refuses to start it
 ------------------------------
 
