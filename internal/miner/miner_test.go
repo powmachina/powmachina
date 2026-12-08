@@ -251,6 +251,9 @@ type fakeGPU struct {
 	// failSearch makes every Search return an error — a card hit by a sticky CUDA fault that no
 	// retry in the same process will clear.
 	failSearch bool
+	// stale makes every Search return at once with the same two old nonces — a card that lost its
+	// work and hands back the hits buffer of an earlier launch.
+	stale bool
 }
 
 func (g *fakeGPU) SetEpoch(cache []uint32, items uint32, ops [16][3]uint8) error {
@@ -262,6 +265,9 @@ func (g *fakeGPU) SetJob(h *[80]byte, t *[32]byte) error { g.hdr, g.target = *h,
 func (g *fakeGPU) Search(start uint64) ([]uint64, uint64, error) {
 	if g.failSearch {
 		return nil, 0, errors.New("an illegal memory access was encountered")
+	}
+	if g.stale {
+		return []uint64{1, 2}, 64, nil
 	}
 	var hits []uint64
 	for n := start; n < start+64; n++ {
@@ -363,6 +369,70 @@ func TestGPUStuckCardStopsTheMiner(t *testing.T) {
 		close(quit)
 		<-done
 		t.Fatalf("the miner did not stop on a stuck card in time:\n%s", buf.String())
+	}
+}
+
+// A card that lost its work returns stale results instantly. The miner must not send them (the pool
+// answered every one with "duplicate share") and must treat the card as stuck.
+func TestGPUStaleResultsAreNotSent(t *testing.T) {
+	old := gpuMaxConsecFail
+	gpuMaxConsecFail = 2
+	defer func() { gpuMaxConsecFail = old }()
+
+	node := &laneGNode{fakeNode{tip: chain.RegtestGenesis().ID()}}
+	g := &fakeGPU{stale: true}
+	var buf syncBuf
+	lg := log.New(&buf, "", 0)
+	m := New(Options{Params: chain.RegTest, Threads: -1, GPUs: []GPU{g}, Log: lg})
+	feed := &NodeFeed{Src: node, Payout: make([]byte, 32), Params: chain.RegTest, Poll: 20 * time.Millisecond, Log: lg}
+	quit := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- m.Run(feed, quit) }()
+
+	select {
+	case err := <-done:
+		close(quit)
+		if err == nil {
+			t.Fatalf("the miner did not stop on a card returning stale results:\n%s", buf.String())
+		}
+	case <-time.After(30 * time.Second):
+		close(quit)
+		<-done
+		t.Fatalf("the miner did not stop in time:\n%s", buf.String())
+	}
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	if len(node.got) != 0 {
+		t.Fatalf("%d blocks from stale results were submitted", len(node.got))
+	}
+	if !strings.Contains(buf.String(), "outside the searched range") {
+		t.Fatalf("no log of the discarded launch:\n%s", buf.String())
+	}
+}
+
+func TestCheckLaunch(t *testing.T) {
+	ms := time.Millisecond
+	for _, c := range []struct {
+		name   string
+		start  uint64
+		hashes uint64
+		nonces []uint64
+		took   time.Duration
+		ok     bool
+	}{
+		{"normal", 1000, 100, []uint64{1000, 1050, 1099}, 50 * ms, true},
+		{"none found", 1000, 100, nil, 50 * ms, true},
+		{"below the range", 1000, 100, []uint64{999}, 50 * ms, false},
+		{"past the range", 1000, 100, []uint64{1100}, 50 * ms, false},
+		{"twice", 1000, 100, []uint64{1010, 1010}, 50 * ms, false},
+		{"top of the nonce space", ^uint64(0) - 9, 10, []uint64{^uint64(0)}, 50 * ms, true},
+		{"too fast", 0, 58_000_000, nil, 4 * ms, false},
+		{"instant", 0, 1, nil, 0, false},
+		{"a big card", 0, 100_000, nil, 50 * ms, true},
+	} {
+		if err := checkLaunch(c.start, c.hashes, c.nonces, c.took); (err == nil) != c.ok {
+			t.Errorf("%s: ok=%v, got %v", c.name, c.ok, err)
+		}
 	}
 }
 

@@ -721,8 +721,20 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 			time.Sleep(time.Second)
 			continue
 		}
+		took := time.Since(started)
+		if err := checkLaunch(nonce, hashes, nonces, took); err != nil {
+			// Nothing from this launch is sent and its hashes are not counted: a card in this
+			// state hands back the same stale results over and over, and the pool refuses them all.
+			consecFail++
+			m.opt.Log.Printf("GPU %d: %v — the launch is discarded", dev, err)
+			if m.gpuGaveUp(dev, consecFail, err) {
+				return
+			}
+			time.Sleep(time.Second)
+			continue
+		}
 		consecFail = 0
-		if pause := dutyPause(time.Since(started), m.opt.GPUDuty); pause > 0 {
+		if pause := dutyPause(took, m.opt.GPUDuty); pause > 0 {
 			select {
 			case <-m.gpuStop:
 				return
@@ -735,6 +747,32 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 			m.send(cur, n, false)
 		}
 	}
+}
+
+// gpuMaxRate is a speed no card reaches on lane G (H/s) — hundreds of times the fastest one today. A
+// launch that reports more did not run: its hashes and results are not real.
+const gpuMaxRate = 1e9
+
+// checkLaunch rejects the result of a launch that cannot be true: more hashes than the time allows, or
+// a found nonce outside the range the launch searched [start, start+hashes) or found twice. That is
+// what a card does after it lost its work in the middle (a launch that ran for minutes and was reset
+// by the driver, say): every following launch returns at once with the results of an old one. On an
+// RX 6800 that showed as 13 935 MH/s and a stream of "duplicate share".
+func checkLaunch(start, hashes uint64, nonces []uint64, took time.Duration) error {
+	if float64(hashes) > gpuMaxRate*took.Seconds() {
+		return fmt.Errorf("the card reports %d hashes in %v, faster than any card can", hashes, took)
+	}
+	seen := make(map[uint64]bool, len(nonces))
+	for _, n := range nonces {
+		if n-start >= hashes { // unsigned: also n < start
+			return fmt.Errorf("the card returned nonce %#x outside the searched range %#x+%d", n, start, hashes)
+		}
+		if seen[n] {
+			return fmt.Errorf("the card returned nonce %#x twice in one launch", n)
+		}
+		seen[n] = true
+	}
+	return nil
 }
 
 // dutyPause returns how long the miner should wait after a kernel launch so that it keeps the card busy
