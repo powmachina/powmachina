@@ -54,9 +54,10 @@ CPU and GPU together: the default --threads (one per core) leaves room for the t
 the card. If you raise it to every hardware thread, leave one or two free, or the card waits for
 the CPU and loses a few per cent.
 
-At every epoch the miner checks the card's hashes against the reference implementation. A card
-that returns a different hash is switched off with a message — it is never left to mine blocks
-the network would reject.
+At every epoch the miner checks the card's hashes against the reference implementation, and it
+checks every nonce a card finds before it sends it. A card that returns a different hash at the
+epoch, or gets three found nonces wrong, is switched off with a message — usually an undervolt or
+overclock the card does not hold. It is never left to mine blocks the network would reject.
 
 Large pages
 -----------

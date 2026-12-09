@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 static const double PMH_TUNE_TARGET_S = 0.250;  // the aim for one launch
@@ -54,6 +55,15 @@ struct PmhGrid {
 static inline bool pmh_tune_log_on() {
     const char *v = getenv("POWM_GPU_TUNE_LOG");
     return v && v[0] && !(v[0] == '0' && v[1] == 0);
+}
+
+// How the host thread waits for a launch to finish. By default it sleeps until the card is done
+// (the runtime's BlockingSync schedule). Left to choose, both runtimes spin a core for the whole launch:
+// with HIP on Windows that was ~1 logical CPU per RX 6800 (4 % of a 24-thread Ryzen 5900X) taken from
+// lane C, for no speed on the card. POWM_GPU_WAIT=auto leaves the choice to the runtime again.
+static inline bool pmh_wait_blocking() {
+    const char *v = getenv("POWM_GPU_WAIT");
+    return !(v && strcmp(v, "auto") == 0);
 }
 
 // per_thread for a launch of ~PMH_TUNE_TARGET_S at the speed hs (H/s), at least 1. Rounded to the

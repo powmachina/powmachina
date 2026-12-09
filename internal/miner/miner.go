@@ -141,6 +141,8 @@ type Miner struct {
 	gpuWG    sync.WaitGroup
 	gpuFatal chan error // a card that has given up; it stops the whole miner (nil = no cards)
 	epochG   *epochData
+	// cardBad counts, per card, the nonces it found whose reference hash missed the target (checkCard).
+	cardBad []atomic.Uint32
 
 	// Accepted/Rejected: nonces submitted (blocks when solo, shares with stratum). Blocks: blocks.
 	Accepted, Rejected, Blocks atomic.Uint64
@@ -261,6 +263,8 @@ type found struct {
 	// block: the device saw that the hash meets the block's target (the CPU has the hash in hand; a
 	// card returns nonces only, so for lane G this stays false).
 	block bool
+	// card is the position of the card that found it in the selection, -1 for the CPU.
+	card int
 }
 
 // DefaultThreads is a sensible number of lane C threads: RandomX needs ~2 MiB of L3 per thread, so more
@@ -284,7 +288,7 @@ func New(opt Options) *Miner {
 		opt.Log = log.Default()
 	}
 	m := &Miner{opt: opt, found: make(chan found, 256), lanes: map[mh.Lane]*lane{},
-		DeviceHashes: make([]atomic.Uint64, 1+len(opt.GPUs))}
+		DeviceHashes: make([]atomic.Uint64, 1+len(opt.GPUs)), cardBad: make([]atomic.Uint32, len(opt.GPUs))}
 	if opt.Threads > 0 {
 		m.lanes[mh.LaneC] = &lane{id: mh.LaneC}
 	}
@@ -340,6 +344,8 @@ func (m *Miner) Run(feed Feed, quit <-chan struct{}) error {
 	tune := time.NewTicker(time.Second)
 	defer tune.Stop()
 	reporter, _ := feed.(HashrateReporter)
+	checker := mh.NewHasher() // lane G only (checkCard), so no RandomX
+	defer checker.Close()
 	for {
 		select {
 		case now := <-tune.C:
@@ -374,6 +380,9 @@ func (m *Miner) Run(feed Feed, quit <-chan struct{}) error {
 			// them anyway. This is only the stopgap for the seconds until retune has tightened the
 			// target: past that the devices do not find more than the lane sends.
 			if !l.allow(f.t) && !f.block {
+				continue
+			}
+			if f.card >= 0 && !m.checkCard(f, checker) {
 				continue
 			}
 			ok, block, err := feed.Submit(f.t.job, f.nonce)
@@ -500,19 +509,19 @@ func (m *Miner) stopWorkers() {
 	m.stop = nil
 }
 
-func (m *Miner) send(t *task, nonce uint64, block bool) {
+func (m *Miner) send(t *task, nonce uint64, block bool, card int) {
 	if block && !mh.MeetsTarget(&t.block, &t.job.Target) {
 		block = false // a job whose target is already the block's: every solution is one, none is special
 	}
 	if block {
 		select { // a block waits for its turn, it is never dropped
-		case m.found <- found{t, nonce, true}:
+		case m.found <- found{t, nonce, true, card}:
 		case <-m.stop:
 		}
 		return
 	}
 	select {
-	case m.found <- found{t, nonce, false}:
+	case m.found <- found{t, nonce, false, card}:
 	default: // the queue is full — the share is dropped, the miner does not wait
 	}
 }
@@ -556,7 +565,7 @@ func (m *Miner) work(start, stride uint64, h *mh.Hasher, cpu int) {
 			for range batch {
 				pipe.Next(nonce+stride, &out) // the hash of `nonce`, starts the next one
 				if mh.MeetsTarget(&out, &target) {
-					m.send(t, nonce, mh.MeetsTarget(&out, &t.block))
+					m.send(t, nonce, mh.MeetsTarget(&out, &t.block), -1)
 				}
 				nonce += stride
 			}
@@ -643,6 +652,9 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 		case <-m.gpuStop:
 			return
 		default:
+		}
+		if m.cardBad[idx].Load() >= gpuMaxBadShares {
+			return // checkCard switched it off and said why
 		}
 		t := l.job.Load()
 		if t == nil {
@@ -746,7 +758,7 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 		nonce += hashes
 		m.DeviceHashes[1+idx].Add(hashes)
 		for _, n := range nonces {
-			m.send(cur, n, false)
+			m.send(cur, n, false, idx)
 		}
 	}
 }
@@ -810,6 +822,44 @@ func verifyGPU(g GPU, j *work.Job, v *mh.Verifier) error {
 		}
 	}
 	return nil
+}
+
+// gpuMaxBadShares is how many found nonces a card may get wrong before it is switched off. A card
+// that computes MachinaHash right never gets one wrong — the kernel is bit-exact with internal/mh — so
+// every miss is the hardware: an undervolt or overclock the card does not hold. One RX 6800 on a
+// mining tune (~1.25 GHz, ~80 W) passed the 500 test vectors once and failed 50 and 59 of them in two
+// other runs, while its twin at stock clocks passed every time.
+var gpuMaxBadShares uint32 = 3
+
+// checkCard recomputes, with internal/mh, the hash of a nonce a card found and tells whether it meets
+// the job's target; a nonce that does not is not sent. The card is checked at every epoch (verifyGPU),
+// but a card that is wrong only now and then passes that and then sends shares the other side
+// refuses ("low difficulty share") — and, mining solo, it could hand the node a block that is not
+// one. The light verifier costs ~0.1 s per lane G hash; at most ~2 nonces a second per lane come this
+// far (lane.allow), so it takes a fraction of one core. The CPU's nonces need no check: they are
+// already hashed by internal/mh.
+func (m *Miner) checkCard(f found, h *mh.Hasher) bool {
+	if m.cardBad[f.card].Load() >= gpuMaxBadShares {
+		return false // switched off; what it found before that is not checked any more
+	}
+	hdr := f.t.job.PoW
+	hash, err := h.Hash(f.t.epoch.verify, &hdr, f.nonce, mh.LaneG)
+	dev := m.opt.GPUs[f.card].Index()
+	if err != nil {
+		m.opt.Log.Printf("GPU %d: could not check a nonce it found (%v) — not sent", dev, err)
+		return false
+	}
+	if mh.MeetsTarget(&hash, &f.t.job.Target) {
+		return true
+	}
+	n := m.cardBad[f.card].Add(1)
+	m.opt.Log.Printf("GPU %d: nonce %d does not meet the target by the reference hash — not sent (%d of %d allowed)",
+		dev, f.nonce, n, gpuMaxBadShares)
+	if n == gpuMaxBadShares {
+		m.opt.Log.Printf("GPU %d: switched off — it computes wrong hashes; that is the card, not the miner: "+
+			"take back any undervolt or overclock, then restart the miner", dev)
+	}
+	return false
 }
 
 // Benchmark hashes for `d` on a fake job (the target is never met) and returns the hash count per device

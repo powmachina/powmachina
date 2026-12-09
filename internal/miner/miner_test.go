@@ -254,6 +254,9 @@ type fakeGPU struct {
 	// stale makes every Search return at once with the same two old nonces — a card that lost its
 	// work and hands back the hits buffer of an earlier launch.
 	stale bool
+	// wrongHits makes Search return nonces that miss the target while Hash stays right — a card
+	// that passes the check at the epoch and then gets the odd hash wrong while mining.
+	wrongHits bool
 }
 
 func (g *fakeGPU) SetEpoch(cache []uint32, items uint32, ops [16][3]uint8) error {
@@ -272,8 +275,11 @@ func (g *fakeGPU) Search(start uint64) ([]uint64, uint64, error) {
 	var hits []uint64
 	for n := start; n < start+64; n++ {
 		out, _ := g.h.Hash(g.v, &g.hdr, n, mh.LaneG)
-		if mh.MeetsTarget(&out, &g.target) {
+		if mh.MeetsTarget(&out, &g.target) != g.wrongHits {
 			hits = append(hits, n)
+		}
+		if g.wrongHits && len(hits) == 2 {
+			break
 		}
 	}
 	return hits, 64, nil
@@ -338,6 +344,47 @@ func TestGPULaneMinesAndBrokenCardIsDisabled(t *testing.T) {
 	}
 	if m.DeviceHashes[2].Load() != 0 {
 		t.Fatal("the broken card was hashing")
+	}
+}
+
+// A card that passes the check at the epoch but gets hashes wrong while mining (an undervolt it does
+// not hold) must not get a single wrong nonce out — solo that would be a block the network refuses —
+// and after gpuMaxBadShares of them it is switched off, with the cause in the log.
+func TestGPUWrongNoncesAreNotSentAndTheCardIsSwitchedOff(t *testing.T) {
+	node := &laneGNode{fakeNode{tip: chain.RegtestGenesis().ID()}}
+	g := &fakeGPU{wrongHits: true}
+	var buf syncBuf
+	lg := log.New(&buf, "", 0)
+	m := New(Options{Params: chain.RegTest, Threads: -1, GPUs: []GPU{g}, Log: lg})
+	feed := &NodeFeed{Src: node, Payout: make([]byte, 32), Params: chain.RegTest, Poll: 20 * time.Millisecond, Log: lg}
+	quit := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- m.Run(feed, quit) }()
+	waitFor(t, "the card that gets hashes wrong was not switched off", &buf, func() bool {
+		return strings.Contains(buf.String(), "GPU 0: switched off")
+	})
+	// The card stops hashing once it is switched off (the launch in flight still finishes — under
+	// -race that takes seconds).
+	stopped := false
+	for deadline := time.Now().Add(30 * time.Second); !stopped && time.Now().Before(deadline); {
+		before := m.DeviceHashes[1].Load()
+		time.Sleep(time.Second)
+		stopped = m.DeviceHashes[1].Load() == before
+	}
+	close(quit)
+	if err := <-done; err != nil {
+		t.Fatalf("the miner stopped with %v — a switched-off card must not stop it:\n%s", err, buf.String())
+	}
+	node.mu.Lock()
+	defer node.mu.Unlock()
+	if len(node.got) != 0 {
+		t.Fatalf("%d blocks with wrong nonces were submitted", len(node.got))
+	}
+	if n := strings.Count(buf.String(), "does not meet the target by the reference hash"); n != int(gpuMaxBadShares) {
+		t.Fatalf("%d wrong nonces logged, want %d:\n%s", n, gpuMaxBadShares, buf.String())
+	}
+	if !stopped {
+		t.Fatalf("the switched-off card kept hashing")
 	}
 }
 

@@ -35,6 +35,7 @@ namespace {
     X(hipInit, hipError_t, (unsigned))                                                                \
     X(hipGetDeviceCount, hipError_t, (int *))                                                         \
     X(hipSetDevice, hipError_t, (int))                                                                \
+    X(hipSetDeviceFlags, hipError_t, (unsigned))                                                      \
     X(hipDeviceGetName, hipError_t, (char *, int, hipDevice_t))                                       \
     X(hipDeviceTotalMem, hipError_t, (size_t *, hipDevice_t))                                         \
     X(hipDeviceGetAttribute, hipError_t, (int *, hipDeviceAttribute_t, int))                          \
@@ -251,6 +252,14 @@ extern "C" PMC_API void *pmc_create(int dev, char *err, int err_cap) {
     c->dev = dev;
     const char *what = "hipSetDevice";
     hipError_t e = a->hipSetDevice(dev);
+    if (e == hipSuccess && pmh_wait_blocking()) {
+        // Before anything is created on the card (tune.h, pmh_wait_blocking). On Windows the flag on
+        // the device is what counts — a blocking event alone kept spinning. If the runtime refuses it,
+        // the card still mines, only with the old wait.
+        if (a->hipSetDeviceFlags(hipDeviceScheduleBlockingSync) != hipSuccess) a->hipGetLastError();
+    }
+    if (pmh_tune_log_on()) fprintf(stderr, "powm GPU %d: the host waits for a launch %s\n", dev,
+                                   pmh_wait_blocking() ? "asleep (blocking sync)" : "as the runtime chooses");
     if (e == hipSuccess) {
         // hipModuleLoadData picks this card's ISA from the bundle; a card that is not in it (wave64
         // GCN/CDNA, or a newer RDNA than the build knows) fails here, not later with a wrong hash.

@@ -64,6 +64,13 @@ extern "C" PMC_API void *pmc_create(int dev, char *err, int err_cap) {
     memset(c, 0, sizeof *c);
     c->dev = dev;
     cudaError_t e = cudaSetDevice(dev);
+    if (e == cudaSuccess && pmh_wait_blocking()) {
+        // Before anything is created on the card (tune.h, pmh_wait_blocking). If the runtime refuses
+        // it, the card still mines, only with the old wait.
+        if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess) cudaGetLastError();
+    }
+    if (pmh_tune_log_on()) fprintf(stderr, "powm GPU %d: the host waits for a launch %s\n", dev,
+                                   pmh_wait_blocking() ? "asleep (blocking sync)" : "as the runtime chooses");
     if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking);
     if (e == cudaSuccess) e = cudaMalloc(&c->header, 80);
     if (e == cudaSuccess) e = cudaMalloc(&c->target, 32);
