@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
   # release.yml calls this instead of copying the steps: the -gencode list has to stay identical
   # between a plain build and a release, and two copies of it would drift. The inputs let the same
-  # steps build a second plugin for an older toolkit (Pascal, sm_61, which CUDA 13 dropped) without a
+  # steps build a second plugin for an older toolkit (Pascal sm_61 and Volta sm_70, which CUDA 13 dropped) without a
   # copy of the job; they default to the main CUDA 13 / sm_75..120 build, so push and the plain call
   # are unchanged.
   workflow_call:
@@ -84,7 +84,7 @@ jobs:
 
       # The default architecture list is the one the .so is built with and it has to stay the same:
       # a release has to run on the same range of cards on both systems. The Pascal build overrides
-      # it (sm_61, which CUDA 13 dropped).
+      # it (sm_61 and sm_70, which CUDA 13 dropped).
       - name: Build %OUT_DLL%
         shell: cmd
         working-directory: machinahash-cuda

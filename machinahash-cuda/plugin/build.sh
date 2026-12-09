@@ -6,7 +6,8 @@
 #   plugin/build.sh                 # in nvidia/cuda (needs docker)
 #   NO_DOCKER=1 plugin/build.sh     # the local nvcc (CUDA 13), same flags
 #
-# Pascal (sm_61) needs CUDA 12: ARCH="-gencode arch=compute_61,code=sm_61", as .github/workflows/release.yml does.
+# Pascal (sm_61) and Volta (sm_70) need CUDA 12: ARCH="-gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70",
+# as .github/workflows/release.yml does.
 #
 # Either way, check the result against the test vectors before mining with it (README).
 # cudart is linked statically — the plugin only needs the driver (libcuda.so, CUDA 13 → driver >= 580).

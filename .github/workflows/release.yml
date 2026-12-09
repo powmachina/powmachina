@@ -68,10 +68,11 @@ jobs:
           path: machinahash-cuda/bin/libpowm-cuda.so
           if-no-files-found: error
 
-  # The GPU plugin for Pascal (sm_61 — GTX 10xx, P104/P106). CUDA 13 dropped Pascal, so it needs an
-  # older toolkit and ships as a separate, opt-in asset rather than inside the archive: a miner on a
-  # Pascal card downloads it and points --cuda-lib at it. Build only, verified on a card by hand.
-  # sm_60 too so a P100 is covered, and the PTX so a Pascal variant with no cubin still JITs.
+  # The GPU plugin for Pascal and Volta (sm_61 — GTX 10xx, P104/P106; sm_70 — Titan V, V100). CUDA 13
+  # dropped both, so it needs an older toolkit and ships as a separate, opt-in asset rather than
+  # inside the archive: a miner on such a card downloads it and points --cuda-lib at it. Build only,
+  # verified on a card by hand. sm_60 too so a P100 is covered, sm_70 so a Volta runs native code
+  # instead of JIT-compiling the Pascal PTX, and the PTX so a variant with no cubin still JITs.
   linux-plugin-pascal:
     runs-on: ubuntu-latest
     container: nvidia/cuda:12.6.3-devel-ubuntu24.04
@@ -84,7 +85,7 @@ jobs:
           mkdir -p bin
           nvcc -O3 -std=c++17 \
             -gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 \
-            -gencode arch=compute_61,code=compute_61 \
+            -gencode arch=compute_70,code=sm_70 -gencode arch=compute_61,code=compute_61 \
             -shared -Xcompiler -fPIC -cudart static -o bin/libpowm-cuda-pascal.so plugin/powm_cuda.cu
           for s in pmc_abi pmc_device_count pmc_device_info pmc_create pmc_destroy \
                    pmc_set_epoch pmc_set_job pmc_search pmc_hash pmc_config; do
@@ -141,7 +142,7 @@ jobs:
       cuda_version: ${{ vars.CUDA12_VERSION || '12.6.3' }}
       cuda_sha256: ${{ vars.CUDA12_WIN_SHA256 }}
       installer_url: ${{ vars.CUDA12_WIN_URL }}
-      gencode: "-gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_61,code=compute_61"
+      gencode: "-gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -gencode arch=compute_61,code=compute_61"
       output: "powm-cuda-pascal.dll"
       artifact: "powm-cuda-pascal-windows-x64"
       # CUDA 12.x does not support the Visual Studio on the default runner, so build on the one that
@@ -256,7 +257,7 @@ jobs:
             find artifacts -path 'artifacts/wallet-*' -type f \
               \( -name '*setup.exe' -o -name '*.deb' -o -name '*.AppImage' -o -name '*.rpm' \) -print0)
 
-          # The opt-in Pascal plugins (sm_61), if they were built — standalone assets, not in the
+          # The opt-in Pascal/Volta plugins (sm_61, sm_70), if they were built — standalone assets, not in the
           # archives. The Windows one is there only when windows-plugin-pascal ran.
           for f in artifacts/powm-cuda-pascal-linux-x64/libpowm-cuda-pascal.so \
                    artifacts/powm-cuda-pascal-windows-x64/powm-cuda-pascal.dll; do
@@ -298,10 +299,10 @@ jobs:
           sha256sum --ignore-missing -c SHA256SUMS
           \`\`\`
 
-          **Pascal GPUs (GTX 10xx, P104/P106 — sm_61).** CUDA 13 dropped Pascal, so the bundled plugin
-          has no kernel for these cards. A separate plugin ships for them — \`libpowm-cuda-pascal.so\`
+          **Pascal and Volta GPUs (GTX 10xx, P104/P106 — sm_61; Titan V, V100 — sm_70).** CUDA 13
+          dropped both, so the bundled plugin has no kernel for these cards. A separate plugin ships for them — \`libpowm-cuda-pascal.so\`
           (and \`powm-cuda-pascal.dll\` on Windows): download it, put it beside the miner and run with
-          \`--cuda-lib <path-to-the-pascal-plugin>\`.
+          \`--cuda-lib <path-to-the-pascal-plugin>\` (the same file serves Volta).
 
           Testnet coins do not move to mainnet, which starts from a new genesis. What each address
           mines is kept in a snapshot before every testnet reset, so mine to an address you keep.
