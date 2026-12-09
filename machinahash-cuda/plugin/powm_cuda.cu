@@ -1,14 +1,30 @@
 // libpowm-cuda — the implementation. The kernel is the same mh1.cuh that passed 500/500 vectors
 // bit-exact (tests/test_lanes.cu); this is only the wrapper: the DAG on the card, the search and the
 // grid tuning.
+//
+// At every epoch the search kernel is compiled once more (NVRTC, linked in statically) with that
+// epoch's RANDMATH sequence as literals: the per-step switch and the index arithmetic fold away
+// (~13 % on a Titan V power-limited to 135 W, k_search 168 → 128 registers; nothing on an RTX PRO
+// 6000, which is bound by memory, not by instructions). It is the same source — kernel_src.h is a
+// generated copy of src/ — and pmc_hash runs the same compiled code, so the miner's check against
+// internal/mh at every epoch covers it. When NVRTC fails (or POWM_GPU_SPECIALIZE=0) the generic
+// kernel, compiled by nvcc with the sequence in constant memory, mines instead.
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <nvrtc.h>
 
 #include "../src/dag.cuh"
 #include "../src/mh1.cuh"
 #include "../src/mh1_fast.cuh"
 #include "../src/search.cuh"
 #include "../src/tune.h"
+#include "kernel_src.h"
 #include "powm_cuda.h"
 
 struct Ctx {
@@ -23,6 +39,11 @@ struct Ctx {
     int tpb, blocks;
     uint32_t per_thread;
     bool epoch_ready, job_ready;
+    // The per-epoch kernels; special = they are loaded and used instead of the generic ones.
+    cudaLibrary_t lib;
+    cudaKernel_t k_search_e, k_one_e;
+    uint8_t lib_ops[RANDMATH_OPS * 3];
+    bool special;
 };
 
 static int fail(char *err, int cap, const char *what, cudaError_t e) {
@@ -34,6 +55,152 @@ static int fail(char *err, int cap, const char *what, cudaError_t e) {
         cudaError_t e_ = (x);                           \
         if (e_ != cudaSuccess) return fail(err, err_cap, what, e_); \
     } while (0)
+
+static bool env_on(const char *name, bool dflt) {
+    const char *v = getenv(name);
+    if (!v || !*v) return dflt;
+    return strcmp(v, "0") != 0;
+}
+
+// ---------------------------------------------------------------- the per-epoch kernel
+
+// One compiled epoch per architecture, shared by the cards of a rig: eight cards compile once.
+struct EpochBuild {
+    int arch;
+    uint8_t ops[RANDMATH_OPS * 3];
+    std::vector<char> cubin;
+    std::string search_name, one_name;
+};
+static std::mutex g_builds_mu;
+static std::vector<EpochBuild> g_builds;
+
+// Compiles search.cuh with MH_EPOCH_OPS for sm_<arch>. Returns "" or why it failed.
+static std::string compile_epoch(int arch, const uint8_t *ops, EpochBuild &out) {
+    std::string src = "#define MH_EPOCH_OPS";
+    for (int i = 0; i < RANDMATH_OPS; i++)
+        src += " MH_STEP(" + std::to_string(i) + "u, " + std::to_string(ops[i * 3]) + "u, " +
+               std::to_string(ops[i * 3 + 1]) + "u, " + std::to_string(ops[i * 3 + 2]) + "u)";
+    src += "\n#include \"search.cuh\"\n";
+    nvrtcProgram prog = nullptr;
+    nvrtcResult rc = nvrtcCreateProgram(&prog, src.c_str(), "powm_epoch.cu", pmc_src_count, pmc_src_texts,
+                                        pmc_src_names);
+    if (rc != NVRTC_SUCCESS) return std::string("nvrtcCreateProgram: ") + nvrtcGetErrorString(rc);
+    nvrtcAddNameExpression(prog, "k_search");
+    nvrtcAddNameExpression(prog, "k_one");
+    std::string arch_opt = "--gpu-architecture=sm_" + std::to_string(arch);
+    const char *opts[] = {arch_opt.c_str(), "--std=c++17"};
+    rc = nvrtcCompileProgram(prog, 2, opts);
+    std::string why;
+    if (rc != NVRTC_SUCCESS) {
+        why = std::string("nvrtc ") + arch_opt + ": " + nvrtcGetErrorString(rc);
+        size_t n = 0;
+        if (nvrtcGetProgramLogSize(prog, &n) == NVRTC_SUCCESS && n > 1) {
+            std::string log(n, '\0');
+            nvrtcGetProgramLog(prog, &log[0]);
+            log.resize(strnlen(log.c_str(), n));
+            size_t eol = log.find('\n');
+            why += " — " + log.substr(0, eol == std::string::npos ? 200 : eol);
+        }
+    } else {
+        const char *ks = nullptr, *k1 = nullptr;
+        size_t n = 0;
+        if (nvrtcGetLoweredName(prog, "k_search", &ks) != NVRTC_SUCCESS ||
+            nvrtcGetLoweredName(prog, "k_one", &k1) != NVRTC_SUCCESS || nvrtcGetCUBINSize(prog, &n) != NVRTC_SUCCESS ||
+            n == 0) {
+            why = "nvrtc: no cubin";
+        } else {
+            out.search_name = ks;
+            out.one_name = k1;
+            out.cubin.resize(n);
+            if (nvrtcGetCUBIN(prog, out.cubin.data()) != NVRTC_SUCCESS) why = "nvrtcGetCUBIN";
+        }
+    }
+    nvrtcDestroyProgram(&prog);
+    return why;
+}
+
+static void unload_epoch(Ctx *c) {
+    if (c->lib) cudaLibraryUnload(c->lib);
+    c->lib = nullptr;
+    c->special = false;
+}
+
+// Loads the per-epoch kernels onto the card (compiling them first unless another card of the same
+// architecture already did). Returns "" or why not; the caller then mines with the generic kernel.
+static std::string load_epoch(Ctx *c, const uint8_t *ops, bool log) {
+    if (c->lib && memcmp(c->lib_ops, ops, sizeof c->lib_ops) == 0) {
+        c->special = true;
+        return "";
+    }
+    unload_epoch(c);
+    cudaDeviceProp p;
+    if (cudaGetDeviceProperties(&p, c->dev) != cudaSuccess) return "cudaGetDeviceProperties";
+    const int arch = p.major * 10 + p.minor;
+    std::lock_guard<std::mutex> lock(g_builds_mu);
+    EpochBuild *b = nullptr;
+    for (auto &x : g_builds)
+        if (x.arch == arch) b = &x;
+    if (!b || memcmp(b->ops, ops, sizeof b->ops) != 0) {
+        EpochBuild nb;
+        nb.arch = arch;
+        memcpy(nb.ops, ops, sizeof nb.ops);
+        auto t0 = std::chrono::steady_clock::now();
+        std::string why = compile_epoch(arch, ops, nb);
+        if (!why.empty()) return why;
+        if (log)
+            fprintf(stderr, "powm-cuda: GPU %d: RANDMATH compiled for this epoch, sm_%d, %.1f s\n", c->dev, arch,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        if (!b) {
+            g_builds.push_back(std::move(nb));
+            b = &g_builds.back();
+        } else {
+            *b = std::move(nb);
+        }
+    }
+    cudaLibrary_t lib = nullptr;
+    cudaError_t e = cudaLibraryLoadData(&lib, b->cubin.data(), nullptr, nullptr, 0, nullptr, nullptr, 0);
+    if (e != cudaSuccess) return std::string("cudaLibraryLoadData: ") + cudaGetErrorString(e);
+    cudaKernel_t ks = nullptr, k1 = nullptr;
+    e = cudaLibraryGetKernel(&ks, lib, b->search_name.c_str());
+    if (e == cudaSuccess) e = cudaLibraryGetKernel(&k1, lib, b->one_name.c_str());
+    if (e != cudaSuccess) {
+        cudaLibraryUnload(lib);
+        return std::string("cudaLibraryGetKernel: ") + cudaGetErrorString(e);
+    }
+    c->lib = lib;
+    c->k_search_e = ks;
+    c->k_one_e = k1;
+    memcpy(c->lib_ops, ops, sizeof c->lib_ops);
+    c->special = true;
+    if (log) {
+        cudaFuncAttributes fa;
+        if (cudaFuncGetAttributes(&fa, (const void *)ks) == cudaSuccess)
+            fprintf(stderr, "powm-cuda: GPU %d: k_search %d registers (per-epoch)\n", c->dev, fa.numRegs);
+    }
+    return "";
+}
+
+static size_t smem_for(int tpb) { return (size_t)tpb * MHF_MIX_STRIDE * sizeof(uint32_t); }
+
+// Every search launch goes through here, the tuning's too: it has to measure the kernel that mines.
+static cudaError_t launch_search(Ctx *c, cudaStream_t s, int blocks, int tpb, uint64_t start, uint32_t pt) {
+    if (!c->special) {
+        k_search<<<blocks, tpb, smem_for(tpb), s>>>(c->header, c->target, start, pt, c->dag, c->items, c->hits,
+                                                    c->count);
+        return cudaGetLastError();
+    }
+    void *args[] = {&c->header, &c->target, &start, &pt, &c->dag, &c->items, &c->hits, &c->count};
+    return cudaLaunchKernel((const void *)c->k_search_e, dim3(blocks), dim3(tpb), args, smem_for(tpb), s);
+}
+
+static cudaError_t launch_one(Ctx *c, uint8_t *header, uint64_t nonce) {
+    if (!c->special) {
+        k_one<<<1, 32, smem_for(32)>>>(header, nonce, c->dag, c->items, c->out32);
+        return cudaGetLastError();
+    }
+    void *args[] = {&header, &nonce, &c->dag, &c->items, &c->out32};
+    return cudaLaunchKernel((const void *)c->k_one_e, dim3(1), dim3(32), args, smem_for(32), nullptr);
+}
 
 extern "C" PMC_API int pmc_abi(void) { return PMC_ABI; }
 
@@ -89,6 +256,7 @@ extern "C" PMC_API void pmc_destroy(void *p) {
     Ctx *c = (Ctx *)p;
     if (!c) return;
     cudaSetDevice(c->dev);
+    unload_epoch(c);
     cudaFree(c->dag);
     cudaFree(c->header);
     cudaFree(c->target);
@@ -98,8 +266,6 @@ extern "C" PMC_API void pmc_destroy(void *p) {
     cudaStreamDestroy(c->stream);
     delete c;
 }
-
-static size_t smem_for(int tpb) { return (size_t)tpb * MHF_MIX_STRIDE * sizeof(uint32_t); }
 
 // The grid tuning (src/tune.h, the same as the HIP plugin) with a zero target, so nothing is ever found.
 static void autotune(Ctx *c) {
@@ -112,9 +278,7 @@ static void autotune(Ctx *c) {
         c->dev, p.multiProcessorCount,
         [&](int tpb, int blocks, uint32_t pt) {
             cudaMemsetAsync(c->count, 0, 4, c->stream);
-            k_search<<<blocks, tpb, smem_for(tpb), c->stream>>>(c->header, c->target, 1ull << 40, pt, c->dag,
-                                                                c->items, c->hits, c->count);
-            if (cudaGetLastError() != cudaSuccess) return false;
+            if (launch_search(c, c->stream, blocks, tpb, 1ull << 40, pt) != cudaSuccess) return false;
             return cudaStreamSynchronize(c->stream) == cudaSuccess;
         },
         [&](int tpb) { return smem_for(tpb) <= (size_t)p.sharedMemPerBlock; });
@@ -151,6 +315,13 @@ extern "C" PMC_API int pmc_set_epoch(void *p, const uint32_t *cache, uint32_t ca
     cudaFree(d_cache);
     if (e != cudaSuccess) return fail(err, err_cap, "building the DAG", e);
     c->items = mh_fastmod_init(dataset_items);
+    c->special = false;
+    if (env_on("POWM_GPU_SPECIALIZE", true)) {
+        std::string why = load_epoch(c, ops, env_on("POWM_GPU_TUNE_LOG", false));
+        if (!why.empty())
+            fprintf(stderr, "powm-cuda: GPU %d: the per-epoch kernel is not available (%s), the generic one mines\n",
+                    c->dev, why.c_str());
+    }
     autotune(c);
     c->epoch_ready = true;
     c->job_ready = false;
@@ -179,9 +350,7 @@ extern "C" PMC_API int pmc_search(void *p, uint64_t start, uint64_t *out, uint32
     }
     TRY(cudaSetDevice(c->dev), "cudaSetDevice");
     TRY(cudaMemsetAsync(c->count, 0, 4, c->stream), "memset");
-    k_search<<<c->blocks, c->tpb, smem_for(c->tpb), c->stream>>>(
-        c->header, c->target, start, c->per_thread, c->dag, c->items, c->hits, c->count);
-    TRY(cudaGetLastError(), "k_search");
+    TRY(launch_search(c, c->stream, c->blocks, c->tpb, start, c->per_thread), "k_search");
     uint32_t n = 0;
     TRY(cudaMemcpyAsync(&n, c->count, 4, cudaMemcpyDeviceToHost, c->stream), "count");
     TRY(cudaStreamSynchronize(c->stream), "sync");
@@ -203,8 +372,8 @@ extern "C" PMC_API int pmc_hash(void *p, const uint8_t *header80, uint64_t nonce
     TRY(cudaMalloc(&d_h, 80), "malloc");
     cudaError_t e = cudaMemcpy(d_h, header80, 80, cudaMemcpyHostToDevice);
     if (e == cudaSuccess) {
-        k_one<<<1, 32, smem_for(32)>>>(d_h, nonce, c->dag, c->items, c->out32);
-        e = cudaDeviceSynchronize();
+        e = launch_one(c, d_h, nonce);
+        if (e == cudaSuccess) e = cudaDeviceSynchronize();
     }
     if (e == cudaSuccess) e = cudaMemcpy(out32, c->out32, 32, cudaMemcpyDeviceToHost);
     cudaFree(d_h);

@@ -72,30 +72,45 @@ __device__ __forceinline__ uint32_t mh_get_u32le(const uint8_t *p) {
 
 // ---------------------------------------------------------------- B-core
 
+// One RANDMATH step — the only definition of what an operation computes. The generic kernel feeds it
+// the epoch's sequence from constant memory; the plugin's per-epoch build (MH_EPOCH_OPS below) feeds
+// it the same triples as literals, so the switch folds away and the indices become constants.
+__device__ __forceinline__ void mh_math_step(uint32_t *mix, uint32_t k, uint32_t i, uint32_t kind,
+                                             uint32_t src, uint32_t dst) {
+    uint32_t d = (dst + k * 13u + i) % MIX_WORDS;
+    uint32_t s = (src + k * 7u + i) % MIX_WORDS;
+    uint32_t a = mix[d], b = mix[s], r;
+    switch (kind) {
+        case 0: r = a + b; break;
+        case 1: r = a * (b | 1u); break;
+        case 2: r = a ^ b; break;
+        case 3: r = mh_rotl32(a, b); break;
+        case 4: r = mh_rotr32(a, b); break;
+        case 5: r = a + (uint32_t)__clz((int)b); break;
+        case 6: r = a ^ (uint32_t)__popc(b); break;
+        case 7: {
+            uint32_t lo = min(a, b), hi = max(a, b);
+            r = lo + (hi >> 3);
+            break;
+        }
+        default: r = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); break;
+    }
+    mix[d] = r;
+}
+
+#ifdef MH_EPOCH_OPS
+// The per-epoch build (plugin/powm_cuda.cu, NVRTC): MH_EPOCH_OPS is a list of
+// MH_STEP(i, kind, src, dst) with the epoch's triples, generated on the host from the same bytes
+// that would otherwise go to MH_OPS.
+#define MH_STEP(i, kind, src, dst) mh_math_step(mix, k, (i), (kind), (src), (dst));
+__device__ __forceinline__ void mh_randmath(uint32_t *mix, uint32_t k) { MH_EPOCH_OPS }
+#else
 __device__ __forceinline__ void mh_randmath(uint32_t *mix, uint32_t k) {
 #pragma unroll
-    for (int i = 0; i < RANDMATH_OPS; i++) {
-        uint32_t d = ((uint32_t)MH_OPS[i].dst + k * 13u + (uint32_t)i) % MIX_WORDS;
-        uint32_t s = ((uint32_t)MH_OPS[i].src + k * 7u + (uint32_t)i) % MIX_WORDS;
-        uint32_t a = mix[d], b = mix[s], r;
-        switch (MH_OPS[i].kind) {
-            case 0: r = a + b; break;
-            case 1: r = a * (b | 1u); break;
-            case 2: r = a ^ b; break;
-            case 3: r = mh_rotl32(a, b); break;
-            case 4: r = mh_rotr32(a, b); break;
-            case 5: r = a + (uint32_t)__clz((int)b); break;
-            case 6: r = a ^ (uint32_t)__popc(b); break;
-            case 7: {
-                uint32_t lo = min(a, b), hi = max(a, b);
-                r = lo + (hi >> 3);
-                break;
-            }
-            default: r = (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32); break;
-        }
-        mix[d] = r;
-    }
+    for (int i = 0; i < RANDMATH_OPS; i++)
+        mh_math_step(mix, k, (uint32_t)i, MH_OPS[i].kind, MH_OPS[i].src, MH_OPS[i].dst);
 }
+#endif
 
 __device__ __forceinline__ void mh_compress_round(uint32_t *mix) {
     uint8_t buf[MH_DOMAIN_BCORE_LEN + 5 + MIX_WORDS * 4];

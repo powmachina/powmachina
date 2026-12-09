@@ -20,8 +20,10 @@ ARCH=${ARCH:-"-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=
  -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 \
  -gencode arch=compute_120,code=compute_120"}
 mkdir -p bin
+# NVRTC (the per-epoch kernel) is linked statically like cudart: the plugin still needs only the driver.
 NVCC=(nvcc -O3 -std=c++17 $ARCH -shared -Xcompiler -fPIC -cudart static
-    ${EXTRA:-} -Xptxas -v -o "bin/${OUT:-libpowm-cuda.so}" plugin/powm_cuda.cu)
+    ${EXTRA:-} -Xptxas -v -o "bin/${OUT:-libpowm-cuda.so}" plugin/powm_cuda.cu
+    -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static)
 if [[ "${NO_DOCKER:-}" == 1 ]] || ! command -v docker >/dev/null 2>&1; then
     command -v nvcc >/dev/null 2>&1 || { echo "no docker and no nvcc — install one of them" >&2; exit 1; }
     exec "${NVCC[@]}"
