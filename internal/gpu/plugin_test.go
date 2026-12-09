@@ -238,6 +238,98 @@ func TestPluginMainnetEpoch(t *testing.T) {
 	}
 }
 
+// Many RANDMATH sequences, not one: the vectors are all epoch 0 and the mainnet test is epoch 1, and
+// those two together never use one of the nine operations. The CUDA plugin also compiles a kernel
+// per epoch with the sequence baked in, so every epoch is a different program. Each epoch here goes
+// through pmc_hash and pmc_search and is checked against internal/mh on the 8 MiB test DAG.
+func TestPluginEpochs(t *testing.T) {
+	p := testPlugin(t)
+	if testing.Short() {
+		t.Skip("-short")
+	}
+	const epochs = 12 // the first epoch count that uses all nine operations
+	kinds := map[uint8]bool{}
+	for e := uint64(0); e < epochs; e++ {
+		for _, op := range mh.NewRandMath(e).OpsRaw() {
+			kinds[op[0]] = true
+		}
+	}
+	if len(kinds) != 9 {
+		t.Fatalf("epochs 0..%d use %d of the 9 operations — raise the count", epochs-1, len(kinds))
+	}
+	params := mh.TestDag(0)
+	cache := mh.BuildCache(params)
+	dag := mh.BuildFullDagFrom(cache)
+	h := mh.NewHasher()
+	defer h.Close()
+	var header [80]byte
+	for i := range header {
+		header[i] = byte(i*53 + 17)
+	}
+	var target [32]byte // ~1 hash in 8192
+	for i := range target {
+		target[i] = 0xff
+	}
+	target[0], target[1] = 0x00, 0x07
+	for _, info := range p.Devices() {
+		d, err := p.Open(info.Index)
+		if err != nil {
+			t.Fatalf("GPU %d: %v", info.Index, err)
+		}
+		hits := 0
+		for e := uint64(0); e < epochs; e++ {
+			math := mh.NewRandMath(e)
+			if err := d.SetEpoch(cache.Words(), uint32(params.DatasetItems()), math.OpsRaw()); err != nil {
+				d.Close()
+				t.Fatalf("GPU %d epoch %d: %v", info.Index, e, err)
+			}
+			for i := uint64(0); i < 4; i++ {
+				nonce := e*1_000_003 + i*0x9e3779b97f4a7c15
+				got, err := d.Hash(&header, nonce)
+				if err != nil {
+					d.Close()
+					t.Fatalf("GPU %d epoch %d: %v", info.Index, e, err)
+				}
+				want, err := h.HashWithDag(dag, math, &header, nonce, mh.LaneG)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != want {
+					t.Errorf("GPU %d epoch %d nonce %d: want %x, got %x", info.Index, e, nonce, want, got)
+				}
+			}
+			if err := d.SetJob(&header, &target); err != nil {
+				d.Close()
+				t.Fatalf("GPU %d: %v", info.Index, err)
+			}
+			start := e << 32
+			nonces, hashes, err := d.Search(start)
+			if err != nil {
+				d.Close()
+				t.Fatalf("GPU %d epoch %d: %v", info.Index, e, err)
+			}
+			if len(nonces) == 0 {
+				t.Errorf("GPU %d epoch %d: no hit in %d hashes at ~1/8192", info.Index, e, hashes)
+			}
+			for _, n := range nonces {
+				if n-start >= hashes {
+					t.Errorf("GPU %d epoch %d: nonce %d outside [%d, +%d)", info.Index, e, n, start, hashes)
+				}
+				want, err := h.HashWithDag(dag, math, &header, n, mh.LaneG)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !mh.MeetsTarget(&want, &target) {
+					t.Errorf("GPU %d epoch %d: nonce %d does not meet the target by internal/mh", info.Index, e, n)
+				}
+			}
+			hits += len(nonces)
+		}
+		d.Close()
+		t.Logf("GPU %d %s: %d epochs, 4 hashes each + %d search hits match internal/mh", info.Index, info.Name, epochs, hits)
+	}
+}
+
 // Load("") picks the plugin next to the binary that sees a card: run the compiled test binary from a
 // directory with the plugins in it (go test -c), POWM_GPU_TEST_AUTO=<the file name it should pick>.
 func TestPluginAutoLoad(t *testing.T) {
