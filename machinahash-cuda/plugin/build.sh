@@ -6,9 +6,13 @@
 #   plugin/build.sh                 # in nvidia/cuda (needs docker)
 #   NO_DOCKER=1 plugin/build.sh     # the local nvcc (CUDA 13), same flags
 #
-# Pascal (sm_61) and Volta (sm_70) need CUDA 12, and at least 12.8 — the per-epoch kernel is loaded
-# with cudaLibraryLoadData, which 12.6 does not have: IMG=nvidia/cuda:12.9.1-devel-ubuntu24.04
-# ARCH="-gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70".
+# The Pascal/Volta plugin (sm_61, sm_70) needs CUDA 12 and NVRTC=1 — the per-epoch kernel, which
+# wants at least 12.8 (cudaLibraryLoadData). Built on Ubuntu 22.04: static NVRTC linked on 24.04
+# asks for glibc 2.38, on 22.04 for 2.34 like the plugin always did. As .github/workflows/release.yml:
+#
+#   NVRTC=1 OUT=libpowm-cuda-pascal.so IMG=nvidia/cuda:12.9.1-devel-ubuntu22.04 \
+#   ARCH="-gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 \
+#         -gencode arch=compute_70,code=sm_70 -gencode arch=compute_61,code=compute_61" plugin/build.sh
 #
 # Either way, check the result against the test vectors before mining with it (README).
 # cudart is linked statically — the plugin only needs the driver (libcuda.so, CUDA 13 → driver >= 580).
@@ -21,10 +25,12 @@ ARCH=${ARCH:-"-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=
  -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 \
  -gencode arch=compute_120,code=compute_120"}
 mkdir -p bin
-# NVRTC (the per-epoch kernel) is linked statically like cudart: the plugin still needs only the driver.
 NVCC=(nvcc -O3 -std=c++17 $ARCH -shared -Xcompiler -fPIC -cudart static
-    ${EXTRA:-} -Xptxas -v -o "bin/${OUT:-libpowm-cuda.so}" plugin/powm_cuda.cu
-    -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static)
+    ${EXTRA:-} -Xptxas -v -o "bin/${OUT:-libpowm-cuda.so}" plugin/powm_cuda.cu)
+# NVRTC (the per-epoch kernel) is linked statically like cudart: the plugin still needs only the driver.
+if [[ "${NVRTC:-}" == 1 ]]; then
+    NVCC+=(-DPOWM_NVRTC -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static)
+fi
 if [[ "${NO_DOCKER:-}" == 1 ]] || ! command -v docker >/dev/null 2>&1; then
     command -v nvcc >/dev/null 2>&1 || { echo "no docker and no nvcc — install one of them" >&2; exit 1; }
     exec "${NVCC[@]}"

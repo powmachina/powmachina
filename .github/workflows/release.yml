@@ -72,10 +72,14 @@ jobs:
   # dropped both, so it needs an older toolkit and ships as a separate, opt-in asset rather than
   # inside the archive: a miner on such a card downloads it and points --cuda-lib at it. Build only,
   # verified on a card by hand. sm_60 too so a P100 is covered, sm_70 so a Volta runs native code
-  # instead of JIT-compiling the Pascal PTX, and the PTX so a variant with no cubin still JITs.
+  # instead of JIT-compiling the Pascal PTX, and the PTX so a variant with no cubin still JITs. It
+  # carries the per-epoch kernel (-DPOWM_NVRTC, NVRTC linked in statically: ~11 % on a Titan V),
+  # which wants CUDA 12.8 or newer; Ubuntu 22.04 because static NVRTC linked on 24.04 asks for glibc
+  # 2.38 (HiveOS, Ubuntu 22.04 and Debian 12 have less), on 22.04 for 2.34 like before. Stripped, or
+  # the plugin is 138 MB instead of 126.
   linux-plugin-pascal:
     runs-on: ubuntu-latest
-    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v7
       - name: Build libpowm-cuda-pascal.so
@@ -86,7 +90,12 @@ jobs:
           nvcc -O3 -std=c++17 \
             -gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 \
             -gencode arch=compute_70,code=sm_70 -gencode arch=compute_61,code=compute_61 \
-            -shared -Xcompiler -fPIC -cudart static -o bin/libpowm-cuda-pascal.so plugin/powm_cuda.cu
+            -shared -Xcompiler -fPIC -cudart static -o bin/libpowm-cuda-pascal.so plugin/powm_cuda.cu \
+            -DPOWM_NVRTC -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static
+          strip --strip-unneeded bin/libpowm-cuda-pascal.so
+          # Nothing newer than glibc 2.34, or it does not load where old cards mine.
+          max=$(objdump -T bin/libpowm-cuda-pascal.so | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
+          [ "${max#GLIBC_2.}" -le 34 ] || { echo "the plugin needs $max, newer than 2.34"; exit 1; }
           for s in pmc_abi pmc_device_count pmc_device_info pmc_create pmc_destroy \
                    pmc_set_epoch pmc_set_job pmc_search pmc_hash pmc_config; do
             nm -D --defined-only bin/libpowm-cuda-pascal.so | grep -qw "$s" || { echo "$s is not exported"; exit 1; }
@@ -139,12 +148,13 @@ jobs:
     if: ${{ vars.CUDA12_WIN_URL != '' && vars.CUDA12_WIN_SHA256 != '' }}
     uses: ./.github/workflows/cuda-windows.yml
     with:
-      cuda_version: ${{ vars.CUDA12_VERSION || '12.6.3' }}
+      cuda_version: ${{ vars.CUDA12_VERSION || '12.9.1' }}
       cuda_sha256: ${{ vars.CUDA12_WIN_SHA256 }}
       installer_url: ${{ vars.CUDA12_WIN_URL }}
       gencode: "-gencode arch=compute_60,code=sm_60 -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -gencode arch=compute_61,code=compute_61"
       output: "powm-cuda-pascal.dll"
       artifact: "powm-cuda-pascal-windows-x64"
+      nvrtc: true
       # CUDA 12.x does not support the Visual Studio on the default runner, so build on the one that
       # still carries VS 2022 — the compiler this toolkit supports.
       runner: "windows-2022"

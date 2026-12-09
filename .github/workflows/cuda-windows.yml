@@ -49,6 +49,12 @@ on:
       runner:
         type: string
         default: "windows-latest"
+      # The per-epoch kernel (-DPOWM_NVRTC, NVRTC linked in statically) — the Pascal/Volta build only;
+      # the main plugin stays without it (plugin/powm_cuda.cu says why). Static NVRTC also needs
+      # user32 and ws2_32.
+      nvrtc:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,6 +68,7 @@ env:
   GENCODE: ${{ inputs.gencode || '-gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120' }}
   OUT_DLL: ${{ inputs.output || 'powm-cuda.dll' }}
   ART_NAME: ${{ inputs.artifact || 'powm-cuda-windows-x64' }}
+  NVRTC_FLAGS: ${{ inputs.nvrtc && '-DPOWM_NVRTC nvrtc_static.lib nvrtc-builtins_static.lib nvptxcompiler_static.lib user32.lib ws2_32.lib' || '' }}
 
 jobs:
   build:
@@ -93,7 +100,7 @@ jobs:
           if not exist bin mkdir bin
           nvcc --version || exit /b 1
           nvcc -O3 -std=c++17 %GENCODE% ^
-            -shared -cudart static -o bin\%OUT_DLL% plugin\powm_cuda.cu || exit /b 1
+            -shared -cudart static -o bin\%OUT_DLL% plugin\powm_cuda.cu %NVRTC_FLAGS% || exit /b 1
           dumpbin /nologo /exports bin\%OUT_DLL% > bin\exports.txt || exit /b 1
           dumpbin /nologo /dependents bin\%OUT_DLL%
 

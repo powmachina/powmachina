@@ -2,13 +2,16 @@
 // bit-exact (tests/test_lanes.cu); this is only the wrapper: the DAG on the card, the search and the
 // grid tuning.
 //
-// At every epoch the search kernel is compiled once more (NVRTC, linked in statically) with that
-// epoch's RANDMATH sequence as literals: the per-step switch and the index arithmetic fold away
-// (~13 % on a Titan V power-limited to 135 W, k_search 168 → 128 registers; nothing on an RTX PRO
-// 6000, which is bound by memory, not by instructions). It is the same source — kernel_src.h is a
-// generated copy of src/ — and pmc_hash runs the same compiled code, so the miner's check against
-// internal/mh at every epoch covers it. When NVRTC fails (or POWM_GPU_SPECIALIZE=0) the generic
-// kernel, compiled by nvcc with the sequence in constant memory, mines instead.
+// Built with -DPOWM_NVRTC (the Pascal/Volta plugin only), the plugin compiles the search kernel once
+// more at every epoch (NVRTC, linked in statically) with that epoch's RANDMATH sequence as
+// literals: the per-step switch and the index arithmetic fold away (+11 % on a Titan V
+// power-limited to 135 W, k_search 168 → 128 registers; +2 % on an RTX 3090 and nothing on an RTX
+// PRO 6000, which are bound by memory, not by instructions). It is the same source — kernel_src.h
+// is a generated copy of src/ — and pmc_hash runs the same compiled code, so the miner's check
+// against internal/mh at every epoch covers it. When NVRTC fails (or POWM_GPU_SPECIALIZE=0) the
+// generic kernel, compiled by nvcc with the sequence in constant memory, mines instead. The main
+// plugin (CUDA 13, Turing and newer) is built without it: no card there gained enough, and NVRTC
+// makes the plugin ~30× larger.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -17,14 +20,18 @@
 #include <string>
 #include <vector>
 
+#ifdef POWM_NVRTC
 #include <nvrtc.h>
+#endif
 
 #include "../src/dag.cuh"
 #include "../src/mh1.cuh"
 #include "../src/mh1_fast.cuh"
 #include "../src/search.cuh"
 #include "../src/tune.h"
+#ifdef POWM_NVRTC
 #include "kernel_src.h"
+#endif
 #include "powm_cuda.h"
 
 struct Ctx {
@@ -39,11 +46,13 @@ struct Ctx {
     int tpb, blocks;
     uint32_t per_thread;
     bool epoch_ready, job_ready;
-    // The per-epoch kernels; special = they are loaded and used instead of the generic ones.
+    // special = the per-epoch kernels are loaded and used instead of the generic ones (POWM_NVRTC).
+    bool special;
+#ifdef POWM_NVRTC
     cudaLibrary_t lib;
     cudaKernel_t k_search_e, k_one_e;
     uint8_t lib_ops[RANDMATH_OPS * 3];
-    bool special;
+#endif
 };
 
 static int fail(char *err, int cap, const char *what, cudaError_t e) {
@@ -56,6 +65,7 @@ static int fail(char *err, int cap, const char *what, cudaError_t e) {
         if (e_ != cudaSuccess) return fail(err, err_cap, what, e_); \
     } while (0)
 
+#ifdef POWM_NVRTC
 static bool env_on(const char *name, bool dflt) {
     const char *v = getenv(name);
     if (!v || !*v) return dflt;
@@ -179,6 +189,9 @@ static std::string load_epoch(Ctx *c, const uint8_t *ops, bool log) {
     }
     return "";
 }
+#else
+static void unload_epoch(Ctx *) {}
+#endif
 
 static size_t smem_for(int tpb) { return (size_t)tpb * MHF_MIX_STRIDE * sizeof(uint32_t); }
 
@@ -189,8 +202,12 @@ static cudaError_t launch_search(Ctx *c, cudaStream_t s, int blocks, int tpb, ui
                                                     c->count);
         return cudaGetLastError();
     }
+#ifdef POWM_NVRTC
     void *args[] = {&c->header, &c->target, &start, &pt, &c->dag, &c->items, &c->hits, &c->count};
     return cudaLaunchKernel((const void *)c->k_search_e, dim3(blocks), dim3(tpb), args, smem_for(tpb), s);
+#else
+    return cudaErrorInvalidValue; // special is never set without POWM_NVRTC
+#endif
 }
 
 static cudaError_t launch_one(Ctx *c, uint8_t *header, uint64_t nonce) {
@@ -198,8 +215,12 @@ static cudaError_t launch_one(Ctx *c, uint8_t *header, uint64_t nonce) {
         k_one<<<1, 32, smem_for(32)>>>(header, nonce, c->dag, c->items, c->out32);
         return cudaGetLastError();
     }
+#ifdef POWM_NVRTC
     void *args[] = {&header, &nonce, &c->dag, &c->items, &c->out32};
     return cudaLaunchKernel((const void *)c->k_one_e, dim3(1), dim3(32), args, smem_for(32), nullptr);
+#else
+    return cudaErrorInvalidValue;
+#endif
 }
 
 extern "C" PMC_API int pmc_abi(void) { return PMC_ABI; }
@@ -316,12 +337,14 @@ extern "C" PMC_API int pmc_set_epoch(void *p, const uint32_t *cache, uint32_t ca
     if (e != cudaSuccess) return fail(err, err_cap, "building the DAG", e);
     c->items = mh_fastmod_init(dataset_items);
     c->special = false;
+#ifdef POWM_NVRTC
     if (env_on("POWM_GPU_SPECIALIZE", true)) {
         std::string why = load_epoch(c, ops, env_on("POWM_GPU_TUNE_LOG", false));
         if (!why.empty())
             fprintf(stderr, "powm-cuda: GPU %d: the per-epoch kernel is not available (%s), the generic one mines\n",
                     c->dev, why.c_str());
     }
+#endif
     autotune(c);
     c->epoch_ready = true;
     c->job_ready = false;
