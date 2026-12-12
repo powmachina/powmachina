@@ -185,6 +185,20 @@ func OpenNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfi
 // would silently "not exist".
 func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
 	datadir string, opt store.Options) (*Node, uint64, error) {
+	return openNode(params, genesis, profile, datadir, opt, nil)
+}
+
+// OpenNodeWithDag is OpenNodeWith with the DAG mode set before anything is verified. Opening
+// the datadir applies the blocks stored but not applied yet, and their PoW needs an epoch: with
+// the mode set only afterwards, a -dag=light node built the full DAG there (gigabytes) and a
+// small machine was killed for the memory on every start.
+func OpenNodeWithDag(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
+	datadir string, opt store.Options, dag dagMode) (*Node, uint64, error) {
+	return openNode(params, genesis, profile, datadir, opt, &dag)
+}
+
+func openNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
+	datadir string, opt store.Options, dag *dagMode) (*Node, uint64, error) {
 	started := time.Now()
 	startup := func(stage string, done, total uint64) {
 		reportStartup(stage, done, total, time.Since(started))
@@ -198,6 +212,9 @@ func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagP
 		return nil, 0, err
 	}
 	n := newNode(params, genesis, profile, st)
+	if dag != nil {
+		n.SetDagMode(*dag)
+	}
 	n.datadir = datadir
 	if n.finality != nil {
 		signer, err := loadFinalitySigner(datadir, n.chain.GenesisID())

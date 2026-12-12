@@ -149,6 +149,9 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 	if genesis == nil {
 		log.Fatalf("network %s has no genesis", params.Name)
 	}
+	// The DAG mode is decided before the datadir is opened: opening it already verifies blocks.
+	avail, known := availableMemory()
+	dag = dagModeFor(dag, avail, known)
 	var node *Node
 	if datadir == "" {
 		log.Printf("⚠ without -datadir the chain lives in memory only — it is downloaded again after a restart")
@@ -163,8 +166,8 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 		dir = filepath.Join(dir, params.Name)
 		var height uint64
 		var err error
-		node, height, err = OpenNodeWith(params, genesis, params.DagProfile, dir,
-			store.Options{TxIndex: txIndex, AddrIndex: addrIndex})
+		node, height, err = OpenNodeWithDag(params, genesis, params.DagProfile, dir,
+			store.Options{TxIndex: txIndex, AddrIndex: addrIndex}, dag)
 		if err != nil {
 			log.Fatalf("datadir %s: %v", dir, err)
 		}
@@ -179,8 +182,6 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 	}
 
 	node.SetBanListPath(banList)
-	avail, known := availableMemory()
-	dag = dagModeFor(dag, avail, known)
 	node.SetDagMode(dag)
 	if geoipPath != "" {
 		db, err := geoip.Load(geoipPath)
