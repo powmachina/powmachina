@@ -1,0 +1,17 @@
+const assert = require("node:assert/strict");
+const { format } = require("../src/startup.js");
+const p = format({ stage: "headers", done: 35000, total: 85000, elapsed_ms: 1250 });
+assert.match(p.label, /35,000 \/ 85,000/);
+assert.match(p.detail, /1.3 s/);
+assert.equal(p.fraction, 35000 / 85000);
+assert.equal(format({stage:"database", done:0, total:0, elapsed_ms:0}).fraction, null);
+assert.equal(format({stage:"network", done:85000, total:85000, elapsed_ms:4000}).fraction, null);
+for (const value of [null, {}, {stage:"headers", done:2, total:1, elapsed_ms:0}, {stage:"headers", done:-1, total:1, elapsed_ms:0}]) assert.equal(format(value), null);
+console.log("PASS: startup count, elapsed time, phase-only state, invalid data");
+const track = require("../src/startup.js").tracker();
+const info = { startup: {stage:"database",done:0,total:0,elapsed_ms:0} };
+assert.match(track(info,1000).detail, /0.0 s/);
+assert.match(track(info,4500).detail, /3.5 s/);
+assert.equal(track({...info,startup_error:"Database already in use"},5000).error, "Database already in use");
+assert.match(track({startup:{stage:"headers",done:1,total:10,elapsed_ms:4000}},5500).detail,/4.0 s/);
+console.log("PASS: ticking clock and cached error take priority over stale progress");

@@ -79,6 +79,8 @@ type HeaderChain struct {
 	now      func() time.Time
 	// votes count the share units seen built on a block (siblings.go); nil counts none.
 	votes func(id [32]byte) uint64
+	// Bounded cache of the last normalized-work window, guarded by mu.
+	workWindow rollingWorkWindow
 }
 
 // GenesisID is the root this chain stands on. It is set once in the constructor and never
@@ -505,38 +507,17 @@ func (hc *HeaderChain) nextBitsLocked(parent *node, lane mh.Lane) (uint32, error
 
 // normalizedWorkLocked computes a block's work normalized across the lanes (SPEC §3, work.go).
 func (hc *HeaderChain) normalizedWorkLocked(parent *node, h *Header) (*big.Int, error) {
-	avg := make(map[mh.Lane]*big.Int)
-	cnt := make(map[mh.Lane]int64)
-	// 12 h at a 30 s block (it was 2 days at 120 s). Kept in blocks when the block got shorter: an
-	// average of the lanes' difficulty needs hours, not days, and every header walks the window, so
-	// four times the window would be four times the work of a sync.
-	const window = 1440
-	seen := 0
-	for n := parent; n != nil && seen < window; n = hc.byID[n.header.PrevBlock] {
-		w, err := Work(n.header.Bits)
-		if err == nil {
-			l := n.header.Lane
-			if avg[l] == nil {
-				avg[l] = big.NewInt(0)
-			}
-			avg[l].Add(avg[l], w)
-			cnt[l]++
-		}
-		seen++
-		if n.id == hc.genesis {
-			break
-		}
-	}
+	hc.prepareWorkWindowLocked(parent)
 	// A lane with no history gets its work from the genesis difficulty, so an average can be computed.
 	fallback, err := Work(hc.byID[hc.genesis].header.Bits)
 	if err != nil {
 		return nil, err
 	}
 	get := func(l mh.Lane) *big.Int {
-		if cnt[l] == 0 {
+		if hc.workWindow.count[l] == 0 {
 			return fallback
 		}
-		return new(big.Int).Div(avg[l], big.NewInt(cnt[l]))
+		return new(big.Int).Div(hc.workWindow.sum[l], big.NewInt(hc.workWindow.count[l]))
 	}
 	geo := GeoMean2(get(mh.LaneC), get(mh.LaneG))
 	return NormalizedWork(h.Bits, get(h.Lane), geo)

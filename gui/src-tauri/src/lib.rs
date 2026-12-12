@@ -14,7 +14,7 @@ use std::sync::Mutex;
 const CRLF: &str = "\r\n";
 
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
@@ -38,6 +38,32 @@ struct Backend {
     children: Mutex<Vec<CommandChild>>,
     /// RPC address of the node (our own or a given one) — the wallet asks it for blocks.
     node: Mutex<Option<String>>,
+    startup: Mutex<Option<StartupProgress>>,
+    startup_error: Mutex<Option<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StartupProgress {
+    pub stage: String,
+    pub done: u64,
+    pub total: u64,
+    pub elapsed_ms: u64,
+}
+
+fn startup_progress(line: &str) -> Option<StartupProgress> {
+    let value: StartupProgress = serde_json::from_str(line.trim().strip_prefix("POWM_STARTUP ")?).ok()?;
+    if !matches!(value.stage.as_str(), "database" | "headers" | "stored_blocks" | "tx_index" | "address_index" | "finality" | "mempool" | "network")
+        || value.done > value.total {
+        return None;
+    }
+    Some(value)
+}
+
+fn node_startup_error(line: &str) -> Option<String> {
+    let text = line.to_ascii_lowercase();
+    if text.contains("store:") && ["used by another process", "lock hold by current process", "lock held", "resource temporarily unavailable", "could not acquire lock"].iter().any(|s| text.contains(s)) {
+        Some("The database is already in use by another node. Close that node before reopening the wallet.".into())
+    } else { None }
 }
 
 /// The UI asks for connection state. **No token is returned** — it stays in Rust and never
@@ -46,6 +72,8 @@ struct Backend {
 pub struct RpcInfo {
     pub ready: bool,
     pub network: String,
+    pub startup: Option<StartupProgress>,
+    pub startup_error: Option<String>,
 }
 
 #[tauri::command]
@@ -54,6 +82,8 @@ fn rpc_info(state: State<'_, Backend>) -> RpcInfo {
     RpcInfo {
         ready: g.is_some(),
         network: g.map(|r| r.network).unwrap_or_default(),
+        startup: state.startup.lock().ok().and_then(|g| g.clone()),
+        startup_error: state.startup_error.lock().ok().and_then(|g| g.clone()),
     }
 }
 
@@ -369,6 +399,9 @@ fn spawn_node(
         .shell()
         .sidecar("powmachinad")?
         .env("POWM_RPC_TOKEN", token.to_string())
+        // The node prints its restore progress (POWM_STARTUP lines) only when asked; the boot
+        // screen shows it.
+        .env("POWM_STARTUP_PROGRESS", "1")
         .args([
             format!("--{net}"),
             "--datadir".into(),
@@ -390,12 +423,21 @@ fn spawn_node(
                     String::from_utf8_lossy(b).to_string()
                 }
                 CommandEvent::Terminated(t) => {
+                    h.state::<Backend>().startup_error.lock().unwrap().get_or_insert_with(||
+                        "The node stopped. Close the wallet and open it again using the PowMachina Wallet shortcut.".into());
                     let _ = h.emit("node-exited", format!("{t:?}"));
                     continue;
                 }
                 _ => continue,
             };
             eprint!("[node] {line}");
+            if let Some(error) = node_startup_error(&line) {
+                *h.state::<Backend>().startup_error.lock().unwrap() = Some(error);
+            }
+            // Cache the latest update so a late-loading or reloaded page cannot miss it.
+            if let Some(progress) = startup_progress(&line) {
+                *h.state::<Backend>().startup.lock().unwrap() = Some(progress);
+            }
             // The node reports its RPC address only once the system assigns it. Starting
             // the wallet earlier would point it at a port that does not exist.
             if line.contains("RPC listening on ") {
@@ -406,6 +448,7 @@ fn spawn_node(
                         if first {
                             let wtoken = new_token();
                             if let Err(e) = spawn_wallet(&h, &net, &wtoken, &node_token) {
+                                *state.startup_error.lock().unwrap() = Some("The wallet backend could not start. Close the app and try again.".into());
                                 eprintln!("[gui] the wallet failed to start: {e}");
                             }
                         }
@@ -469,6 +512,7 @@ fn spawn_wallet(
                     String::from_utf8_lossy(b).to_string()
                 }
                 CommandEvent::Terminated(t) => {
+                    *h.state::<Backend>().startup_error.lock().unwrap() = Some("The wallet backend stopped. Close the app and try again.".into());
                     let _ = h.emit("wallet-rpc-exited", format!("{t:?}"));
                     continue;
                 }
@@ -488,7 +532,7 @@ fn spawn_wallet(
                     eprintln!("[gui] wallet listening on http://{addr}");
                     let _ = h.emit(
                         "wallet-rpc-ready",
-                        RpcInfo { ready: true, network: rpc.network.clone() },
+                        RpcInfo { ready: true, network: rpc.network.clone(), startup: None, startup_error: None },
                     );
                 }
             }
@@ -511,6 +555,22 @@ fn listen_addr(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{http_body, listen_addr, quote_decimals};
+
+    #[test]
+    fn database_lock_is_reported_without_waiting_for_rpc() {
+        let error = super::node_startup_error("datadir X: store: The process cannot access the file because it is being used by another process.").unwrap();
+        assert!(error.contains("already in use"));
+        assert!(super::node_startup_error("ordinary log").is_none());
+    }
+
+    #[test]
+    fn startup_progress_only_accepts_known_complete_records() {
+        let p = super::startup_progress(r#"POWM_STARTUP {"stage":"headers","done":1024,"total":85000,"elapsed_ms":1234}"#).unwrap();
+        assert_eq!((p.done, p.total, p.elapsed_ms), (1024, 85000, 1234));
+        for line in ["ordinary log line", "POWM_STARTUP {}", r#"POWM_STARTUP {"stage":"headers","done":3,"total":2,"elapsed_ms":0}"#, r#"POWM_STARTUP {"stage":"unknown","done":0,"total":0,"elapsed_ms":0}"#] {
+            assert!(super::startup_progress(line).is_none());
+        }
+    }
 
     #[test]
     fn amounts_reach_the_page_as_text() {

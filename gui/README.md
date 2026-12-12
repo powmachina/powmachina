@@ -36,6 +36,13 @@ available it stays light from the start. `POWM_DAG=full` verifies every share (~
 whole time, at the price of a slower first sync. `POWM_NODE=host:port` skips the bundled node
 and uses an existing one (then `POWM_RPC_TOKEN` is required).
 
+**Startup progress.** The GUI starts the node with `POWM_STARTUP_PROGRESS=1`, and the node then
+prints `POWM_STARTUP` JSON records to stdout while it restores the chain from disk, before its RPC
+is up: the stage, headers loaded / total and the elapsed time. The boot screen shows them
+("Loading headers… 32,100 / 85,519"), and a database locked by another node shows as an error
+right away instead of a two-minute timeout. The count is the restore from disk, not a network
+sync. A node given through `POWM_NODE` sends no such records.
+
 ## Windows installer
 
 The `wallet-gui` workflow on GitHub, run by hand through **Run workflow** with a platform

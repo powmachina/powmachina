@@ -150,13 +150,19 @@ function led(node, share, cols = 40) {
 }
 
 async function boot() {
+  const startup = NodeStartup.tracker();
   // The node starts first and the wallet waits for its address, so this can take tens of
   // seconds (building the DAG). Hence the long wait and a message that says what we wait for.
   for (let i = 0; i < 480; i++) {
-    led($("boot-led"), 1);
     const info = await invoke("rpc_info");
+    const progress = startup(info, performance.now());
+    if (progress && progress.error) return fatal(progress.error);
     if (info && info.ready) { rpc = info; break; }
-    if (i === 20) $("boot-text").textContent = "Starting the node — the first run takes a moment…";
+    led($("boot-led"), progress && progress.fraction !== null ? progress.fraction : 1);
+    if (progress) {
+      $("boot-text").textContent = progress.label;
+      $("boot-detail").textContent = progress.detail;
+    } else if (i === 20) $("boot-text").textContent = "Starting the node — the first run takes a moment…";
     await new Promise((r) => setTimeout(r, 250));
   }
   if (!rpc) return fatal("The wallet did not start. Close the app and open it again.");
@@ -184,10 +190,14 @@ function fatal(text) {
   stopPolling();
   clear($("boot-led"));
   $("boot-text").textContent = text;
+  $("boot-detail").textContent = "";
   show("boot");
 }
 listen("wallet-rpc-exited", () => fatal("The wallet backend stopped. Close the app and open it again — your coins are safe."));
-listen("node-exited", () => fatal("The node stopped. Close the app and open it again — your coins are safe."));
+listen("node-exited", async () => {
+  const info = await invoke("rpc_info");
+  fatal(info.startup_error || "The node stopped. Close the app and open it again — your coins are safe.");
+});
 
 // ---------- before a wallet is open ----------
 

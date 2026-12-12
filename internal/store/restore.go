@@ -24,6 +24,12 @@ import (
 //
 // It returns the height the node continues at.
 func (s *Store) Restore(hc *chain.HeaderChain) (uint64, error) {
+	return s.RestoreWithProgress(hc, nil)
+}
+
+// RestoreWithProgress reports loaded/total headers on the caller's goroutine.
+// It does not report unvalidated disk blocks as applied or change validation.
+func (s *Store) RestoreWithProgress(hc *chain.HeaderChain, progress func(uint64, uint64)) (uint64, error) {
 	// The headers are loaded up to **headerTip**, not up to tip: there can be more headers than
 	// applied blocks and without them the node would not know which bodies it is missing.
 	top, herr := s.HeaderTip()
@@ -35,6 +41,9 @@ func (s *Store) Restore(hc *chain.HeaderChain) (uint64, error) {
 		return 0, terr
 	}
 	if herr != nil && terr != nil {
+		if progress != nil {
+			progress(0, 0)
+		}
 		return 0, nil // fresh storage
 	}
 	// The higher of the two marks is taken, not just headerTip. A datadir whose header mark lags
@@ -43,6 +52,9 @@ func (s *Store) Restore(hc *chain.HeaderChain) (uint64, error) {
 	tip := top
 	if herr != nil || (terr == nil && applied.Height > top.Height) {
 		tip = applied
+	}
+	if progress != nil {
+		progress(0, tip.Height)
 	}
 
 	// The genesis is already in HeaderChain from the constructor; we only check that it matches the storage.
@@ -77,6 +89,9 @@ func (s *Store) Restore(hc *chain.HeaderChain) (uint64, error) {
 			default:
 				return 0, fmt.Errorf("store: the header at height %d cannot be loaded: %w", h, err)
 			}
+		}
+		if progress != nil && (h%1024 == 0 || h == tip.Height) {
+			progress(h, tip.Height)
 		}
 	}
 	return tip.Height, nil

@@ -185,6 +185,11 @@ func OpenNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfi
 // would silently "not exist".
 func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
 	datadir string, opt store.Options) (*Node, uint64, error) {
+	started := time.Now()
+	startup := func(stage string, done, total uint64) {
+		reportStartup(stage, done, total, time.Since(started))
+	}
+	startup("database", 0, 0)
 	if err := os.MkdirAll(datadir, 0o700); err != nil {
 		return nil, 0, fmt.Errorf("datadir: %w", err)
 	}
@@ -234,13 +239,15 @@ func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagP
 		return nil, 0, fmt.Errorf("reconciling the UTXO set with the active branch failed: %w", err)
 	}
 
-	height, err := st.Restore(n.chain)
+	progress := func(done, total uint64) { startup("headers", done, total) }
+	height, err := st.RestoreWithProgress(n.chain, progress)
 	if err != nil {
 		st.Close()
 		return nil, 0, fmt.Errorf("restore from the datadir failed: %w", err)
 	}
 	// Blocks stored on disk but not applied yet — a crash between writing a body and applying
 	// it is a normal state, not an error.
+	startup("stored_blocks", height, height)
 	if applied, err := st.ApplyStored(height+1000, store.ApplyHooks{
 		Validate: func(b *chain.Block) error {
 			if err := b.ValidateBlock(st, params); err != nil {
@@ -261,9 +268,11 @@ func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagP
 	// The transaction index has to cover the whole chain, otherwise older transactions would
 	// silently "not exist" — and that looks like a valid answer, not like an error.
 	if opt.TxIndex && !st.TxIndexReady() {
+		startup("tx_index", 0, height)
 		log.Printf("rebuilding the transaction index from scratch (up to height %d)…", height)
 		t0 := time.Now()
 		if err := st.ReindexTxs(func(h, tip uint64) {
+			startup("tx_index", h, tip)
 			if h > 0 {
 				log.Printf("  reindex %d / %d", h, tip)
 			}
@@ -274,9 +283,11 @@ func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagP
 		log.Printf("transaction index done in %s", time.Since(t0).Round(time.Millisecond))
 	}
 	if opt.AddrIndex && !st.AddrIndexReady() {
+		startup("address_index", 0, height)
 		log.Printf("rebuilding the address index from scratch (up to height %d)…", height)
 		t0 := time.Now()
 		if err := st.ReindexAddrs(func(h, tip uint64) {
+			startup("address_index", h, tip)
 			if h > 0 {
 				log.Printf("  address reindex %d / %d", h, tip)
 			}
@@ -287,11 +298,15 @@ func OpenNodeWith(params chain.NetParams, genesis *chain.Header, profile mh.DagP
 		log.Printf("address index done in %s", time.Since(t0).Round(time.Millisecond))
 	}
 
+	startup("finality", height, height)
 	n.loadFinality()
 
 	// The mempool comes last: transactions are checked against a finished UTXO set and the
 	// height the node really stands on.
+	startup("mempool", height, height)
 	n.loadMempool(height, time.Now())
+	startup("network", height, height)
+	log.Printf("startup: restored local state through header %d in %s", height, time.Since(started).Round(time.Millisecond))
 	return n, height, nil
 }
 
