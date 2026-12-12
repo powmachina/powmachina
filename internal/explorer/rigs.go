@@ -14,6 +14,11 @@ import (
 // hashrate is the node's own estimate from the shares the device sends, and the agent is the line
 // the miner announces at login — both are for display only; nothing a reward depends on is in here.
 //
+// A miner connected to a node of its own reports to nobody — but its shares travel the whole network,
+// and every share carries its payout address and lane under the PoW. getsharerates estimates every
+// address's hashrate from them, so the page lists those addresses too, marked as mining through their
+// own node: no worker, no version, no device count — a share does not carry those.
+//
 // The device's address on the network (its IP) is NOT carried out: the node knows it — it is in the
 // node's getstratuminfo — but Rig has no field for it, so it is dropped when the answer is decoded
 // and never reaches the page.
@@ -34,6 +39,23 @@ type Rig struct {
 	HashrateC float64  `json:"hashrate_c"`
 	HashrateG float64  `json:"hashrate_g"`
 	Conns     int      `json:"conns"`
+	// OwnNode: a row from the network's shares (getsharerates), not from a public stratum — the
+	// address mines through a node of its own; worker, version and counters are not known.
+	OwnNode bool `json:"-"`
+}
+
+// shareRates is getsharerates: the hashrate of every address from the shares the node holds.
+type shareRates struct {
+	TakesShares bool    `json:"takes_shares"`
+	Window      float64 `json:"window_s"`
+	HashrateC   float64 `json:"hashrate_c"`
+	HashrateG   float64 `json:"hashrate_g"`
+	Miners      []struct {
+		Address   string  `json:"address"`
+		Shares    int     `json:"shares"`
+		HashrateC float64 `json:"hashrate_c"`
+		HashrateG float64 `json:"hashrate_g"`
+	} `json:"miners"`
 }
 
 // stratumInfo is one node's getstratuminfo answer. A worker's `remote` field has no home in Rig, so
@@ -44,11 +66,14 @@ type stratumInfo struct {
 
 // rigsData is the Rigs page.
 type rigsData struct {
-	Rigs   []Rig
-	LaneC  int     // devices mining lane C
-	LaneG  int     // devices mining lane G
-	TotalC float64 // summed lane-C hashrate estimate, H/s
-	TotalG float64
+	Rigs    []Rig
+	Devices int     // rows from a public stratum
+	OwnNode int     // rows of addresses mining through their own node
+	LaneC   int     // rows mining lane C
+	LaneG   int     // rows mining lane G
+	TotalC  float64 // lane-C hashrate estimate, H/s: the network's when the node knows it
+	TotalG  float64
+	Network bool // the totals are the whole network's (getsharerates), not the rows' sum
 }
 
 // formatHashrateFloat formats an estimate in H/s, reusing the string formatter so the units match
@@ -130,7 +155,13 @@ func (s *Server) gatherRigs(ctx context.Context) []Rig {
 		}
 		out = append(out, a.rig)
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sortRigs(out)
+	return out
+}
+
+// sortRigs orders the rows the fastest first, then by accepted shares, then by address.
+func sortRigs(out []Rig) {
+	sort.SliceStable(out, func(i, j int) bool {
 		hi, hj := out[i].HashrateC+out[i].HashrateG, out[j].HashrateC+out[j].HashrateG
 		if hi != hj {
 			return hi > hj
@@ -140,16 +171,62 @@ func (s *Server) gatherRigs(ctx context.Context) []Rig {
 		}
 		return out[i].Address < out[j].Address
 	})
-	return out
 }
 
-// handleRigs shows the devices mining on the public stratum right now.
+// ownNodeRigs adds a row for every address the network's shares show mining that no public stratum
+// reported. An address that is on a public stratum keeps its stratum rows only: the network's
+// estimate for it includes those same shares, and the page cannot tell which part came from where.
+func ownNodeRigs(rigs []Rig, net *shareRates) []Rig {
+	if net == nil {
+		return rigs
+	}
+	seen := make(map[string]bool, len(rigs))
+	for _, r := range rigs {
+		seen[r.Address] = true
+	}
+	for _, m := range net.Miners {
+		if seen[m.Address] || m.HashrateC+m.HashrateG <= 0 {
+			continue
+		}
+		r := Rig{Address: m.Address, HashrateC: m.HashrateC, HashrateG: m.HashrateG, OwnNode: true}
+		if m.HashrateC > 0 {
+			r.Lanes = append(r.Lanes, "C")
+		}
+		if m.HashrateG > 0 {
+			r.Lanes = append(r.Lanes, "G")
+		}
+		rigs = append(rigs, r)
+	}
+	sortRigs(rigs)
+	return rigs
+}
+
+// handleRigs shows the devices mining on the public stratum right now, and the addresses mining
+// through a node of their own.
 func (s *Server) handleRigs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
 	rigs := s.gatherRigs(ctx)
+	// A full node's view of the network's shares (RatesNode, else the main node). A node without the
+	// full DAG takes no shares,
+	// and an older one does not know the call: the page is then the public stratum only, as before.
+	var net *shareRates
+	var sr shareRates
+	rates := s.cli
+	if s.cfg.RatesNode != nil {
+		rates = s.cfg.RatesNode
+	}
+	if err := rates.Call(ctx, "getsharerates", nil, &sr); err == nil && sr.TakesShares {
+		net = &sr
+	}
+	rigs = ownNodeRigs(rigs, net)
 	d := rigsData{Rigs: rigs}
 	for _, rg := range rigs {
+		if rg.OwnNode {
+			d.OwnNode++
+		} else {
+			d.Devices++
+		}
 		d.TotalC += rg.HashrateC
 		d.TotalG += rg.HashrateG
 		for _, l := range rg.Lanes {
@@ -160,6 +237,9 @@ func (s *Server) handleRigs(w http.ResponseWriter, r *http.Request) {
 				d.LaneG++
 			}
 		}
+	}
+	if net != nil {
+		d.TotalC, d.TotalG, d.Network = net.HashrateC, net.HashrateG, true
 	}
 	s.render(w, r, "rigs.html", "Rigs", "rigs", d)
 }

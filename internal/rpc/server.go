@@ -100,6 +100,9 @@ type Backend interface {
 	// SharePool sums the node's share pool by payout program; `full` is false on a node that
 	// holds no full DAG and so takes no shares.
 	SharePool() (full bool, tally map[[32]byte]chain.ShareTally)
+	// ShareWork is the work behind the shares on the applied tip's branch, settled or not, by
+	// payout program and lane, and the seconds it was found over (getsharerates).
+	ShareWork() (full bool, work map[[32]byte]chain.ShareWork, seconds float64)
 	// Credits is the credit state of the applied tip (the Sharepool spec §5): the pot, the height
 	// it is at, how many keys hold a credit and the
 	// entries with the most recent last share, at least `limit` of them (more when the cut falls
@@ -378,6 +381,8 @@ func (s *Server) dispatch(req request) (any, error) {
 		return s.getBlockHash(req.Params)
 	case "getsharepool":
 		return s.getSharePool()
+	case "getsharerates":
+		return s.getShareRates()
 	case "getcredits":
 		return s.getCredits(req.Params)
 	case "getsharegeo":
@@ -1178,6 +1183,51 @@ func (s *Server) getSharePool() (any, error) {
 	out := s.tallyOut(tally)
 	out["takes_shares"] = full
 	return out, nil
+}
+
+// getShareRates estimates the hashrate of every address mining on the network from the shares the
+// node holds — whichever node a miner is connected to, its shares come here over the network. It is
+// the same estimate the stratum server makes per connection, over the share expiry (8 blocks)
+// instead: for display, and noisy for a small miner, which finds few shares in a few minutes.
+func (s *Server) getShareRates() (any, error) {
+	full, work, secs := s.backend.ShareWork()
+	type row struct {
+		addr   string
+		shares int
+		c, g   float64
+	}
+	rate := func(w *big.Int) float64 {
+		if w == nil || secs <= 0 {
+			return 0
+		}
+		f, _ := new(big.Float).Quo(new(big.Float).SetInt(w), big.NewFloat(secs)).Float64()
+		return f
+	}
+	rows := make([]row, 0, len(work))
+	var totalC, totalG float64
+	for p, w := range work {
+		a, err := s.backend.AddressOf(chain.ScriptVersionBasic, p[:])
+		if err != nil {
+			a = hex.EncodeToString(p[:])
+		}
+		r := row{a, w.Shares, rate(w.Work[mh.LaneC]), rate(w.Work[mh.LaneG])}
+		totalC += r.c
+		totalG += r.g
+		rows = append(rows, r)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if hi, hj := rows[i].c+rows[i].g, rows[j].c+rows[j].g; hi != hj {
+			return hi > hj
+		}
+		return rows[i].addr < rows[j].addr
+	})
+	miners := make([]map[string]any, 0, min(len(rows), MaxTallyMiners))
+	for _, r := range rows[:min(len(rows), MaxTallyMiners)] {
+		miners = append(miners, map[string]any{"address": r.addr, "shares": r.shares,
+			"hashrate_c": r.c, "hashrate_g": r.g})
+	}
+	return map[string]any{"takes_shares": full, "window_s": secs, "miner_count": len(rows),
+		"hashrate_c": totalC, "hashrate_g": totalG, "miners": miners}, nil
 }
 
 // MaxCredits caps the entries getcredits lists; `count` still counts every one.

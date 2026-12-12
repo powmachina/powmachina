@@ -2,8 +2,11 @@ package chain
 
 import (
 	"bytes"
+	"math/big"
 	"slices"
 	"sync"
+
+	"powmachina/internal/mh"
 )
 
 // SharePool keeps the verified shares that a block could still settle (the Sharepool spec §1):
@@ -80,6 +83,52 @@ func (p *SharePool) TallyWhere(keep func(id, prev [32]byte) bool) map[[32]byte]S
 		t.Shares++
 		t.Units += ps.share.Commit.Units()
 		out[ps.share.Commit.Payout] = t
+	}
+	return out
+}
+
+// ShareWork is one payout program's work in the pool: its shares and, per lane, the hashes a
+// device is expected to compute to find them. For display only (the explorer's hashrate estimate);
+// nothing in consensus reads it.
+type ShareWork struct {
+	Shares int
+	Work   [2]*big.Int // indexed by mh.Lane; nil = no share of that lane
+}
+
+// WorkWhere sums the expected hashes behind the shares built on a parent `keep` says yes to, by
+// payout program and lane. A share of weight k on a block target T stands for
+// 2^256 / ((T+1) × SharesPerLaneBlock / 2^k) hashes — the same estimate the stratum server makes
+// from the shares a connection sends. A share whose bits do not decode is left out.
+func (p *SharePool) WorkWhere(keep func(prev [32]byte) bool) map[[32]byte]ShareWork {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	two256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	out := make(map[[32]byte]ShareWork)
+	for _, ps := range p.shares {
+		h := &ps.share.Header
+		if h.Lane > mh.LaneG || (keep != nil && !keep(h.PrevBlock)) {
+			continue
+		}
+		target, err := CompactToBig(h.Bits)
+		if err != nil {
+			continue
+		}
+		bound := new(big.Int).Add(target, big.NewInt(1))
+		bound.Mul(bound, big.NewInt(SharesPerLaneBlock))
+		bound.Rsh(bound, uint(ps.share.Commit.Weight))
+		// As ShareTarget: never above the largest hash there is, never zero.
+		if bound.Cmp(two256) > 0 {
+			bound.Set(two256)
+		} else if bound.Sign() == 0 {
+			bound.SetInt64(1)
+		}
+		w := out[ps.share.Commit.Payout]
+		w.Shares++
+		if w.Work[h.Lane] == nil {
+			w.Work[h.Lane] = new(big.Int)
+		}
+		w.Work[h.Lane].Add(w.Work[h.Lane], new(big.Int).Quo(two256, bound))
+		out[ps.share.Commit.Payout] = w
 	}
 	return out
 }

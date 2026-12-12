@@ -222,6 +222,35 @@ func (n *Node) SharePool() (bool, map[[32]byte]chain.ShareTally) {
 	})
 }
 
+// ShareWork is the work behind the shares on the applied tip's branch, by payout program and lane,
+// and the seconds it was found over — for RPC getsharerates, the hashrate of every address mining
+// on the network, whichever node its miner is connected to (the explorer's Rigs page).
+//
+// Unlike SharePool it counts settled shares too: a share a block has paid was work all the same.
+// The window opens when the oldest block of the expiry was found — shares build on it or on a
+// block after it — and is at least one block time, so a fresh tip does not divide by nothing.
+func (n *Node) ShareWork() (bool, map[[32]byte]chain.ShareWork, float64) {
+	full := n.epochs.isFull()
+	n.applyMu.RLock()
+	defer n.applyMu.RUnlock()
+	st, err := n.store.Tip()
+	if err != nil {
+		return full, nil, 0
+	}
+	branch := n.shareBranch(st.ID)
+	var oldest uint32
+	for id := range branch {
+		if h, ok := n.chain.HeaderByID(id); ok && (oldest == 0 || h.Time < oldest) {
+			oldest = h.Time
+		}
+	}
+	if oldest == 0 {
+		return full, nil, 0
+	}
+	secs := max(time.Since(time.Unix(int64(oldest), 0)).Seconds(), chain.BlockTime.Seconds())
+	return full, n.shares.WorkWhere(func(prev [32]byte) bool { return branch[prev] }), secs
+}
+
 // Credits is the credit state of the applied tip, for getcredits: one address's entry, or the
 // most recent ones. It reads only what it answers, not the whole state.
 func (n *Node) Credits(addr string, limit int) (int64, uint64, int, []chain.CreditEntry, error) {

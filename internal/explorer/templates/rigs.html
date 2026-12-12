@@ -1,10 +1,12 @@
 {{define "rigs.html"}}{{template "top" .}}
 {{$d := .Data}}
-<p class="note lead">The devices mining on the chain's public stratum right now, as the nodes report
-them. Lane <b>MachinaHash-C</b> is RandomX on the processor, lane <b>MachinaHash-G</b> runs on the
-graphics card. The hashrate is each node's <b>estimate</b> from the shares a device sends, and the
-version is what the miner announces at login — both are for display only, and neither is anything a
-reward depends on. A device's network address is not shown.</p>
+<p class="note lead">Who is mining right now. Rows with a worker are devices on the chain's public
+stratum, as the nodes report them; rows marked <b>own node</b> are addresses mining through a node of
+their own, seen from the shares they send to the network — for those only the address and the
+hashrate are known. Lane <b>MachinaHash-C</b> is RandomX on the processor, lane <b>MachinaHash-G</b>
+runs on the graphics card. The hashrate is an <b>estimate</b> from shares, and the version is what the
+miner announces at login — both are for display only, and neither is anything a reward depends on.
+A device's network address is not shown.</p>
 <div class="scroll">
 <table>
   <thead><tr>
@@ -21,6 +23,20 @@ reward depends on. A device's network address is not shown.</p>
   </tr></thead>
   <tbody>
   {{range $d.Rigs}}
+  {{if .OwnNode}}
+    <tr>
+      <td>{{template "miner" .Address}}</td>
+      <td class="dim">own node</td>
+      <td class="chips">{{range .Lanes}}{{template "lanetag" .}}{{end}}</td>
+      <td class="num">{{hashf .HashrateC}}</td>
+      <td class="num">{{hashf .HashrateG}}</td>
+      <td class="num dim">—</td>
+      <td class="num dim">—</td>
+      <td class="num dim">—</td>
+      <td class="dim">—</td>
+      <td class="num dim">—</td>
+    </tr>
+  {{else}}
     <tr>
       <td>{{template "miner" .Address}}</td>
       <td class="mono">{{if .Worker}}{{.Worker}}{{else}}<span class="dim">—</span>{{end}}{{if gt .Conns 1}} <span class="dim">×{{.Conns}}</span>{{end}}</td>
@@ -33,18 +49,20 @@ reward depends on. A device's network address is not shown.</p>
       <td class="mono">{{if .Agent}}{{.Agent}}{{else}}<span class="dim">—</span>{{end}}</td>
       <td class="num dim">{{since .Since}}</td>
     </tr>
+  {{end}}
   {{else}}
-    <tr><td colspan="10" class="dim">No devices are mining on the public stratum right now.</td></tr>
+    <tr><td colspan="10" class="dim">Nobody is mining right now.</td></tr>
   {{end}}
   </tbody>
 </table>
 </div>
 {{if $d.Rigs}}
 <p class="meta">
-  <span>devices <b>{{len $d.Rigs}}</b></span>
+  <span>public stratum <b>{{$d.Devices}}</b></span>
+  {{if $d.OwnNode}}<span>own node <b>{{$d.OwnNode}}</b></span>{{end}}
   <span>lane C <b>{{$d.LaneC}}</b> · {{hashf $d.TotalC}}</span>
   <span>lane G <b>{{$d.LaneG}}</b> · {{hashf $d.TotalG}}</span>
-  <span>the hashrate is an estimate from shares; the version is self-reported</span>
+  <span>{{if $d.Network}}the totals are the whole network's, from the shares of the last 8 blocks{{else}}the hashrate is an estimate from shares{{end}}; the version is self-reported</span>
 </p>
 {{end}}
 {{template "bottom" .}}{{end}}

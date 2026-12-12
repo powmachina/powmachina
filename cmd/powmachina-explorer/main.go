@@ -29,6 +29,7 @@ func main() {
 	network := flag.String("network", "", "network name for the header (empty = ask the node)")
 	timeout := flag.Duration("timeout", 10*time.Second, "limit for a single request")
 	geoNodes := flag.String("geo-nodes", "", "more node RPC URLs whose share countries the SharePool map adds, comma separated (token: POWM_GEO_RPC_TOKEN)")
+	ratesNode := flag.String("rates-node", "", "RPC URL of a full-DAG node the Rigs page asks for every address's hashrate (getsharerates; token: POWM_RATES_RPC_TOKEN); empty = the main node")
 	flag.Parse()
 
 	// The token comes from a file or from the environment, never from an argument: arguments
@@ -49,11 +50,16 @@ func main() {
 			geo = append(geo, explorer.NewClient(u, os.Getenv("POWM_GEO_RPC_TOKEN"), 3*time.Second))
 		}
 	}
+	var rates *explorer.Client
+	if u := strings.TrimSpace(*ratesNode); u != "" {
+		rates = explorer.NewClient(u, os.Getenv("POWM_RATES_RPC_TOKEN"), 3*time.Second)
+	}
 	srv, err := explorer.NewServer(cli, explorer.Config{
-		BasePath: *base,
-		Network:  *network,
-		Timeout:  *timeout,
-		GeoNodes: geo,
+		BasePath:  *base,
+		Network:   *network,
+		Timeout:   *timeout,
+		GeoNodes:  geo,
+		RatesNode: rates,
 	})
 	if err != nil {
 		log.Fatalf("explorer: %v", err)

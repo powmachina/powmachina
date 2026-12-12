@@ -129,6 +129,14 @@ func (f *fakeBackend) SubmitShare(*chain.Share) (bool, error) { return false, er
 func (f *fakeBackend) SharePool() (bool, map[[32]byte]chain.ShareTally) {
 	return false, nil
 }
+
+// ShareWork: two payout programs over 120 s — one mining both lanes, one lane G only.
+func (f *fakeBackend) ShareWork() (bool, map[[32]byte]chain.ShareWork, float64) {
+	return true, map[[32]byte]chain.ShareWork{
+		{1}: {Shares: 3, Work: [2]*big.Int{big.NewInt(1200), big.NewInt(2400)}},
+		{2}: {Shares: 5, Work: [2]*big.Int{nil, big.NewInt(120_000)}},
+	}, 120
+}
 func (f *fakeBackend) ShareGeo() (bool, int, map[string]int, map[string]uint64, int, uint64) {
 	return true, 30, map[string]int{"DE": 2, "FI": 5}, map[string]uint64{"DE": 9, "FI": 5, "US": 1}, 3, 4
 }
@@ -1178,6 +1186,42 @@ func TestGetShareGeo(t *testing.T) {
 	}
 	if c[0].Country != "FI" || c[1].Country != "DE" || c[1].Seen != 9 || c[2].Country != "US" || c[2].Shares != 0 {
 		t.Fatalf("order: %+v", c)
+	}
+}
+
+// getsharerates: the hashrate of each address from its shares' work over the window, the fastest
+// first, with the network's sum per lane.
+func TestGetShareRates(t *testing.T) {
+	srv := NewServer(&fakeBackend{height: 1}, "secret")
+	var res struct {
+		Result struct {
+			TakesShares bool    `json:"takes_shares"`
+			Window      float64 `json:"window_s"`
+			Count       int     `json:"miner_count"`
+			C           float64 `json:"hashrate_c"`
+			G           float64 `json:"hashrate_g"`
+			Miners      []struct {
+				Address string  `json:"address"`
+				Shares  int     `json:"shares"`
+				C       float64 `json:"hashrate_c"`
+				G       float64 `json:"hashrate_g"`
+			} `json:"miners"`
+		} `json:"result"`
+	}
+	callJSON(t, srv, "getsharerates", nil, &res)
+	r := res.Result
+	if !r.TakesShares || r.Window != 120 || r.Count != 2 || r.C != 10 || r.G != 1020 || len(r.Miners) != 2 {
+		t.Fatalf("%+v", r)
+	}
+	if m := r.Miners[0]; m.Shares != 5 || m.C != 0 || m.G != 1000 {
+		t.Fatalf("fastest first: %+v", r.Miners)
+	}
+	if m := r.Miners[1]; m.Shares != 3 || m.C != 10 || m.G != 20 {
+		t.Fatalf("both lanes: %+v", r.Miners)
+	}
+	want, _ := address.Encode(chain.RegTest.Bech32HRP, chain.ScriptVersionBasic, append([]byte{2}, make([]byte, 31)...))
+	if r.Miners[0].Address != want {
+		t.Fatalf("address %q, want %q", r.Miners[0].Address, want)
 	}
 }
 

@@ -35,6 +35,9 @@ type Config struct {
 	// GeoNodes are more nodes whose share countries the SharePool map sums with the main node's:
 	// the public nodes the network's shares come in through (getsharegeo).
 	GeoNodes []*Client
+	// RatesNode answers getsharerates for the Rigs page — a node with the full DAG, which holds the
+	// network's shares. Nil = ask the main node.
+	RatesNode *Client
 }
 
 func (c *Config) applyDefaults() {

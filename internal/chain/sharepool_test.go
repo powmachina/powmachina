@@ -2,6 +2,7 @@ package chain
 
 import (
 	"errors"
+	"math/big"
 	"testing"
 
 	"powmachina/internal/mh"
@@ -55,5 +56,43 @@ func TestSharePool(t *testing.T) {
 	}
 	if _, err := NewSettlement([]*Share{c}, tip+3); !errors.Is(err, ErrShareDepth) {
 		t.Fatal("the expired share could still be encoded")
+	}
+}
+
+// WorkWhere is the stratum server's estimate summed by payout and lane: a share stands for
+// 2^256 / (its share target + 1) hashes, whatever its weight, and a parent off the branch is left out.
+func TestSharePoolWork(t *testing.T) {
+	_, _, share := settleChain(t)
+	p := NewSharePool(10)
+	a, b, c := share(1, 1, mh.LaneC, 1), share(3, 1, mh.LaneG, 2), share(2, 2, mh.LaneG, 3)
+	b.Commit.Weight = 3
+	for _, s := range []*Share{a, b, c} {
+		p.Add(s, [32]byte{byte(s.Header.Nonce)})
+	}
+	expected := func(s *Share) *big.Int {
+		tgt, err := ShareTarget(s.Header.Bits, s.Commit.Weight)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound := new(big.Int).Add(new(big.Int).SetBytes(tgt[:]), big.NewInt(1))
+		return new(big.Int).Quo(new(big.Int).Lsh(big.NewInt(1), 256), bound)
+	}
+	w := p.WorkWhere(nil)
+	one, two := w[a.Commit.Payout], w[c.Commit.Payout]
+	if one.Shares != 2 || one.Work[mh.LaneC].Cmp(expected(a)) != 0 || one.Work[mh.LaneG].Cmp(expected(b)) != 0 {
+		t.Fatalf("payout 1: %+v", one)
+	}
+	if two.Shares != 1 || two.Work[mh.LaneC] != nil || two.Work[mh.LaneG].Cmp(expected(c)) != 0 {
+		t.Fatalf("payout 2: %+v", two)
+	}
+	if a.Header.Bits == b.Header.Bits {
+		if want := new(big.Int).Lsh(expected(a), uint(b.Commit.Weight-a.Commit.Weight)); expected(b).Cmp(want) != 0 {
+			t.Fatalf("a weight %d share is not 2^%d times the work of a weight %d one", b.Commit.Weight,
+				b.Commit.Weight-a.Commit.Weight, a.Commit.Weight)
+		}
+	}
+	off := p.WorkWhere(func(prev [32]byte) bool { return prev != c.Header.PrevBlock })
+	if _, ok := off[c.Commit.Payout]; ok {
+		t.Fatal("a share off the branch was counted")
 	}
 }
