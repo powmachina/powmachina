@@ -933,6 +933,15 @@ func (n *Node) acceptHeaders(peer *p2p.Peer, headers []*chain.Header) (int, erro
 	defer n.verifyingHeaders.Add(-1)
 	added, tipMoved, invalidSeen := 0, false, 0
 	for _, h := range headers {
+		// A message carries up to 2,000 headers, and on a light node a lane G header costs ~100 ms
+		// of PoW: finishing the batch held a shutdown for over a minute and a half. Close waits for
+		// this goroutine, so it stops between headers; what is verified so far is filed, the rest
+		// comes again after the restart.
+		select {
+		case <-n.closing:
+			return added, errNodeClosing
+		default:
+		}
 		// The height in a header is whatever the peer wrote there. The epoch — a DAG of gigabytes
 		// and a RandomX cache — is built only once the header links to a block we know, at the
 		// height that follows it, and passes every other check that costs nothing.
