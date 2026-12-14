@@ -166,10 +166,15 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 		dir = filepath.Join(dir, params.Name)
 		var height uint64
 		var err error
-		node, height, err = OpenNodeWithDag(params, genesis, params.DagProfile, dir,
+		var movedTo string
+		node, height, movedTo, err = openNodeReplacingForeign(params, genesis, params.DagProfile, dir,
 			store.Options{TxIndex: txIndex, AddrIndex: addrIndex}, dag)
 		if err != nil {
 			log.Fatalf("datadir %s: %v", dir, err)
+		}
+		if movedTo != "" {
+			log.Printf("datadir %s held a chain with another genesis (the %s before a reset) — moved aside to %s, "+
+				"starting the new chain; the old directory can be deleted", dir, params.Name, movedTo)
 		}
 		log.Printf("datadir %s — continuing at height %d", dir, height)
 	}

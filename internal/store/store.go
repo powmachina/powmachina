@@ -99,6 +99,9 @@ var (
 	ErrNoTxIndex = errors.New("store: the transaction index is not enabled (-txindex)")
 	// ErrNoAddrIndex means the storage does not keep an address index.
 	ErrNoAddrIndex = errors.New("store: the address index is not enabled (-addrindex)")
+	// ErrForeignGenesis means the directory holds a chain with another genesis — another network,
+	// or the same network before a reset. The storage refuses it rather than overwrite it.
+	ErrForeignGenesis = errors.New("store: the datadir belongs to another network")
 )
 
 // Store is the persistent storage. It is safe for concurrent use — Pebble handles that itself.

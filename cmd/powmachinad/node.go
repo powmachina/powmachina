@@ -197,6 +197,28 @@ func OpenNodeWithDag(params chain.NetParams, genesis *chain.Header, profile mh.D
 	return openNode(params, genesis, profile, datadir, opt, &dag)
 }
 
+// openNodeReplacingForeign opens the datadir like OpenNodeWithDag, but on a test network it does
+// not stop at a datadir from before a reset. The testnet's genesis changes with every reset, and a
+// node updated across one found its old chain in the same directory and refused to start — in the
+// wallet GUI with nothing the user could act on. The old directory is moved aside next to the new
+// one (`testnet.replaced-<time>`), never deleted, and the node starts the new chain.
+//
+// Mainnet keeps refusing: its genesis never changes, so a foreign chain there means a mistake the
+// operator has to look at, not a reset.
+func openNodeReplacingForeign(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
+	datadir string, opt store.Options, dag dagMode) (n *Node, height uint64, movedTo string, err error) {
+	n, height, err = OpenNodeWithDag(params, genesis, profile, datadir, opt, dag)
+	if err == nil || !errors.Is(err, store.ErrForeignGenesis) || params.Magic == chain.MainNet.Magic {
+		return n, height, "", err
+	}
+	movedTo = datadir + ".replaced-" + time.Now().UTC().Format("20060102T150405Z")
+	if rerr := os.Rename(datadir, movedTo); rerr != nil {
+		return nil, 0, "", fmt.Errorf("%w; moving it aside to %s failed: %v", err, movedTo, rerr)
+	}
+	n, height, err = OpenNodeWithDag(params, genesis, profile, datadir, opt, dag)
+	return n, height, movedTo, err
+}
+
 func openNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
 	datadir string, opt store.Options, dag *dagMode) (*Node, uint64, error) {
 	started := time.Now()

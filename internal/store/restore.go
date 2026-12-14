@@ -63,8 +63,7 @@ func (s *Store) RestoreWithProgress(hc *chain.HeaderChain, progress func(uint64,
 		return 0, fmt.Errorf("store: the storage has no genesis: %w", err)
 	}
 	if !hc.Has(genesisID) {
-		return 0, fmt.Errorf("store: the genesis in the storage (%x) does not belong to this network — "+
-			"probably a datadir from another network", genesisID[:6])
+		return 0, fmt.Errorf("%w: the genesis in the storage (%x) is not this network's", ErrForeignGenesis, genesisID[:6])
 	}
 
 	// The genesis is in HeaderChain from the constructor, we load from height 1.
@@ -182,8 +181,7 @@ func (s *Store) InitGenesis(h *chain.Header) error {
 	id := h.ID()
 	if existing, err := s.BlockIDAt(0); err == nil {
 		if existing != id {
-			return fmt.Errorf("store: the datadir belongs to another network (genesis %x, expected %x)",
-				existing[:6], id[:6])
+			return fmt.Errorf("%w (genesis %x, expected %x)", ErrForeignGenesis, existing[:6], id[:6])
 		}
 		return nil
 	} else if !errors.Is(err, ErrNotFound) {
