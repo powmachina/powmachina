@@ -137,6 +137,10 @@ var (
 		StratumPort:   17699,
 		WalletRPCPort: 17695,
 		Bech32HRP:     "tpowm",
+		// The lanes' seed difficulties are what the testnet ran at before this genesis (lane C
+		// ≈ 12.7 kH/s, lane G ≈ 478 kH/s), so each lane starts near its own pace — the same
+		// mechanism mainnet launches with (cmd/powm-genesis).
+		GenesisLaneBits: [2]uint32{0x1e146b71, 0x1e00943d}, // [LaneC, LaneG]
 		// The testnet seeds are on one domain and under one administrator — on mainnet it must not
 		// be like that (SECURITY.md §5), here it is deliberately simple. The records have to be
 		// **DNS only**, never proxied: behind a proxying CDN the peers would get the CDN's addresses
