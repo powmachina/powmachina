@@ -78,7 +78,9 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.27"
+          # The same Go as scripts/release.sh (its pinned golang digest): the node and wallet-rpc
+          # sidecars in the installer then come from the same toolchain as the standalone binaries.
+          go-version: "1.27.3"
           cache-dependency-path: go.sum
 
       - uses: dtolnay/rust-toolchain@stable
