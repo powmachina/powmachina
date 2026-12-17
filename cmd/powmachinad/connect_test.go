@@ -387,6 +387,7 @@ func TestOversizedPingIsRejected(t *testing.T) {
 	if _, err := conn.Handshake(ver, 0xFACE, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, conn)
 
 	if err := conn.Send(&p2p.Message{Command: p2p.CmdPing, Payload: make([]byte, 64*1024)}); err != nil {
 		t.Fatal(err)

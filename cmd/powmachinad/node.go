@@ -70,6 +70,8 @@ type Node struct {
 	shareOrphans shareOrphans
 	nonce        uint64
 	agent        string
+	release      string       // the release this node is part of (SetRelease), sent in CmdGenesis
+	genesisWatch genesisWatch // peers reporting another genesis (genesis_peers.go)
 	nodeName     string
 	minerKey     []byte     // where development mining (-mine) pays; the node has no keys otherwise
 	genMu        sync.Mutex // generatetoaddress one at a time
@@ -630,6 +632,8 @@ func (n *Node) serve(conn *p2p.Conn, ticket *p2p.Ticket) {
 	defer n.removeConn(addr)
 	log.Printf("peer %v connected (%s, height %d)", addr.IP, remote.UserAgent, remote.StartHeight)
 
+	// Which chain we stand on goes first, before anything the peer could act on (genesis_peers.go).
+	n.sendGenesis(conn)
 	n.readLoop(conn, peer, p2p.InboundPeerLimits())
 }
 
@@ -720,6 +724,8 @@ func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) {
 
 func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	switch msg.Command {
+	case p2p.CmdGenesis:
+		return n.onGenesis(peer, msg.Payload)
 	case p2p.CmdPing:
 		// The payload is sent back, so its length has to be kept in check — otherwise a peer
 		// would send a ping with a megabyte of data and we would pay for the reply.

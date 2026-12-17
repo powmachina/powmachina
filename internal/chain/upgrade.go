@@ -38,11 +38,15 @@ type UpgradeWarning struct {
 // It reads only the fork signalling already counted over the recent blocks (ForkStatus); it makes
 // no network of its own and trusts no peer. An empty result means nothing unknown is being
 // signalled above the notice threshold — not that the node is necessarily current.
+//
+// ForkStatus.Network is appended as it is: warnings the node derived from its peers (a network
+// that moved to a new genesis), so every consumer of Warnings — getinfo, the log, the degraded
+// mode — sees them without a second path.
 func (st ForkStatus) Warnings() []UpgradeWarning {
+	out := append([]UpgradeWarning(nil), st.Network...)
 	if st.Window == 0 {
-		return nil
+		return out
 	}
-	var out []UpgradeWarning
 	for _, f := range st.Forks {
 		if f.Known {
 			continue // the binary has this rule; its bit is nothing to warn about

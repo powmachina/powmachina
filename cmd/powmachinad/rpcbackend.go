@@ -349,7 +349,11 @@ func (n *Node) RichList(limit int) ([]store.RichEntry, int64, error) {
 func (n *Node) LaneStats() chain.LaneStats { return n.chain.LaneStats() }
 
 // ForkStatus implements rpc.Backend.
-func (n *Node) ForkStatus() chain.ForkStatus { return n.chain.ForkStatus() }
+func (n *Node) ForkStatus() chain.ForkStatus {
+	st := n.chain.ForkStatus()
+	st.Network = n.genesisWarnings()
+	return st
+}
 
 // Coin returns an unspent output if it still exists.
 func (n *Node) Coin(op chain.Outpoint) (chain.Coin, bool) {

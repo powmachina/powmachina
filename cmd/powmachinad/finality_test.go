@@ -258,6 +258,7 @@ func TestAttestationIsRelayed(t *testing.T) {
 		Timestamp: time.Now().Unix(), Nonce: 11, UserAgent: "/A/"}, 11, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, connA)
 	connB, err := p2p.Dial(ln.Addr().String(), params.Magic)
 	if err != nil {
 		t.Fatal(err)
@@ -267,6 +268,7 @@ func TestAttestationIsRelayed(t *testing.T) {
 		Timestamp: time.Now().Unix(), Nonce: 22, UserAgent: "/B/"}, 22, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, connB)
 	waitFor(t, 5*time.Second, func() bool {
 		node.mu.Lock()
 		defer node.mu.Unlock()

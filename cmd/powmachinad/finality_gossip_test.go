@@ -22,6 +22,7 @@ func rawPeer(t *testing.T, addr p2p.Address, nonce uint64) *p2p.Conn {
 	if _, err := conn.Handshake(ver, nonce, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, conn)
 	return conn
 }
 

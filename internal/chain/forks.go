@@ -192,6 +192,9 @@ type ForkStatus struct {
 	Blocks [len(mh.Lanes)]int
 	// Forks holds every fork that is known, scheduled or signalled by at least one block.
 	Forks []ForkState
+	// Network holds warnings the node derived from its peers rather than from the chain (the
+	// network moved to a new genesis). HeaderChain never fills it; the node does.
+	Network []UpgradeWarning
 }
 
 // ForkStatus counts the signal bits over the most recent blocks of the active branch.

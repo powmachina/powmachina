@@ -205,6 +205,7 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 	if err := node.SetNodeName(nodeName); err != nil {
 		log.Fatalf("-nodename: %v", err)
 	}
+	node.SetRelease(version)
 	if nodeName != "" {
 		log.Printf("the node will introduce itself to peers as %q", nodeName)
 	}
@@ -308,7 +309,7 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 		if err != nil {
 			log.Fatalf("stratum: cannot listen on %s: %v", stratumAddr, err)
 		}
-		srv := stratum.NewServer(node, stratum.ServerOptions{Payout: payout, MinerVersion: version})
+		srv := stratum.NewServer(node, stratum.ServerOptions{Payout: payout, MinerVersion: version, NodeNotice: node.minerNotice})
 		node.SetStratum(srv)
 		go func() {
 			if err := srv.Serve(sln); err != nil {

@@ -51,6 +51,7 @@ func TestNodeAcceptsRelayedTransaction(t *testing.T) {
 	if _, err := conn.Handshake(ver, 0xFEED, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, conn)
 
 	// A signed transaction.
 	tx := &chain.Tx{Version: 1,
@@ -149,6 +150,7 @@ func TestNodeRejectsInvalidRelayedTransaction(t *testing.T) {
 	if _, err := conn.Handshake(ver, 0xBEEF, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, conn)
 
 	// The transaction spends an output that does not exist.
 	tx := &chain.Tx{Version: 1,
@@ -272,6 +274,7 @@ func TestBodyWithoutHeaderIsIgnoredNotPunished(t *testing.T) {
 	if _, err := conn.Handshake(ver, 0xC0DE, true); err != nil {
 		t.Fatal(err)
 	}
+	expectGenesis(t, conn)
 	if err := conn.Send(&p2p.Message{Command: p2p.CmdBlock, Payload: payload}); err != nil {
 		t.Fatal(err)
 	}

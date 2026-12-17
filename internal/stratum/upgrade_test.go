@@ -1,6 +1,7 @@
 package stratum
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -78,5 +79,54 @@ func TestUpgradeNotice(t *testing.T) {
 				t.Errorf("notice echoed the agent string: %q", got)
 			}
 		})
+	}
+}
+
+// A node that knows it is on a chain the network has left tells every miner at login, ahead of the
+// miner update notice — the miner's blocks there do not count.
+func TestLoginCarriesNodeNotice(t *testing.T) {
+	f := newFakeNode(t)
+	notice := "this node is on an old regtest chain"
+	_, addr := startServer(t, f, ServerOptions{MinerVersion: "v0.2.9", NodeNotice: func() string { return notice }})
+	r := dialRaw(t, addr)
+	r.send(1, "login", LoginParams{Login: testAddr(9) + ".rig1", Agent: "powmachina-miner/v0.2.1", Lanes: []string{"C"}})
+	m := r.resp(t)
+	var res LoginResult
+	if err := json.Unmarshal(m["result"], &res); err != nil {
+		t.Fatalf("login: %s / %s", m["result"], m["error"])
+	}
+	if res.Notice != notice {
+		t.Fatalf("the login notice is %q, expected the node's %q", res.Notice, notice)
+	}
+
+	// Without anything to say about the node, the miner update notice is back.
+	_, addr = startServer(t, f, ServerOptions{MinerVersion: "v0.2.9", NodeNotice: func() string { return "" }})
+	r = dialRaw(t, addr)
+	r.send(1, "login", LoginParams{Login: testAddr(9) + ".rig1", Agent: "powmachina-miner/v0.2.1", Lanes: []string{"C"}})
+	m = r.resp(t)
+	json.Unmarshal(m["result"], &res)
+	if !strings.Contains(res.Notice, "newer PowMachina miner") {
+		t.Fatalf("the login notice is %q, expected the miner update notice", res.Notice)
+	}
+}
+
+func TestNewerRelease(t *testing.T) {
+	cases := []struct {
+		have, other     string
+		newer, knownOut bool
+	}{
+		{"v0.2.14", "v0.2.15", true, true},
+		{"v0.2.15", "v0.2.14", false, true},
+		{"v0.2.14", "v0.2.14", false, true},
+		{"v0.2.9", "v0.2.10", true, true},
+		{"dev", "v0.2.15", false, false},
+		{"v0.2.14", "", false, false},
+		{"v0.2.14", "nonsense", false, false},
+	}
+	for _, c := range cases {
+		newer, ok := NewerRelease(c.have, c.other)
+		if newer != c.newer || ok != c.knownOut {
+			t.Errorf("NewerRelease(%q, %q) = %v, %v; expected %v, %v", c.have, c.other, newer, ok, c.newer, c.knownOut)
+		}
 	}
 }

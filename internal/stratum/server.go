@@ -52,7 +52,11 @@ type ServerOptions struct {
 	// an older version, the login reply carries a notice it prints. Empty or an unstamped "dev"
 	// build turns the notice off. It is advisory only (upgrade.go).
 	MinerVersion string
-	Log          *log.Logger
+	// NodeNotice, when set, is asked at every login for a line about the node itself — that it is
+	// on a network the others have left (a testnet reset it has not been updated for). It takes
+	// precedence over the miner update notice: a miner on such a node mines blocks that do not count.
+	NodeNotice func() string
+	Log        *log.Logger
 }
 
 // Server is the node's stratum server.
@@ -336,6 +340,11 @@ func (c *sconn) serve() {
 			c.mu.Unlock()
 			res := LoginResult{ID: c.sessionID(), Network: c.s.b.Params().Name}
 			res.Notice = upgradeNotice(c.s.opt.MinerVersion, agent)
+			if c.s.opt.NodeNotice != nil {
+				if n := c.s.opt.NodeNotice(); n != "" {
+					res.Notice = n
+				}
+			}
 			c.reply(*req.ID, res, nil)
 			c.pushJobs()
 			c.askAttest()

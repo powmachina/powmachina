@@ -169,6 +169,8 @@ func (n *Node) connectOutbound(addr p2p.Address, kind p2p.PeerKind) error {
 	}
 	log.Printf("outbound connection to %v (%s)", addr.IP, kind)
 
+	// Which chain we stand on goes first, before anything the peer could act on (genesis_peers.go).
+	n.sendGenesis(conn)
 	// We ask for headers right away — otherwise the node would hang connected and learn nothing.
 	if err := n.RequestHeaders(conn); err != nil {
 		log.Printf("the headers request failed: %v", err)

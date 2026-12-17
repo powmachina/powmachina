@@ -57,6 +57,17 @@ func parseSemver(s string) (semver, bool) {
 	return v, true
 }
 
+// NewerRelease says whether release `other` is newer than `have`. ok is false when either is not a
+// clean x.y.z (an unstamped "dev" build, or whatever a peer chose to send) — then nothing can be said.
+func NewerRelease(have, other string) (newer, ok bool) {
+	h, ok1 := parseSemver(have)
+	o, ok2 := parseSemver(other)
+	if !ok1 || !ok2 {
+		return false, false
+	}
+	return h.less(o), true
+}
+
 // minerVersion pulls the version out of a miner's agent string, or false if it is not our miner or
 // the version is not a clean x.y.z.
 func minerVersion(agent string) (semver, bool) {
