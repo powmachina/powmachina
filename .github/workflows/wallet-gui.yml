@@ -126,6 +126,11 @@ jobs:
             # are not bundled into the installer. The wallet would look like it cannot start its
             # backend.
             LD="$LD -extldflags=-static"
+            # A version block and a manifest, as on the release binaries (scripts/winres.sh): a bare
+            # Go .exe is what antivirus heuristics distrust. A called workflow sees the caller's tag.
+            V=dev
+            [ "${{ github.ref_type }}" = tag ] && V="${GITHUB_REF_NAME#wallet-}"
+            scripts/winres.sh "$V" powmachina-wallet-rpc powmachinad
           fi
           for cmd in powmachina-wallet-rpc powmachinad; do
             CGO_ENABLED=1 go build -trimpath -ldflags="$LD" \

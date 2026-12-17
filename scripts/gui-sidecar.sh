@@ -25,7 +25,14 @@ esac
 # the wallet does not verify the PoW of blocks from a node, so running its own node is the only way
 # not to rely on somebody not lying to us about received payments.
 LD="-s -w"
-case "$TRIPLE" in *windows*) LD="$LD -extldflags=-static";; esac
+case "$TRIPLE" in
+	*windows*)
+		LD="$LD -extldflags=-static"
+		# A version block and a manifest, as on the release binaries.
+		"$ROOT/scripts/winres.sh" "$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)" \
+			powmachina-wallet-rpc powmachinad
+		;;
+esac
 
 for cmd in powmachina-wallet-rpc powmachinad; do
 	CGO_ENABLED=1 GOOS=$GOOS GOARCH=amd64 CC=$CC CXX=$CXX \

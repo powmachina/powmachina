@@ -46,18 +46,26 @@ COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 
 # build_win_into cross-builds the Windows binaries through mingw. It is the same pinned image, only
 # with mingw installed — so reproducibility holds just the same.
+#
+# Each binary gets a version block and a manifest (scripts/winres.sh) as rsrc_windows_amd64.syso next
+# to its main package, the only place the Go linker picks them up (-overlay does not cover .syso).
+# The source mount is read-only, so the build runs in a copy of the commit (git archive HEAD; the tree
+# is clean, see above).
 build_win_into() {
-	local dest=$1
+	local dest=$1 src
 	mkdir -p "$dest"
+	src=$(mktemp -d)
+	git -C "$ROOT" archive --format=tar -o "$src/src.tar" HEAD
 	docker run --rm \
-		-v "$ROOT":/src:ro \
+		-v "$src":/in:ro \
 		-v "$dest":/out \
 		-v powm-release-mod:/go/pkg/mod \
-		-w /src \
 		"$BUILDER" \
 		sh -euc '
 			apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-				build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 >/dev/null
+				build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 >/dev/null
+			mkdir /src && tar -xf /in/src.tar -C /src && cd /src
+			scripts/winres.sh '"$VERSION ${WIN_BINARIES[*]}"'
 			export CGO_ENABLED=1 GOOS=windows GOARCH=amd64
 			export CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++
 			# -extldflags=-static is mandatory here, not cosmetic: without it the .exe depends on
@@ -67,6 +75,7 @@ build_win_into() {
 				-ldflags="-s -w -buildid= -extldflags=-static -X main.version='"$VERSION"'" \
 				-o /out/ '"$(printf './cmd/%s ' "${WIN_BINARIES[@]}")"'
 		'
+	rm -rf "$src"
 }
 
 build_into() {
@@ -98,10 +107,12 @@ docker run --rm -v "$ROOT":/src:ro -v powm-release-mod:/go/pkg/mod -w /src \
 if [ "$MODE" = "--check" ]; then
 	a=$(mktemp -d) b=$(mktemp -d)
 	trap 'rm -rf "$a" "$b"' EXIT
-	echo "== first build"; build_into "$a"
-	echo "== second build"; build_into "$b"
+	# Both systems: the Windows build goes another way (mingw, a copy of the commit, the resources),
+	# and a difference there would show up only in the checksums of a published release.
+	echo "== first build"; build_into "$a/linux"; build_win_into "$a/windows"
+	echo "== second build"; build_into "$b/linux"; build_win_into "$b/windows"
 	echo
-	for f in "${BINARIES[@]}"; do
+	for f in $(printf 'linux/%s ' "${BINARIES[@]}") $(printf 'windows/%s.exe ' "${WIN_BINARIES[@]}"); do
 		ha=$(sha256sum "$a/$f" | cut -d' ' -f1)
 		hb=$(sha256sum "$b/$f" | cut -d' ' -f1)
 		if [ "$ha" = "$hb" ]; then
