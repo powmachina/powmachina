@@ -50,16 +50,27 @@ crowd the other out. A miner runs both at once if it has the hardware for both.
 
 ---
 
+## What you need
+
+An ordinary PC from the last ten years or so is enough.
+
+| | |
+|---|---|
+| CPU | any 64-bit x86 processor (x86-64). Hardware AES (AES-NI, in most CPUs since about 2010–2011) makes lane C several times faster; without it the miner still runs. |
+| RAM | **4 GB** to mine on the CPU (the miner holds the 2 GiB RandomX dataset), **8 GB** with your own node next to it (the node takes about 0.3–0.9 GiB, the system needs its share too). `--light` mines without the dataset, but orders of magnitude slower. |
+| GPU (optional) | NVIDIA from the GTX 10xx series (Pascal) on, AMD from the RX 5000 series (RDNA) on. The lane G DAG is 1 GiB at the start and grows by 4 MiB per epoch (~a week): about 2 GiB after five years, never more than 8 GiB. |
+| System | Windows 10 or 11 (64-bit), or 64-bit Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, Fedora 35+, RHEL 9+). Anything else: build from source. |
+
 ## Running a node
 
 Take a binary from [Releases](../../releases) — there is nothing to install.
 
 ```sh
-./powmachinad -testnet -datadir ~/.powmachina
+./powmachinad -datadir ~/.powmachina
 ```
 
-Without a network flag the node refuses to start: the mainnet genesis does not exist yet.
-`-regtest` gives you a private chain to play with.
+Without a network flag the node runs mainnet, which starts on 2026-12-21 at 09:00 UTC. `-testnet`
+joins the test network, `-regtest` gives you a private chain to play with.
 
 ```sh
 ./powmachinad -regtest -datadir ~/.powm -mine 4
@@ -70,8 +81,8 @@ The node says so at startup.
 
 ## Mining
 
-`powmachina-miner` works both lanes at once — lane C on the CPU, lane G on every NVIDIA card it
-finds. Solo against your own node, or to a pool over stratum.
+`powmachina-miner` works both lanes at once — lane C on the CPU, lane G on every NVIDIA or AMD
+card it finds. Solo against your own node, or to a pool over stratum.
 
 ```sh
 powmachina-miner --benchmark 60s                        # what this machine can do
@@ -79,8 +90,8 @@ powmachina-miner --pool stratum+tcp://host:7699 --address powm1… --worker rig1
 POWM_RPC_TOKEN=… powmachina-miner --address powm1…      # solo, against your own node
 ```
 
-The GPU side needs an NVIDIA driver 580 or newer and the `powm-cuda` plugin next to the binary;
-releases ship it. **At every epoch the miner re-checks the card against the reference
+The GPU side needs its plugin next to the binary — `powm-cuda` for NVIDIA (driver 580 or newer),
+`powm-hip` for AMD; releases ship both. **At every epoch the miner re-checks the card against the reference
 implementation** and switches off a card that disagrees, so it never mines blocks the network
 would reject.
 
@@ -152,7 +163,7 @@ vectors/                          the test vectors — the algorithm's contract
 
 ## Status
 
-The chain runs on a testnet. Before mainnet: the genesis and the seed domains.
+Mainnet starts on 2026-12-21 at 09:00 UTC (genesis `bfcc83e3…29d486c3`). The testnet runs until 2026-12-20.
 
 ## Contributing
 
