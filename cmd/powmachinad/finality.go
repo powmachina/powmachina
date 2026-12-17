@@ -38,6 +38,9 @@ func loadFinalitySigner(datadir string, genesisID [32]byte) (*finkey.Signer, err
 	if created {
 		log.Printf("finality: a new key in %s", keyPath)
 	}
+	if s.RecordIgnored != "" {
+		log.Printf("finality: %s", s.RecordIgnored)
+	}
 	return s, nil
 }
 

@@ -32,6 +32,9 @@ type Signer struct {
 	lastHeight uint64
 	lastID     [32]byte
 	signed     bool
+	// RecordIgnored says why Load did not take the record of the last signed block ("" = it did,
+	// or there was none). The caller logs it.
+	RecordIgnored string
 }
 
 // New makes a signer of a key bound to the chain `genesisID` roots; recordPath "" keeps the record in
@@ -70,10 +73,17 @@ func Load(keyPath, recordPath string, genesisID [32]byte) (s *Signer, created bo
 
 	// What it signed last. Without this a restart after a deep reorg could sign a second block at
 	// a height it already signed — the one thing a key must never do.
+	//
+	// The record names the chain it belongs to. A height means nothing on another chain: after a
+	// testnet reset the heights start from zero again, and a record from the old chain made the key
+	// refuse every height below the old tip — on 15 December 2026 almost half the quorum's weight sat
+	// there mining and not signing for eight hours. A record without a chain was written before the
+	// field existed, on a chain there is no way to tell, so it is not taken either.
 	if raw, err := os.ReadFile(recordPath); err == nil {
 		var rec struct {
-			Height uint64 `json:"height"`
-			Block  string `json:"block"`
+			Height  uint64 `json:"height"`
+			Block   string `json:"block"`
+			Genesis string `json:"genesis"`
 		}
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return nil, false, fmt.Errorf("%s: %w", recordPath, err)
@@ -82,8 +92,17 @@ func Load(keyPath, recordPath string, genesisID [32]byte) (s *Signer, created bo
 		if err != nil || len(id) != 32 {
 			return nil, false, fmt.Errorf("%s: the block is not an id", recordPath)
 		}
-		s.lastHeight, s.signed = rec.Height, true
-		copy(s.lastID[:], id)
+		switch rec.Genesis {
+		case hex.EncodeToString(genesisID[:]):
+			s.lastHeight, s.signed = rec.Height, true
+			copy(s.lastID[:], id)
+		case "":
+			s.RecordIgnored = fmt.Sprintf("%s names no chain (an older version wrote it) — ignored, height %d is not a limit here",
+				recordPath, rec.Height)
+		default:
+			s.RecordIgnored = fmt.Sprintf("%s is from another chain (genesis %.8s…) — ignored, height %d is not a limit here",
+				recordPath, rec.Genesis, rec.Height)
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, false, err
 	}
@@ -106,7 +125,8 @@ func (s *Signer) Sign(height uint64, id [32]byte) (chain.Attestation, error) {
 	}
 	if !s.signed || height != s.lastHeight {
 		if s.path != "" {
-			rec, _ := json.Marshal(map[string]any{"height": height, "block": hex.EncodeToString(id[:])})
+			rec, _ := json.Marshal(map[string]any{"height": height, "block": hex.EncodeToString(id[:]),
+				"genesis": hex.EncodeToString(s.genesisID[:])})
 			if err := WriteFileSync(s.path, rec, 0o600); err != nil {
 				return chain.Attestation{}, fmt.Errorf("finality: the signed height cannot be recorded, not signing: %w", err)
 			}

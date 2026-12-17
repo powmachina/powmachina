@@ -3,6 +3,7 @@ package finkey
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"powmachina/internal/chain"
@@ -54,5 +55,62 @@ func TestTheSignerNeverSignsTwice(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(dir, "finality.key")); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the key file: %v %v", fi.Mode(), err)
+	}
+}
+
+// The record of the last signed block belongs to one chain. After a reset the heights start again
+// from zero, and a record from the old chain must not stop the key from signing on the new one; on
+// the same chain it still holds across a restart. A record that names no chain (an older version
+// wrote it) is not taken either.
+func TestTheRecordBelongsToItsChain(t *testing.T) {
+	dir := t.TempDir()
+	keyPath, recPath := filepath.Join(dir, "finality.key"), filepath.Join(dir, "finality.signed")
+	oldChain, newChain := [32]byte{0xaa}, [32]byte{0xbb}
+	open := func(g [32]byte) *Signer {
+		t.Helper()
+		s, _, err := Load(keyPath, recPath, g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	old := open(oldChain)
+	if _, ok := sign(old, 93_843, [32]byte{1}); !ok {
+		t.Fatal("the first signature on the old chain")
+	}
+	if s := open(oldChain); s.RecordIgnored != "" {
+		t.Fatalf("the record of the same chain was ignored: %s", s.RecordIgnored)
+	} else if _, ok := sign(s, 2_881, [32]byte{2}); ok {
+		t.Fatal("on the same chain a height below the record was signed after a restart")
+	}
+
+	reset := open(newChain)
+	if reset.RecordIgnored == "" {
+		t.Fatal("a record from another chain was taken without a word")
+	}
+	if reset.Pub != old.Pub {
+		t.Fatal("the key changed")
+	}
+	if _, ok := sign(reset, 2_881, [32]byte{3}); !ok {
+		t.Fatal("after a reset the key refused a height the old chain had passed")
+	}
+	// What it signed now is the record of the new chain, and it holds.
+	if s := open(newChain); s.RecordIgnored != "" {
+		t.Fatalf("the new chain's own record was ignored: %s", s.RecordIgnored)
+	} else if _, ok := sign(s, 2_881, [32]byte{4}); ok {
+		t.Fatal("a second block at the same height was signed on the new chain")
+	}
+
+	// A record from before the field existed: no chain in it.
+	if err := os.WriteFile(recPath, []byte(`{"height":93843,"block":"`+strings.Repeat("01", 32)+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := open(newChain)
+	if legacy.RecordIgnored == "" {
+		t.Fatal("a record without a chain was taken")
+	}
+	if _, ok := sign(legacy, 2_882, [32]byte{5}); !ok {
+		t.Fatal("a record without a chain still limited the key")
 	}
 }

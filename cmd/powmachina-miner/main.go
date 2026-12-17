@@ -293,6 +293,9 @@ func openFinalityKey(spec, network string, genesisID [32]byte, logger *log.Logge
 		logger.Printf("finality: %v — mining with the pool's key", err)
 		return nil
 	}
+	if s.RecordIgnored != "" {
+		logger.Printf("finality: %s", s.RecordIgnored)
+	}
 	what := "finality key"
 	if created {
 		what = "a new finality key"
