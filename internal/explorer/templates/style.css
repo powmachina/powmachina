@@ -29,7 +29,7 @@
 :root {
   --ink: #0a0a0a;
   --ink-2: #454545;
-  --ink-3: #7a7a7a;
+  --ink-3: #6e6e6e; /* WCAG AA on --paper and --paper-2, the same as the website */
   --paper: #ffffff;
   --paper-2: #f4f4f4;
   --rule: #d8d8d8;
@@ -179,6 +179,22 @@ h2 {
 /* The first h2 right under the chainbar does not need large spacing. */
 .chainbar + h2 { margin-top: 0; }
 h2 .more { float: right; text-transform: none; letter-spacing: 0; }
+h2 .more a { display: inline-flex; align-items: center; min-height: 32px; padding: 0 4px; margin-top: -8px; }
+
+/* Skip link: the first thing a keyboard reaches, off screen until it has focus — as on the site. */
+.skip-link {
+  position: absolute;
+  left: 0.75rem;
+  top: -10rem;
+  z-index: 100;
+  padding: 0.6rem 0.9rem;
+  background: var(--ink);
+  color: var(--paper);
+  font-size: 0.875rem;
+  text-decoration: none;
+}
+.skip-link:focus { top: 0.75rem; }
+main:focus { outline: none; }
 
 .scroll { overflow-x: auto; }
 
@@ -348,7 +364,13 @@ dl.props dt:last-of-type, dl.props dd:last-of-type { border-bottom: 0; }
 /* The range switcher: ordinary links (?range=…), the page is re-rendered on the server. */
 .chart .ranges { display: flex; gap: 0.25rem; margin-left: auto; }
 .chart .ranges a {
-  padding: 0.1rem 0.45rem;
+  /* 32 px targets, the same as the menu on a phone (web audit #25). */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  min-width: 40px;
+  padding: 0 10px;
   border: 1px solid var(--rule);
   font-family: var(--mono);
   font-size: 0.75rem;

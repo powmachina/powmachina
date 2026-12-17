@@ -99,7 +99,7 @@
       <td class="num dim">{{bytes .Size}}</td>
       {{end}}
       <td>{{if .Payout}}{{template "miner" .Payout}}{{end}}</td>
-      <td class="mono dim"><a href="{{url "/block/"}}{{.ID}}">{{short .ID}}</a></td>
+      <td class="mono dim"><a href="{{url "/block/"}}{{if .Pending}}{{.Height}}{{else}}{{.ID}}{{end}}">{{short .ID}}</a></td>
     </tr>
   {{end}}
   </tbody>

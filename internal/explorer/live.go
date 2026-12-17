@@ -208,6 +208,41 @@ func liveIcon(addr string) LiveIcon {
 	return LiveIcon{Cells: cells, Color: ic.Color()}
 }
 
+// withOwnShare adds a block's own share to what its settlement credits. The chain credits the
+// closer for it like any settled share (chain.CreditStep, the Sharepool spec §3.2), but getblock's
+// settlement lists only the body's shares — without this a block that settled no other shares
+// showed "credited 0" although its closer was credited. An empty payout (no commitment) adds nothing.
+func withOwnShare(t ShareTally, payout string, weight uint8) ShareTally {
+	if payout == "" || weight >= 64 {
+		return t
+	}
+	units := uint64(1) << weight
+	miners := make([]MinerShare, 0, len(t.Miners)+1)
+	found := false
+	for _, m := range t.Miners {
+		if m.Address == payout {
+			m.Shares++
+			m.Units += units
+			found = true
+		}
+		miners = append(miners, m)
+	}
+	if !found {
+		miners = append(miners, MinerShare{Address: payout, Shares: 1, Units: units})
+		t.MinerCount++
+	}
+	sort.Slice(miners, func(i, j int) bool {
+		if miners[i].Units != miners[j].Units {
+			return miners[i].Units > miners[j].Units
+		}
+		return miners[i].Address < miners[j].Address
+	})
+	t.Miners = miners
+	t.Shares++
+	t.Units += units
+	return t
+}
+
 func liveTally(t ShareTally) LiveTally {
 	out := LiveTally{Shares: t.Shares, Units: t.Units, MinerCount: t.MinerCount, Miners: []LiveMiner{}}
 	for i, m := range t.Miners {
@@ -362,14 +397,17 @@ func (s *Server) buildLive(parent context.Context) ([]byte, error) {
 		var paid ShareTally
 		if t, ok := c.paid[b.ID]; ok {
 			paid = t
-		} else if b.Shares > 0 {
+		} else if !b.Pending() {
+			// Every block with a body is read once: besides its settlement it credits its closer's
+			// own share, and only getblock knows that share's weight.
 			var blk Block
-			if err := s.cli.Call(ctx, "getblock", map[string]any{"id": b.ID}, &blk); err == nil && blk.Settlement != nil {
-				paid = *blk.Settlement
+			if err := s.cli.Call(ctx, "getblock", map[string]any{"id": b.ID}, &blk); err == nil {
+				if blk.Settlement != nil {
+					paid = *blk.Settlement
+				}
+				paid = withOwnShare(paid, blk.Payout, blk.ShareWeight)
 				c.paid[b.ID] = paid
 			}
-		} else if !b.Pending() {
-			c.paid[b.ID] = paid
 		}
 		add(paid)
 		out.Window.Blocks++

@@ -38,6 +38,10 @@ type Config struct {
 	// RatesNode answers getsharerates for the Rigs page — a node with the full DAG, which holds the
 	// network's shares. Nil = ask the main node.
 	RatesNode *Client
+	// PublicURL is the site's origin ("https://powmachina.com") for the absolute links of the link
+	// preview (og:url, og:image). It is configured, not taken from the request's Host header, which
+	// the visitor controls.
+	PublicURL string
 }
 
 func (c *Config) applyDefaults() {
@@ -53,6 +57,10 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Timeout <= 0 {
 		c.Timeout = 10 * time.Second
+	}
+	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
+	if c.PublicURL == "" {
+		c.PublicURL = "https://powmachina.com"
 	}
 }
 
@@ -176,6 +184,11 @@ type page struct {
 	DarkHref  string
 	// Err is the error message when the page cannot be assembled.
 	Err string
+	// Query is what the visitor searched for, put back into the search field on the error page.
+	Query string
+	// URL is the page's absolute address and Site the site's origin, for the link preview.
+	URL  string
+	Site string
 }
 
 // newPage assembles a page's wrapper. The theme and its switcher belong on every page including the
@@ -183,6 +196,8 @@ type page struct {
 func (s *Server) newPage(r *http.Request, title string) page {
 	return page{
 		Title:     title,
+		URL:       s.cfg.PublicURL + r.URL.Path,
+		Site:      s.cfg.PublicURL,
 		Network:   s.cfg.Network,
 		Base:      s.cfg.BasePath,
 		Theme:     themeOf(r),
@@ -243,6 +258,13 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	defer cancel()
 	p := s.newPage(r, "Not found")
 	p.Err = msg
+	// What was searched for goes back into the field, so a typo can be fixed rather than retyped.
+	p.Query = r.URL.Query().Get("q")
+	for _, k := range []string{"id", "txid", "addr"} {
+		if v := r.PathValue(k); p.Query == "" && v != "" {
+			p.Query = v
+		}
+	}
 	// The status line of the network is an extra. A request that could not have matched anything is
 	// answered without it, so it costs the node nothing at all.
 	if err != errShape {
@@ -369,6 +391,9 @@ func (s *Server) handleBlocks(w http.ResponseWriter, r *http.Request) {
 
 type blockData struct {
 	Block Block
+	// Pending: the node has the block's header but no body — a body still on its way, or the
+	// genesis, which has none by design (chain/genesis.go). The page shows what the header knows.
+	Pending bool
 	// Txs are the transactions of the stretch [First, Last) of the block, in the block's order.
 	Txs   []Tx
 	First int
@@ -376,6 +401,19 @@ type blockData struct {
 	// Prev and Next are the positions the neighbouring pages start at; -1 = there is none.
 	Prev int
 	Next int
+}
+
+// headerOnly is the block at height h as the list knows it when the node has no body for it.
+func (s *Server) headerOnly(ctx context.Context, h uint64) (Block, bool) {
+	var list BlockList
+	if err := s.cli.Call(ctx, "getblocks", map[string]any{"from": h, "count": 1}, &list); err != nil {
+		return Block{}, false
+	}
+	if len(list.Blocks) != 1 || list.Blocks[0].Height != h || !list.Blocks[0].Pending() {
+		return Block{}, false
+	}
+	bs := list.Blocks[0]
+	return Block{ID: bs.ID, Height: bs.Height, Lane: bs.Lane, Time: bs.Time, Bits: bs.Bits, Payout: bs.Payout}, true
 }
 
 func (s *Server) handleBlock(w http.ResponseWriter, r *http.Request) {
@@ -399,6 +437,14 @@ func (s *Server) handleBlock(w http.ResponseWriter, r *http.Request) {
 
 	var b Block
 	if err := s.cli.Call(ctx, "getblock", params, &b); err != nil {
+		// getblock needs the body. A height the list shows as "body pending" — the genesis always —
+		// still has a header, and a link from the list must not end in a 404.
+		if h, ok := params["height"].(uint64); ok {
+			if hb, ok := s.headerOnly(ctx, h); ok {
+				s.render(w, r, "block.html", "Block "+strconv.FormatUint(h, 10), "blocks", blockData{Block: hb, Pending: true, Prev: -1, Next: -1})
+				return
+			}
+		}
 		s.fail(w, r, err)
 		return
 	}
@@ -638,8 +684,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Redirect(w, r, b+"/tx/"+q, http.StatusSeeOther)
-	default:
+	case isAddressShaped(q):
 		http.Redirect(w, r, b+"/address/"+q, http.StatusSeeOther)
+	default:
+		// Not a height, a hash or an address by its shape ("a/b", "<script>"): answered here with
+		// the explorer's own "Nothing matches" page. Redirecting it to /address/<q> sent a slash
+		// into the path and ended on the bare 404 of the router.
+		s.fail(w, r, errShape)
 	}
 }
 

@@ -1,5 +1,20 @@
 {{define "block.html"}}{{template "top" .}}
 {{$b := .Data.Block}}
+{{if .Data.Pending}}
+<dl class="props">
+  <dt>height</dt><dd>{{$b.Height}}</dd>
+  <dt>hash</dt><dd>{{$b.ID}}</dd>
+  <dt>algorithm</dt><dd>{{template "lanetag" $b.Lane}}</dd>
+  <dt>time</dt><dd>{{time $b.Time}} <span class="dim">({{since $b.Time}})</span></dd>
+  <dt>difficulty</dt><dd>{{$b.Bits}}</dd>
+  {{if $b.Payout}}<dt>closed by</dt><dd>{{template "miner" $b.Payout}}</dd>{{end}}
+</dl>
+{{if eq $b.Height 0}}
+<p class="meta"><span>The genesis block has a header and no body: it is the root of the chain written into every node, with no proof of work and no transactions.</span></p>
+{{else}}
+<p class="meta"><span>The node has this block's header, but its body has not arrived yet — the transactions show up once it does.</span></p>
+{{end}}
+{{else}}
 <dl class="props">
   <dt>hash</dt><dd>{{$b.ID}}</dd>
   <dt>algorithm</dt><dd>{{template "lanetag" $b.Lane}}</dd>
@@ -18,8 +33,8 @@
 </dl>
 
 {{with $b.Settlement}}
-<h2>Shares paid</h2>
-<p class="meta"><span>{{.Shares}} shares, {{.Units}} units, {{.MinerCount}} miners — every share earns the same price per unit, the block's own share too.</span></p>
+<h2>Shares credited</h2>
+<p class="meta"><span>{{.Shares}} settled shares, {{.Units}} units, {{.MinerCount}} miners — every share is credited the same price per unit, the block's own share (above) too. The credit is paid out on-chain later, once it reaches the threshold.</span></p>
 {{template "mosaic" .}}
 {{template "minertable" .}}
 {{end}}
@@ -58,5 +73,6 @@
 </table>
 </div>
 <p class="meta"><span>Transaction details need the node's transaction index (<span class="mono">-txindex</span>).</span></p>
+{{end}}
 {{end}}
 {{template "bottom" .}}{{end}}

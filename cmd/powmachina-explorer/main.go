@@ -28,6 +28,7 @@ func main() {
 	base := flag.String("base", "/explorer", "prefix the explorer is served under")
 	network := flag.String("network", "", "network name for the header (empty = ask the node)")
 	timeout := flag.Duration("timeout", 10*time.Second, "limit for a single request")
+	publicURL := flag.String("public-url", "https://powmachina.com", "the site's origin for the absolute links of the link preview (og:url, og:image)")
 	geoNodes := flag.String("geo-nodes", "", "more node RPC URLs whose share countries the SharePool map adds, comma separated (token: POWM_GEO_RPC_TOKEN)")
 	ratesNode := flag.String("rates-node", "", "RPC URL of a full-DAG node the Rigs page asks for every address's hashrate (getsharerates; token: POWM_RATES_RPC_TOKEN); empty = the main node")
 	flag.Parse()
@@ -60,6 +61,7 @@ func main() {
 		Timeout:   *timeout,
 		GeoNodes:  geo,
 		RatesNode: rates,
+		PublicURL: *publicURL,
 	})
 	if err != nil {
 		log.Fatalf("explorer: %v", err)

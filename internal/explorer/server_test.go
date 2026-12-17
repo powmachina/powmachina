@@ -2,6 +2,7 @@ package explorer
 
 import (
 	"encoding/json"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -671,7 +672,7 @@ func TestSharesAndMinerIcons(t *testing.T) {
 		}
 	}
 	page := get(t, h, "/explorer/block/24").Body.String()
-	for _, want := range []string{"closed by", iconA, "weight 11", "Shares paid", `class="mosaic"`} {
+	for _, want := range []string{"closed by", iconA, "weight 11", "Shares credited", `class="mosaic"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the block page is missing %q", want)
 		}
@@ -738,11 +739,12 @@ func TestLiveSharepoolAPI(t *testing.T) {
 	if !live.TakesShares || live.Pool.Units != 2000 || len(live.Pool.Miners) != 1 || live.Pool.Miners[0].Icon != want {
 		t.Fatalf("the pool: %+v", live.Pool)
 	}
-	if len(live.Blocks) != 1 || live.Blocks[0].Closer == nil || live.Blocks[0].Paid.Units != 2000 || live.Blocks[0].Algo == "" {
+	if len(live.Blocks) != 1 || live.Blocks[0].Closer == nil || live.Blocks[0].Paid.Units != 4048 || live.Blocks[0].Paid.Shares != 4 || live.Blocks[0].Algo == "" {
 		t.Fatalf("the blocks: %+v", live.Blocks)
 	}
-	// The window is the pool and the block's settlement; the miner leads it with its credit.
-	if w := live.Window; w.Blocks != 1 || w.Shares != 6 || w.Units != 4000 || w.Miners != 1 || w.PaidOut != 1 {
+	// The window is the pool, the block's settlement and its own share (weight 11 = 2,048 units);
+	// the miner leads it with its credit.
+	if w := live.Window; w.Blocks != 1 || w.Shares != 7 || w.Units != 6048 || w.Miners != 1 || w.PaidOut != 1 {
 		t.Fatalf("the window: %+v", w)
 	}
 	if len(live.Top) != 1 || live.Top[0].Permille != 1000 || live.Top[0].CreditCogs != 1_000_000 || live.Top[0].NeedCogs != 5_000_000 || live.Top[0].Icon != want {
@@ -755,7 +757,7 @@ func TestLiveSharepoolAPI(t *testing.T) {
 	if err := json.Unmarshal(get(t, h, "/explorer/api/sharepool/miners").Body.Bytes(), &field); err != nil {
 		t.Fatal(err)
 	}
-	if field.Count != 1 || len(field.Miners) != 1 || field.Miners[0].Units != 4000 || field.Miners[0].Icon != want {
+	if field.Count != 1 || len(field.Miners) != 1 || field.Miners[0].Units != 6048 || field.Miners[0].Icon != want {
 		t.Fatalf("the miners: %+v", field)
 	}
 	ic := iconOf(a)
@@ -811,6 +813,93 @@ func TestCreditView(t *testing.T) {
 		c := creditView(tc.height, 1, 1, 1, tc.paidAt, tc.readyAt)
 		if c.Ready != tc.ready || c.NextFrom != tc.next {
 			t.Errorf("%s: ready %v next %d, want %v %d", tc.name, c.Ready, c.NextFrom, tc.ready, tc.next)
+		}
+	}
+}
+
+// A query that is no height, hash or address ("a/b", markup) stays on the explorer's own "Nothing
+// matches" page with the query back in the field — a redirect to /address/a/b ended on the router's
+// bare 404 (web audit 2026-12-09).
+func TestSearchNonsenseStaysOnExplorer(t *testing.T) {
+	node := fakeNode(t, nil)
+	defer node.Close()
+	h := newTestServer(t, node)
+
+	for _, q := range []string{"a/b", "<script>x</script>"} {
+		rec := get(t, h, "/explorer/search?q="+url.QueryEscape(q))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%q: status %d, expected 404", q, rec.Code)
+			continue
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Nothing matches") {
+			t.Errorf("%q: not the explorer's not-found page", q)
+		}
+		if !strings.Contains(body, `value="`+template.HTMLEscapeString(q)+`"`) {
+			t.Errorf("%q: the query is not back in the search field", q)
+		}
+		if strings.Contains(body, "<script>x</script>") {
+			t.Errorf("%q: the query went into the page unescaped", q)
+		}
+	}
+}
+
+// The genesis has a header and no body. The list links it by height, and that link must show the
+// header, not a 404 (web audit 2026-12-09).
+func TestGenesisShowsHeader(t *testing.T) {
+	no := false
+	node := fakeNode(t, map[string]any{
+		"getblock": nil,
+		"getblocks": map[string]any{
+			"height": 25,
+			"blocks": []any{map[string]any{"id": strings.Repeat("0", 63) + "1", "height": 0, "lane": "C",
+				"time": time.Now().Unix(), "bits": "2000ffff", "body": &no}},
+		},
+	})
+	defer node.Close()
+	h := newTestServer(t, node)
+
+	rec := get(t, h, "/explorer/block/0")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, expected 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "genesis block has a header and no body") {
+		t.Fatal("the page does not say why the genesis has no transactions")
+	}
+}
+
+// A block that settled no other shares still credits its closer's own share (web audit 2026-12-14:
+// an empty block showed "paid 0").
+func TestOwnShareIsCredited(t *testing.T) {
+	got := withOwnShare(ShareTally{}, "a", 3)
+	if got.Shares != 1 || got.Units != 8 || got.MinerCount != 1 || len(got.Miners) != 1 || got.Miners[0].Address != "a" {
+		t.Fatalf("an empty block: %+v", got)
+	}
+	got = withOwnShare(ShareTally{Shares: 2, Units: 10, MinerCount: 2, Miners: []MinerShare{
+		{Address: "b", Shares: 1, Units: 6}, {Address: "a", Shares: 1, Units: 4}}}, "a", 2)
+	if got.Shares != 3 || got.Units != 14 || got.MinerCount != 2 || got.Miners[0].Address != "a" || got.Miners[0].Units != 8 {
+		t.Fatalf("the closer already settled: %+v", got)
+	}
+	if got := withOwnShare(ShareTally{}, "", 3); got.Shares != 0 {
+		t.Fatalf("no commitment: %+v", got)
+	}
+}
+
+// Every page has the skip link, a focusable main and the site's link preview with absolute URLs
+// from the configuration (web audit #14, #24).
+func TestSkipLinkAndLinkPreview(t *testing.T) {
+	node := fakeNode(t, nil)
+	defer node.Close()
+	h := newTestServer(t, node)
+	body := get(t, h, "/explorer/").Body.String()
+	for _, want := range []string{
+		`<a class="skip-link" href="#main">`, `<main class="wrap" id="main" tabindex="-1">`,
+		`<meta property="og:url" content="https://powmachina.com/explorer/">`,
+		`<meta property="og:image" content="https://powmachina.com/og.png">`,
+		`<meta name="twitter:card" content="summary_large_image">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s", want)
 		}
 	}
 }

@@ -5,6 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}} · PowMachina Explorer</title>
 <meta name="description" content="PowMachina block explorer — blocks, transactions, addresses and the share of both mining lanes.">
+{{/* The same link preview as the site (src/layouts/Base.astro): X, Discord and the rest show a card. */}}
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="PowMachina">
+<meta property="og:title" content="{{.Title}} · PowMachina Explorer">
+<meta property="og:description" content="PowMachina block explorer — blocks, transactions, addresses and the share of both mining lanes.">
+<meta property="og:url" content="{{.URL}}">
+<meta property="og:image" content="{{.Site}}/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="PowMachina — CPU + GPU proof-of-work">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 {{/* The same preload as on the site — without it the header renders in a fallback font for a moment
      and jumps when coming from the homepage. */}}
@@ -18,9 +29,10 @@
 <script src="/theme.js"></script>
 </head>
 <body>
+<a class="skip-link" href="#main">Skip to content</a>
 {{template "siteheader" .}}
 
-<main class="wrap">
+<main class="wrap" id="main" tabindex="-1">
   <div class="hero">
     <h1>{{.Title}}</h1>
   </div>
@@ -105,7 +117,7 @@
     <a href="{{url "/richlist"}}"{{if eq .Tab "richlist"}} aria-current="page"{{end}}>Rich list</a>
   </nav>
   <form class="search" action="{{url "/search"}}" method="get" role="search">
-    <input type="text" name="q" placeholder="Block height, block hash, txid or address"
+    <input type="text" name="q" placeholder="Block height, block hash, txid or address"{{with .Query}} value="{{.}}"{{end}}
            spellcheck="false" autocomplete="off" aria-label="Search">
     <button type="submit">Search</button>
   </form>
