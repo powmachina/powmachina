@@ -30,10 +30,8 @@ import (
 // confName is the settings file next to the binary: one flag per line, `#` starts a comment.
 const confName = "powmachina-miner.conf"
 
-// wizardDefaultNetwork is the answer offered for the network question. Mainnet has no genesis yet, so
-// offering it by default would send every first-time user into a network that does not exist. Flip it
-// when mainnet launches.
-const wizardDefaultNetwork = "testnet"
+// wizardDefaultNetwork is the answer offered for the network question.
+const wizardDefaultNetwork = "mainnet"
 
 // wizardEnv is what the wizard knows about the machine before it asks anything.
 type wizardEnv struct {

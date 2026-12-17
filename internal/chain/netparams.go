@@ -107,14 +107,26 @@ var (
 		BlocksPort:    7698,
 		StratumPort:   7699,
 		WalletRPCPort: 7695,
-		// TODO(before genesis): seeds from different operators, on different domains and with
-		// different registrars.
-		DNSSeeds:   nil,
+		Bech32HRP:     "powm",
+		// Each lane starts near the pace the testnet ran at before the launch (cmd/powm-genesis,
+		// SPEC §5). A seed set too high is the worse mistake: the lane would stand still until
+		// ASERT (an hour's half-life) brings it down; one set too low only gives a fast first hour
+		// at the slow-start reward.
+		// Set from the testnet pace on 2026-12-15: lane C ≈ 28 kH/s, lane G ≈ 1.76 MH/s.
+		GenesisLaneBits: [2]uint32{0x1e09fe7f, 0x1d28bdf0}, // [LaneC, LaneG]
+		// The seeds are on one domain and under one operator for now — SECURITY.md §5 wants 3–5
+		// domains at different people, and seeds are not consensus, so more come in later releases
+		// (AUDIT.md). The records have to be DNS only (the grey cloud), as on testnet.
+		DNSSeeds: []string{"seed-1.powmachina.com", "seed-2.powmachina.com"},
+		// Filled in once the public mainnet nodes run.
 		FixedSeeds: nil,
-		Bech32HRP:  "powm",
-		// TODO(before genesis): the dev fee key.
-		DevFeeKey: nil,
-		// TODO(before genesis): finality quorum keys from independent operators.
+		// The dev fee key (SPEC §2.1): the program of powm1q58h0h063px0k0eslmvujwhumupfuvqmcq0gpmeclcw66ufldt88quz7ywy.
+		// The wallet was made on a workstation, not on a server, and checked on 2026-12-15 (it
+		// opens, restores from its words and signs a spend of an output with exactly this script
+		// that consensus accepts); no server holds it.
+		DevFeeKey: mustKey("a1eefbbf51099f67e61fdb39275f9be053c6037803d01de71fc3b5ae27ed59ce"),
+		// The finality quorum is the miners of the last FinalityWindow blocks (the finality spec):
+		// nobody hands out keys.
 		FinalityWindow: FinalityWindow,
 		FinalityActive: FinalityActive,
 		// A new network starts with every rule on.
@@ -247,6 +259,17 @@ func mustID(s string) [32]byte {
 	var id [32]byte
 	copy(id[:], b)
 	return id
+}
+
+// mustKey converts the hex form of a 32-byte key into bytes — for baking the dev fee key into the
+// source. Like mustID it panics on a typo, so a bad literal stops startup instead of paying the dev
+// fee to a key nobody holds.
+func mustKey(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != PubkeyBytes {
+		panic("netparams: bad key " + s)
+	}
+	return b
 }
 
 func (p NetParams) checkpointAt(height uint64) ([32]byte, bool) {

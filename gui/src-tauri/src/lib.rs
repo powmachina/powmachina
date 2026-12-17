@@ -289,13 +289,12 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The network is chosen at startup: `POWM_NETWORK=testnet|mainnet|regtest`.
-/// Mainnet has no genesis yet, so testnet is the default.
+/// The network is chosen at startup: `POWM_NETWORK=testnet|mainnet|regtest`, mainnet by default.
 fn network() -> String {
     match std::env::var("POWM_NETWORK").unwrap_or_default().as_str() {
-        "mainnet" => "mainnet".into(),
+        "testnet" => "testnet".into(),
         "regtest" => "regtest".into(),
-        _ => "testnet".into(),
+        _ => "mainnet".into(),
     }
 }
 

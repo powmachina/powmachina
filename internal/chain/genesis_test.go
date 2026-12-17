@@ -3,6 +3,7 @@ package chain
 import (
 	"encoding/hex"
 	"testing"
+	"time"
 
 	"powmachina/internal/mh"
 )
@@ -41,8 +42,7 @@ func idOf(h *Header) []byte {
 	return id[:]
 }
 
-// Genesis(params) has to return what the network really uses — and nothing for mainnet, so a
-// placeholder cannot be used by mistake as a real network's root (SPEC §5).
+// Genesis(params) has to return what the network really uses.
 func TestGenesisForNetwork(t *testing.T) {
 	if got := Genesis(TestNet); got == nil || got.ID() != TestnetGenesis().ID() {
 		t.Fatal("Genesis(TestNet) did not return the testnet genesis")
@@ -50,8 +50,44 @@ func TestGenesisForNetwork(t *testing.T) {
 	if got := Genesis(RegTest); got == nil || got.ID() != RegtestGenesis().ID() {
 		t.Fatal("Genesis(RegTest) did not return the regtest genesis")
 	}
-	if Genesis(MainNet) != nil {
-		t.Fatal("the mainnet genesis should not exist yet")
+	if got := Genesis(MainNet); got == nil || got.ID() != MainnetGenesis().ID() {
+		t.Fatal("Genesis(MainNet) did not return the mainnet genesis")
+	}
+}
+
+// The mainnet root is pinned: the ID every binary has to print, the launch time and the floor in
+// the header. A change here is a different network.
+func TestMainnetGenesisIsPinned(t *testing.T) {
+	g := MainnetGenesis()
+	if id := g.ID(); hex.EncodeToString(id[:]) != "bfcc83e3c12946b4869f0ec3ce6f5c18a7ec80fca7d3acfa1704982929d486c3" {
+		t.Fatalf("the mainnet genesis ID is %x", id)
+	}
+	if got := time.Unix(int64(g.Time), 0).UTC(); !got.Equal(time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)) {
+		t.Fatalf("the mainnet genesis time is %s", got)
+	}
+	if g.Bits != MaxTargetBits || g.Height != 0 || g.Nonce != 0 || g.Lane != mh.LaneC {
+		t.Fatalf("the mainnet genesis header %+v", g)
+	}
+	if MainnetGenesis().ID() == TestnetGenesis().ID() {
+		t.Fatal("mainnet and testnet share a root")
+	}
+}
+
+// Every lane of mainnet starts from its own seed: a zero would fall back to the floor, and the
+// launch would open at 65,536 hashes a block. A seed has to be at least as hard as the floor.
+func TestMainnetHasLaneSeeds(t *testing.T) {
+	floor, err := Work(MaxTargetBits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for lane, b := range MainNet.GenesisLaneBits {
+		if b == 0 {
+			t.Fatalf("lane %d has no seed difficulty", lane)
+		}
+		w, err := Work(b)
+		if err != nil || w.Cmp(floor) < 0 {
+			t.Fatalf("lane %d seed %08x is easier than the floor (%v)", lane, b, err)
+		}
 	}
 }
 

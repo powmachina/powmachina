@@ -32,7 +32,11 @@ const IDLE_LOCK_MS = 10 * 60 * 1000;
 const HRP = { mainnet: "powm", testnet: "tpowm", regtest: "rpowm" };
 // Where a transaction can be looked up. Only networks that have a public explorer are listed;
 // on the others the link is simply not offered.
-const EXPLORER = { testnet: "https://powmachina.com/explorer/tx/" };
+// From the mainnet launch the public explorer is mainnet's; the testnet one moves under /testnet/.
+const EXPLORER = {
+  mainnet: "https://powmachina.com/explorer/tx/",
+  testnet: "https://powmachina.com/testnet/explorer/tx/",
+};
 
 let rpc = null;                  // { ready, network } — the token and address stay in Rust
 let wallet = null;               // name of the loaded wallet

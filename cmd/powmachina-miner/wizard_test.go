@@ -33,9 +33,9 @@ var rig = wizardEnv{Threads: 8, MaxCPU: 16, GPUs: []string{"RTX 4080, 17 GB"}, H
 
 // Enter all the way through, apart from the two things nobody can guess.
 func TestWizardPoolWithDefaults(t *testing.T) {
-	addr := testAddr(t, "tpowm")
+	addr := testAddr(t, "powm")
 	res, _ := wiz(t, rig, "", "", "pool.example.com", addr, "", "", "", "")
-	want := []string{"--testnet", "--pool=stratum+tcp://pool.example.com:17699", "--address=" + addr,
+	want := []string{"--pool=stratum+tcp://pool.example.com:7699", "--address=" + addr,
 		"--worker=myriglocal", "--gpu=on"}
 	if !reflect.DeepEqual(res.Args, want) {
 		t.Errorf("args\n got %q\nwant %q", res.Args, want)

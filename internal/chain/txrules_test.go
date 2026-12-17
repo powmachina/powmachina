@@ -73,7 +73,7 @@ func TestSignedNetworkStartsAtItsHeight(t *testing.T) {
 // Every network that has a genesis and the fork in its table really binds: a table entry on a
 // network without a root would be a rule that silently does nothing.
 func TestNetworksWithAGenesisBindSignatures(t *testing.T) {
-	for _, p := range []NetParams{TestNet, RegTest} {
+	for _, p := range []NetParams{MainNet, TestNet, RegTest} {
 		q := p
 		q.Forks = []ForkAt{{Fork: ForkSignedNetwork, Height: 0}}
 		id, bound := q.At(1).signedNetwork()
@@ -81,10 +81,8 @@ func TestNetworksWithAGenesisBindSignatures(t *testing.T) {
 			t.Fatalf("%s: bound %v to %x", p.Name, bound, id[:6])
 		}
 	}
-	if Genesis(MainNet) != nil {
-		if _, bound := MainNet.At(1).signedNetwork(); !bound {
-			t.Fatal("mainnet has a genesis and does not bind signatures to it")
-		}
+	if _, bound := MainNet.At(1).signedNetwork(); !bound {
+		t.Fatal("mainnet does not bind signatures to its genesis")
 	}
 }
 
@@ -234,7 +232,7 @@ func TestOutputsHaveToBeSpendable(t *testing.T) {
 // the running testnet pays to is not one, and the change of the script has to land on exactly
 // the fork height — one block off in either direction and every coinbase is refused.
 func TestDevFeeIsPaidToAKeyFromTheFork(t *testing.T) {
-	for _, p := range []NetParams{TestNet, RegTest} {
+	for _, p := range []NetParams{MainNet, TestNet, RegTest} {
 		if len(p.DevFeeKey) != PubkeyBytes {
 			t.Fatalf("%s: the dev fee key has %d B", p.Name, len(p.DevFeeKey))
 		}
@@ -244,7 +242,8 @@ func TestDevFeeIsPaidToAKeyFromTheFork(t *testing.T) {
 			}
 		}
 	}
-	if string(TestNet.DevFeeKey) == string(RegTest.DevFeeKey) {
+	if string(TestNet.DevFeeKey) == string(RegTest.DevFeeKey) ||
+		string(MainNet.DevFeeKey) == string(TestNet.DevFeeKey) || string(MainNet.DevFeeKey) == string(RegTest.DevFeeKey) {
 		t.Fatal("two networks share a dev fee key")
 	}
 

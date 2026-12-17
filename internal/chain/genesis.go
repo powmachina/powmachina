@@ -4,8 +4,25 @@ import "powmachina/internal/mh"
 
 // The genesis blocks.
 //
-// The mainnet genesis is fixed only before the network launches (SPEC §5) — until then it is not
-// here, so a placeholder cannot be used by mistake as the real root of trust.
+// MainnetGenesis is the mainnet's root. The time is 2026-12-21 09:00 UTC — the launch. Like the
+// other networks it has no PoW and no body: it is the root of trust written into the binary, not a
+// mined block. Each lane starts from its own seed difficulty (MainNet.GenesisLaneBits), not from this
+// header's Bits, which is the floor. It comes from `cmd/powm-genesis -time 2026-12-21T09:00:00Z`;
+// its ID is bfcc83e3…29d486c3 (TestMainnetGenesisIsPinned).
+//
+// The launch time holds: a block may not be dated before its parent, and a node refuses one dated
+// more than MaxFutureDriftStrict ahead of its own clock, so block 1 can reach the network at most
+// 30 s before 09:00 UTC.
+func MainnetGenesis() *Header {
+	return &Header{
+		Version: 1,
+		Time:    1_797_843_600, // 2026-12-21T09:00:00Z
+		Bits:    MaxTargetBits,
+		Height:  0,
+		Nonce:   0,
+		Lane:    mh.LaneC,
+	}
+}
 
 // TestnetGenesis is the testnet's root. The time is 2026-12-14 12:00 UTC — the hour the network
 // started, so the chain's age is readable from the chain itself. The header comes from
@@ -33,10 +50,11 @@ func TestnetGenesis() *Header {
 	}
 }
 
-// Genesis returns a given network's root. Mainnet does not have one yet — it returns `nil` rather
-// than a placeholder, so it cannot be used by mistake as a real network's root of trust (SPEC §5).
+// Genesis returns a given network's root, or nil for a network it does not know.
 func Genesis(p NetParams) *Header {
 	switch p.Magic {
+	case MainNet.Magic:
+		return MainnetGenesis()
 	case TestNet.Magic:
 		return TestnetGenesis()
 	case RegTest.Magic:

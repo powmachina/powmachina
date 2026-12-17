@@ -128,8 +128,7 @@ func main() {
 	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork)
 }
 
-// networkFlags picks the network. Mainnet cannot be picked until it has a genesis: better to
-// refuse to start than to run on a placeholder pretending to be a real network's root of trust.
+// networkFlags picks the network: mainnet without a flag, -testnet or -regtest otherwise.
 func networkFlags(testnet, regtest bool) (chain.NetParams, error) {
 	switch {
 	case testnet && regtest:
@@ -139,7 +138,7 @@ func networkFlags(testnet, regtest bool) (chain.NetParams, error) {
 	case regtest:
 		return chain.RegTest, nil
 	}
-	return chain.NetParams{}, errors.New("the mainnet genesis is not fixed yet — use -testnet or -regtest")
+	return chain.MainNet, nil
 }
 
 func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAddr, stratumPay, mineAddr, anchorsPath, addnode, datadir,
