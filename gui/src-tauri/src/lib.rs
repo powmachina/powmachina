@@ -298,6 +298,16 @@ fn network() -> String {
     }
 }
 
+/// net_args is the network flag for the node and wallet-rpc. They know `--testnet` and
+/// `--regtest` only: mainnet is what they run without a flag, and an unknown `--mainnet` makes
+/// them exit with "flag provided but not defined" before they start.
+fn net_args(net: &str) -> Vec<String> {
+    match net {
+        "testnet" | "regtest" => vec![format!("--{net}")],
+        _ => Vec::new(),
+    }
+}
+
 fn new_token() -> String {
     let mut b = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut b);
@@ -401,14 +411,13 @@ fn spawn_node(
         // The node prints its restore progress (POWM_STARTUP lines) only when asked; the boot
         // screen shows it.
         .env("POWM_STARTUP_PROGRESS", "1")
-        .args([
-            format!("--{net}"),
+        .args(net_args(net).into_iter().chain([
             "--datadir".into(),
             data.join("node").to_string_lossy().into_owned(),
             "--rpc".into(),
             "127.0.0.1:0".into(),
             format!("--dag={dag}"),
-        ])
+        ]))
         .spawn()?;
     handle.state::<Backend>().children.lock().unwrap().push(child);
 
@@ -474,14 +483,14 @@ fn spawn_wallet(
         .clone()
         .unwrap_or_default();
 
-    let mut args = vec![
-        format!("--{net}"),
+    let mut args = net_args(net);
+    args.extend([
         "--allow-manage".into(),
         "--rpc-bind".into(),
         // Port 0 = let the system pick. Two running copies then never collide and we do
         // not have to guess what is free.
         "127.0.0.1:0".into(),
-    ];
+    ]);
     if !node_addr.is_empty() {
         args.push("--daemon-address".into());
         args.push(node_addr);
@@ -554,6 +563,14 @@ fn listen_addr(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{http_body, listen_addr, quote_decimals};
+
+    #[test]
+    fn mainnet_starts_the_sidecars_without_a_network_flag() {
+        // powmachinad and wallet-rpc define --testnet and --regtest only; --mainnet stops them.
+        assert!(super::net_args("mainnet").is_empty());
+        assert_eq!(super::net_args("testnet"), ["--testnet"]);
+        assert_eq!(super::net_args("regtest"), ["--regtest"]);
+    }
 
     #[test]
     fn database_lock_is_reported_without_waiting_for_rpc() {
