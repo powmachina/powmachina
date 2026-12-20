@@ -41,14 +41,14 @@ on:
       artifact:
         type: string
         default: "powm-cuda-windows-x64"
-      # The runner image. The default carries the newest Visual Studio, which the current CUDA
-      # toolkit supports. An older toolkit (the Pascal build on CUDA 12.x) does not know that
-      # compiler and nvcc refuses it, so that call pins a runner whose Visual Studio the toolkit
-      # supports (windows-2022 → VS 2022) rather than passing -allow-unsupported-compiler, which
-      # NVIDIA warns can miscompile — not a thing to do to a kernel that has to stay bit-exact.
+      # The runner image: one whose Visual Studio the toolkit supports (windows-2022 → VS 2022),
+      # rather than passing -allow-unsupported-compiler, which NVIDIA warns can miscompile — not a
+      # thing to do to a kernel that has to stay bit-exact. Not windows-latest: since its image of
+      # 2026-12-13 (Windows 2025 with VS 2026) the CUDA 13.4.3 installer exits with 0xE0E00064
+      # there, and a release fails on the step that worked the week before.
       runner:
         type: string
-        default: "windows-latest"
+        default: "windows-2022"
       # The per-epoch kernel (-DPOWM_NVRTC, NVRTC linked in statically) — the Pascal/Volta build only;
       # the main plugin stays without it (plugin/powm_cuda.cu says why). Static NVRTC also needs
       # user32 and ws2_32.
@@ -72,7 +72,7 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'windows-latest' }}
+    runs-on: ${{ inputs.runner || 'windows-2022' }}
     steps:
       - uses: actions/checkout@v7
 
