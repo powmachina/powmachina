@@ -531,11 +531,37 @@ func (hc *HeaderChain) NextBitsFor(lane mh.Lane) (uint32, error) {
 	return hc.nextBitsLocked(hc.tip, lane)
 }
 
+// NextBitsOn returns the difficulty the next block of a given lane has to have on top of the
+// given block. A template takes its parent from Tip() and its difficulty from here, by that
+// parent's id: asking NextBitsFor instead reads the tip a second time, and a header that arrives
+// in between (headers come in without applyMu) pairs one parent with another block's difficulty —
+// a job whose every share and block the node then refuses ("does not match the retarget").
+func (hc *HeaderChain) NextBitsOn(parent [32]byte, lane mh.Lane) (uint32, error) {
+	hc.mu.RLock()
+	defer hc.mu.RUnlock()
+	n, ok := hc.byID[parent]
+	if !ok {
+		return 0, ErrUnknownParent
+	}
+	return hc.nextBitsLocked(n, lane)
+}
+
 // MinTime returns the earliest time the next block may carry.
 func (hc *HeaderChain) MinTime() uint32 {
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
 	return hc.minTimeLocked(hc.tip)
+}
+
+// MinTimeOn is MinTime on top of a given block — for a template, for the same reason as NextBitsOn.
+func (hc *HeaderChain) MinTimeOn(parent [32]byte) (uint32, error) {
+	hc.mu.RLock()
+	defer hc.mu.RUnlock()
+	n, ok := hc.byID[parent]
+	if !ok {
+		return 0, ErrUnknownParent
+	}
+	return hc.minTimeLocked(n), nil
 }
 
 // minTimeLocked is the earliest time a block on top of `parent` may carry.
@@ -562,6 +588,21 @@ func (hc *HeaderChain) AllowedLanesNow(now time.Time) []mh.Lane {
 	tipTime := hc.tip.header.Time
 	hc.mu.RUnlock()
 	return AllowedLanes(recent, now, time.Unix(int64(tipTime), 0))
+}
+
+// AllowedLanesOn is AllowedLanesNow on top of a given block — for a template, for the same
+// reason as NextBitsOn: the rotation is asked about the parent the template builds on.
+func (hc *HeaderChain) AllowedLanesOn(parent [32]byte, now time.Time) ([]mh.Lane, error) {
+	hc.mu.RLock()
+	n, ok := hc.byID[parent]
+	if !ok {
+		hc.mu.RUnlock()
+		return nil, ErrUnknownParent
+	}
+	recent := hc.recentLanesLocked(n, MaxSameLaneRun)
+	parentTime := n.header.Time
+	hc.mu.RUnlock()
+	return AllowedLanes(recent, now, time.Unix(int64(parentTime), 0)), nil
 }
 
 // Locator returns a chain of IDs from the tip backwards with exponentially growing steps — a peer

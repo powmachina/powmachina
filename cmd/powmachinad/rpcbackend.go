@@ -181,7 +181,14 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 	n.applyMu.RLock()
 	defer n.applyMu.RUnlock()
 
-	allowed := n.chain.AllowedLanesNow(time.Now())
+	// The parent is read once, here, and everything below asks about **that** block by its id:
+	// headers come in without applyMu, so "the tip" read a second time can already be another
+	// block, and a job would pair one parent with another block's rotation or difficulty.
+	tip, height, tipID := n.chain.Tip()
+	allowed, err := n.chain.AllowedLanesOn(tipID, time.Now())
+	if err != nil {
+		return nil, err
+	}
 	ok := false
 	for _, l := range allowed {
 		if l == lane {
@@ -206,13 +213,12 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 		return nil, work.ErrSyncing
 	}
 
-	tip, height, tipID := n.chain.Tip()
 	// Everything below — the credit payouts, the settlement's branch — reads the applied state,
 	// so the header tip without its body yet has no work.
 	if st, err := n.store.Tip(); err != nil || st.ID != tipID {
 		return nil, work.ErrTipNotApplied
 	}
-	bits, err := n.chain.NextBitsFor(lane)
+	bits, err := n.chain.NextBitsOn(tipID, lane)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +239,10 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 		raws = append(raws, fmt.Sprintf("%x", tx.Serialize()))
 	}
 
-	minTime := n.chain.MinTime()
+	minTime, err := n.chain.MinTimeOn(tipID)
+	if err != nil {
+		return nil, err
+	}
 	if !n.params.Active(chain.ForkLaneDifficulty, next) && tip.Time >= minTime {
 		minTime = tip.Time + 1
 	}

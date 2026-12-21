@@ -2,6 +2,7 @@ package chain
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"testing"
@@ -410,5 +411,52 @@ func TestLaneDifficultyStartsAtItsHeight(t *testing.T) {
 	// block time ahead.
 	if got, want := nextBits(t, hc, mh.LaneG), asertNext(t, g.Bits, int64(netSecs)-int64(laneSecs)); got != want {
 		t.Fatalf("lane G at the fork: %08x, expected %08x", got, want)
+	}
+}
+
+// A template reads its parent and then its difficulty. NextBitsOn answers for the parent it is
+// given even after the tip has moved on, so a header that arrives in between cannot pair one
+// block's id with another block's difficulty.
+func TestNextBitsOnStaysWithTheGivenParent(t *testing.T) {
+	hc, _, now := asertChain(t, RegTest)
+	a := grow(t, hc, mh.LaneC, *now)
+	want := nextBits(t, hc, mh.LaneG)
+	wantTime := hc.MinTime()
+
+	grow(t, hc, mh.LaneG, *now+1) // the tip moves on, as when a peer's header comes in
+	if moved := nextBits(t, hc, mh.LaneG); moved == want {
+		t.Fatalf("the test needs the tip's difficulty to change, it stayed %08x", moved)
+	}
+	got, err := hc.NextBitsOn(a.ID(), mh.LaneG)
+	if err != nil || got != want {
+		t.Fatalf("NextBitsOn(the old tip) = %08x, %v; expected %08x", got, err, want)
+	}
+	if mt, err := hc.MinTimeOn(a.ID()); err != nil || mt != wantTime {
+		t.Fatalf("MinTimeOn(the old tip) = %d, %v; expected %d", mt, err, wantTime)
+	}
+	if _, err := hc.NextBitsOn([32]byte{1}, mh.LaneG); !errors.Is(err, ErrUnknownParent) {
+		t.Fatalf("an unknown parent: %v, expected ErrUnknownParent", err)
+	}
+	if _, err := hc.MinTimeOn([32]byte{1}); !errors.Is(err, ErrUnknownParent) {
+		t.Fatalf("an unknown parent: %v, expected ErrUnknownParent", err)
+	}
+}
+
+// AllowedLanesOn answers for the given parent, as AllowedLanesNow does for the tip.
+func TestAllowedLanesOnTheGivenParent(t *testing.T) {
+	hc, _, now := asertChain(t, RegTest)
+	a := grow(t, hc, mh.LaneC, *now)
+	at := time.Unix(int64(*now)+5, 0)
+	want := hc.AllowedLanesNow(at)
+	got, err := hc.AllowedLanesOn(a.ID(), at)
+	if err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("AllowedLanesOn(the tip) = %v, %v; AllowedLanesNow = %v", got, err, want)
+	}
+	grow(t, hc, mh.LaneG, *now+1)
+	if again, err := hc.AllowedLanesOn(a.ID(), at); err != nil || fmt.Sprint(again) != fmt.Sprint(want) {
+		t.Fatalf("after the tip moved: AllowedLanesOn(the old tip) = %v, %v; expected %v", again, err, want)
+	}
+	if _, err := hc.AllowedLanesOn([32]byte{1}, at); !errors.Is(err, ErrUnknownParent) {
+		t.Fatalf("an unknown parent: %v, expected ErrUnknownParent", err)
 	}
 }
