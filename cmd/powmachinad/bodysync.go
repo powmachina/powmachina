@@ -55,6 +55,13 @@ const (
 	// a restart it has no way to learn what the quorum already signed — it has to ask
 	// (the finality spec).
 	attestPollInterval = 20 * time.Second
+	// headBroadcastEvery is how often the same lowest missing body may be asked of every peer
+	// at once. The driver runs every bodySyncInterval and is also woken by every announcement;
+	// with a hundred peers relaying the same inv that was a hundred rounds per block, each
+	// sending a getdata for the same body to every peer — ten thousand messages for one body
+	// that the first answer already settles. A new head is asked for at once; the same one again
+	// only after this pause, and in between it still takes part in the ordinary split (take).
+	headBroadcastEvery = 5 * time.Second
 	// headerPollInterval is how often the node asks its peers for headers when it has nothing
 	// to pull. It is an insurance against a stall: the announcement of a new block can get lost
 	// (the peer left, the message did not make it), and without this question the node would
@@ -85,6 +92,11 @@ type bodySync struct {
 	// becomes of it: a body that validates is handed on to everybody else, one that fails on its
 	// witnesses costs the peer that sent it.
 	src map[[32]byte]*p2p.Peer
+
+	// lastHead and lastHeadAt are the body last asked of every peer at once and when (see
+	// headBroadcastEvery).
+	lastHead   [32]byte
+	lastHeadAt time.Time
 }
 
 // maxBodySources bounds src. Bodies of side branches are stored and never applied, so their
@@ -181,17 +193,25 @@ func (b *bodySync) counters() (sent, delivered, timeouts, mismatch uint64) {
 	return b.sent, b.delivered, b.timeouts, b.mismatch
 }
 
-// broadcast records that the given body has just been asked of every peer at once. It is kept
-// out of `take` deliberately: `take` splits work between peers, this one duplicates it, and
-// only for the single body that blocks everything else.
-func (b *bodySync) broadcast(id [32]byte, now time.Time) {
+// broadcast decides whether the given body is to be asked of every peer at once now, and when it
+// is, records it as in flight. It is kept out of `take` deliberately: `take` splits work between
+// peers, this one duplicates it, and only for the single body that blocks everything else.
+//
+// A body other than the last one broadcast goes out at once; the same one again only after
+// headBroadcastEvery. It returns false when it is too early — the caller then sends nothing.
+func (b *bodySync) broadcast(id [32]byte, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if id == b.lastHead && !b.lastHeadAt.IsZero() && now.Sub(b.lastHeadAt) < headBroadcastEvery {
+		return false
+	}
+	b.lastHead, b.lastHeadAt = id, now
 	if req, waiting := b.inflight[id]; waiting && now.Sub(req.sent) >= b.timeout {
 		b.timeouts++
 	}
 	b.inflight[id] = bodyRequest{sent: now, from: ""}
 	b.sent++
+	return true
 }
 
 // retryAll releases every wait that has passed its timeout — so bodies can be requested again
@@ -218,9 +238,10 @@ func (b *bodySync) prune(keep [][32]byte) {
 		set[id] = true
 	}
 	// The lock goes **before** any read of the map. A `len(b.inflight) == 0` check ahead of the
-	// lock would be a race: the driver runs both from its own loop and from the message handler
-	// (woken after headers arrive), so two goroutines would read and write the map at once —
-	// and that shows up as a crash on "assignment to entry in nil map" somewhere else entirely.
+	// lock would be a race: in a live node the driver runs only in its own loop (the handlers just
+	// wake it, wakeBodySync), but tests call it directly from several goroutines, and two of them
+	// would read and write the map at once — which shows up as a crash on "assignment to entry
+	// in nil map" somewhere else entirely.
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.inflight) == 0 {
@@ -314,11 +335,18 @@ func (n *Node) SyncBodiesOnce(now time.Time) {
 	// and the block cannot be applied without it, nor can any block above it. That is how one
 	// body can hold the UTXO set of every node minutes behind the headers while the blocks
 	// above it have long arrived.
+	//
+	// Every message leaves on a goroutine of its own (sendAsync). A send holds the connection's
+	// write lock for up to WriteTimeout (30 s), so one peer with a full TCP window would hold
+	// the whole driver — and with it every body from every other peer — for half a minute, on
+	// nodes with a hundred healthy peers. Two getdata messages to one peer may now leave in either
+	// order; that is harmless, each is a complete request on its own and Send keeps the frames whole.
 	head := cands[0]
-	n.bodies.broadcast(head, now)
-	if payload, err := p2p.EncodeGetData(p2p.BlockItems([][32]byte{head})); err == nil {
-		for _, c := range conns {
-			_ = c.Send(&p2p.Message{Command: p2p.CmdGetData, Payload: payload})
+	if n.bodies.broadcast(head, now) {
+		if payload, err := p2p.EncodeGetData(p2p.BlockItems([][32]byte{head})); err == nil {
+			for _, c := range conns {
+				sendAsync(c, &p2p.Message{Command: p2p.CmdGetData, Payload: payload})
+			}
 		}
 	}
 	for addr, c := range conns {
@@ -330,9 +358,7 @@ func (n *Node) SyncBodiesOnce(now time.Time) {
 		if err != nil {
 			continue
 		}
-		if err := c.Send(&p2p.Message{Command: p2p.CmdGetData, Payload: payload}); err != nil {
-			continue
-		}
+		sendAsync(c, &p2p.Message{Command: p2p.CmdGetData, Payload: payload})
 	}
 	n.warnStuckBody(now, applied+1, len(conns))
 }
@@ -354,6 +380,17 @@ func (n *Node) waitingForBody(id [32]byte, now time.Time) time.Duration {
 		n.bodyWaitID, n.bodyWaitSince = id, now
 	}
 	if id == ([32]byte{}) {
+		return 0
+	}
+	return now.Sub(n.bodyWaitSince)
+}
+
+// bodyWaitAge is how long the UTXO set has been waiting for the body it needs next; zero when
+// it is waiting for nothing.
+func (n *Node) bodyWaitAge(now time.Time) time.Duration {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.bodyWaitID == ([32]byte{}) {
 		return 0
 	}
 	return now.Sub(n.bodyWaitSince)
@@ -423,7 +460,7 @@ func (n *Node) askForParked(now time.Time) {
 		return
 	}
 	for _, c := range n.connSnapshot() {
-		_ = c.Send(&p2p.Message{Command: p2p.CmdGetData, Payload: payload})
+		sendAsync(c, &p2p.Message{Command: p2p.CmdGetData, Payload: payload})
 	}
 }
 
@@ -444,17 +481,25 @@ func (n *Node) unparkBlock(id [32]byte) {
 
 // bodyStallWarn is how long a body may be missing before the node says so. It is above the
 // request timeout on purpose: an ordinary retry is not worth a line in the log, a body that
-// nobody delivers is.
-const bodyStallWarn = 45 * time.Second
+// nobody delivers is. It is also below bodyParkAfter on purpose: the wait it measures is the
+// same one that parks the block, so at bodyParkAfter or above the block would always be parked
+// first and the warning would never be written.
+const bodyStallWarn = 30 * time.Second
 
 // warnStuckBody says out loud that the chain cannot move because one body is missing. Without
 // it this state is invisible: the headers keep growing, the node answers everything, and only
 // the wallets and the explorer stand still, because the UTXO set stops at the hole.
+//
+// The age is how long the UTXO set has waited for the lowest missing body (waitingForBody), not
+// how long the oldest request has been in flight. The two used to be confused: an old request
+// for some body further up — or one that was re-sent — made the line name height N with an
+// age that had nothing to do with N.
 func (n *Node) warnStuckBody(now time.Time, height uint64, peers int) {
-	age, waiting := n.bodies.oldest(now)
+	age := n.bodyWaitAge(now)
 	if age < bodyStallWarn {
 		return
 	}
+	_, waiting := n.bodies.oldest(now)
 	n.mu.Lock()
 	quiet := now.Sub(n.lastBodyWarn) < bodyStallWarn
 	if !quiet {
@@ -464,10 +509,10 @@ func (n *Node) warnStuckBody(now time.Time, height uint64, peers int) {
 	if quiet {
 		return
 	}
-	_, sent, timeouts, mismatch := n.bodies.counters()
+	_, delivered, timeouts, mismatch := n.bodies.counters()
 	log.Printf("⚠ the body for height %d has been missing %s (%d in flight, %d peers, "+
 		"delivered %d, timeouts %d, mismatched %d) — the UTXO set cannot move past it",
-		height, age.Round(time.Second), waiting, peers, sent, timeouts, mismatch)
+		height, age.Round(time.Second), waiting, peers, delivered, timeouts, mismatch)
 }
 
 // pollAttestations requests attestations for heights that are already deep enough for
@@ -513,7 +558,7 @@ func (n *Node) pollAttestations(now time.Time) {
 		return
 	}
 	for _, c := range n.connSnapshot() {
-		_ = c.Send(&p2p.Message{Command: p2p.CmdGetAttest, Payload: payload})
+		sendAsync(c, &p2p.Message{Command: p2p.CmdGetAttest, Payload: payload})
 	}
 }
 

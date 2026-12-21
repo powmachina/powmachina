@@ -243,7 +243,7 @@ func (n *Node) StartNetwork(stop <-chan struct{}) {
 	n.startLoop(stop, p2p.OutboundInterval, n.MaintainOutbound)
 	n.startLoop(stop, p2p.FeelerInterval, func() { _ = n.FeelerOnce() })
 	n.startLoop(stop, p2p.PingInterval, func() { n.PingPeers(time.Now()) })
-	n.startLoop(stop, bodySyncInterval, func() { n.SyncBodiesOnce(time.Now()) })
+	n.goTracked(func() { n.bodyLoop(stop) })
 	n.startLoop(stop, poolExpireInterval, func() { n.expirePools(time.Now()) })
 	go n.writeBanListLoop(stop)
 }
@@ -270,6 +270,35 @@ func (n *Node) loop(stop <-chan struct{}, every time.Duration, fn func()) {
 		case <-t.C:
 			fn()
 		}
+	}
+}
+
+// bodyLoop runs the body driver every bodySyncInterval and whenever a message handler wakes
+// it (wakeBodySync). It is the only place the driver runs in a live node: the handlers used to
+// call it inline, so every peer relaying an announcement ran one more round on its own read
+// loop, and all of them queued on the same slow connection.
+func (n *Node) bodyLoop(stop <-chan struct{}) {
+	t := time.NewTicker(bodySyncInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-n.closing:
+			return
+		case <-t.C:
+		case <-n.bodyWake:
+		}
+		// select picks at random among ready cases, so a wake can win over a closing node.
+		// A round after Close would read closed storage (see loop).
+		select {
+		case <-stop:
+			return
+		case <-n.closing:
+			return
+		default:
+		}
+		n.SyncBodiesOnce(time.Now())
 	}
 }
 

@@ -105,6 +105,9 @@ type Node struct {
 
 	// bodies tracks which block bodies are in flight — see bodysync.go.
 	bodies *bodySync
+	// bodyWake asks the body driver for a round now rather than at the next tick (wakeBodySync).
+	// Capacity one: any number of wakes while a round runs collapse into one more round.
+	bodyWake chan struct{}
 	// closing is closed by Close and the maintenance loops end on it; loops waits for them.
 	closing   chan struct{}
 	closeOnce sync.Once
@@ -397,6 +400,7 @@ func newNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfil
 		peers:    p2p.NewManager(mgrCfg, addrs, nonce),
 		epochs:   newEpochCache(profile),
 		bodies:   newBodySync(),
+		bodyWake: make(chan struct{}, 1),
 		closing:  make(chan struct{}),
 		nonce:    nonce,
 		agent:    p2p.UserAgentFor(""),
@@ -838,8 +842,11 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 		if needBodies {
 			// We do not request bodies from here: the owner of those requests is the driver in
 			// bodysync.go, which knows what is in flight and what has to be retried. Here we
-			// only wake it up so an announced block does not wait for the next tick.
-			n.SyncBodiesOnce(time.Now())
+			// only wake it up so an announced block does not wait for the next tick. The round
+			// itself must not run here: this is the peer's read loop, and with a hundred peers
+			// relaying the same inv it ran a hundred times per block, each one blocking this
+			// peer on the slowest of all the others.
+			n.wakeBodySync()
 		}
 		if len(want) == 0 {
 			return nil
@@ -962,8 +969,9 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 		// Bodies are pulled by the driver according to what is missing between the UTXO tip and
 		// the header tip — not according to what arrived in this message. A message can carry
 		// up to MaxHeadersPerMessage headers, but a single getdata only fits MaxGetDataItems
-		// bodies; driven by the message, the sync would stall there forever.
-		n.SyncBodiesOnce(time.Now())
+		// bodies; driven by the message, the sync would stall there forever. The driver only
+		// gets woken here, it runs in its own loop (see the inv case above for why).
+		n.wakeBodySync()
 		// The peer may have more headers; we keep asking while any keep coming.
 		return n.RequestHeaders(conn)
 
@@ -1092,7 +1100,7 @@ func (n *Node) announceRaw(cmd p2p.Command, payload []byte, except string) {
 	}
 	n.mu.Unlock()
 	for _, c := range targets {
-		_ = c.Send(&p2p.Message{Command: cmd, Payload: payload})
+		sendAsync(c, &p2p.Message{Command: cmd, Payload: payload})
 	}
 }
 
@@ -1173,11 +1181,10 @@ func (n *Node) announceBlock(blk *chain.Block, except string) {
 	n.mu.Unlock()
 	for _, c := range targets {
 		// The order matters: a body whose header the peer does not know yet is dropped
-		// (storeBody), so the header has to be in the stream first.
-		if err := c.Send(&p2p.Message{Command: p2p.CmdHeaders, Payload: headers}); err != nil {
-			continue
-		}
-		_ = c.Send(&p2p.Message{Command: p2p.CmdBlock, Payload: body})
+		// (storeBody), so the header has to be in the stream first. Both go through one
+		// sendAsync, which sends them one after the other on one goroutine.
+		sendAsync(c, &p2p.Message{Command: p2p.CmdHeaders, Payload: headers},
+			&p2p.Message{Command: p2p.CmdBlock, Payload: body})
 	}
 }
 
@@ -1198,7 +1205,42 @@ func (n *Node) announce(items []p2p.InvItem, except string) {
 	n.mu.Unlock()
 
 	for _, c := range targets {
-		_ = c.Send(&p2p.Message{Command: p2p.CmdInv, Payload: payload})
+		sendAsync(c, &p2p.Message{Command: p2p.CmdInv, Payload: payload})
+	}
+}
+
+// sendAsync sends msgs to one peer, in the given order, on a goroutine of its own, and hangs up
+// when a send fails — the same as the ping loop (PingPeers).
+//
+// A send holds the connection's write lock for up to WriteTimeout (30 s). Sent in a loop over
+// every peer, one peer with a full TCP window held up the messages for all the others, and
+// whoever was looping (the body driver, an announcement from a peer's read loop) stood still
+// with it. Closing on an error ends the peer's read loop, which cleans up the rest; the sends
+// already queued behind it then fail at once on the closed socket, so a dead peer costs at most
+// one write timeout of goroutines, not one per message.
+//
+// What is given up is the order between two calls: two announcements to one peer may now arrive
+// in either order. That is harmless — an inv, a getdata or an attestation is complete on its
+// own, and a header that arrives ahead of its parent makes the peer ask for headers. Order
+// within one call is kept, and that is the one that matters (a header before its body).
+func sendAsync(c *p2p.Conn, msgs ...*p2p.Message) {
+	go func() {
+		for _, msg := range msgs {
+			if err := c.Send(msg); err != nil {
+				c.Close()
+				return
+			}
+		}
+	}()
+}
+
+// wakeBodySync asks the body driver for a round now. It never blocks: when a wake is already
+// pending, that round will see whatever this caller wanted it to see. On a Node without the
+// channel (built by hand in a test) the send on a nil channel simply falls to default.
+func (n *Node) wakeBodySync() {
+	select {
+	case n.bodyWake <- struct{}{}:
+	default:
 	}
 }
 
