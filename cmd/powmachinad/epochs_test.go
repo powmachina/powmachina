@@ -80,11 +80,10 @@ func TestEpochCacheAutoSwitchesDag(t *testing.T) {
 		t.Fatal("during a sync the DAG should be full")
 	}
 	// The hash itself is compared, not just yes/no against the target — that would not prove a match.
-	pow := h.PoWInput()
 	hash := func(n uint64) [32]byte {
-		s0.mu.Lock()
-		defer s0.mu.Unlock()
-		out, err := s0.hasher.Hash(s0.verifier, &pow, n, mh.LaneG)
+		h := *h
+		h.Nonce = n
+		out, err := s0.Hash(&h, false)
 		if err != nil {
 			t.Fatal(err)
 		}

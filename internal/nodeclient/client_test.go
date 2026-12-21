@@ -144,3 +144,43 @@ func TestBroadcastTakesAKnownTransactionAsSent(t *testing.T) {
 		t.Fatalf("a transaction the node already holds was reported as failed: %v", err)
 	}
 }
+
+// gettemplate goes out with below_tip; a node from before v1.0.3 refuses the unknown parameter, and
+// the client then asks the old way — once, and remembers it.
+func TestTemplateFallsBackForANodeWithoutBelowTip(t *testing.T) {
+	var calls []map[string]any
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rq struct {
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rq)
+		calls = append(calls, rq.Params)
+		out := map[string]any{"id": 1}
+		if _, ok := rq.Params["below_tip"]; ok {
+			// What decodeParams says about a field it does not know.
+			out["error"] = map[string]any{"code": -32000,
+				"message": `json: unknown field "below_tip" — see docs/SPEC.md or the method's parameter list`}
+		} else {
+			out["result"] = map[string]any{"height": 5, "lane": "G", "prev_block": strings.Repeat("ab", 32)}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer old.Close()
+
+	c := nodeclient.New(old.URL, "")
+	for i := 0; i < 2; i++ {
+		tpl, err := c.Template("G")
+		if err != nil || tpl.Height != 5 {
+			t.Fatalf("template %d from an old node: %+v, %v", i, tpl, err)
+		}
+	}
+	if len(calls) != 3 || calls[0]["below_tip"] != true || calls[1]["below_tip"] != nil || calls[2]["below_tip"] != nil {
+		t.Fatalf("calls: %v — want one with below_tip, then only without", calls)
+	}
+
+	// Any other refusal is the node's answer and is returned as it is.
+	busy := fakeNode(t, func(string) (any, string, bool) { return nil, "the state is not at the tip yet", false })
+	if _, err := nodeclient.New(busy.URL, "").Template("G"); err == nil || !strings.Contains(err.Error(), "not at the tip") {
+		t.Fatalf("a refusal: %v", err)
+	}
+}

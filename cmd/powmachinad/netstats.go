@@ -24,10 +24,13 @@ type netStats struct {
 	attests map[string]uint64 // result → count (signatures from miners on the stratum port)
 
 	reorgs, reorgBlocks, reorgDepthMax uint64
+	prefetchedShares                   uint64 // settlement shares hashed ahead on the pool
 	siblingSwitches                    uint64
 
 	process       hist // seconds to validate and apply one block
 	seenToApplied hist // seconds from the node first hearing of a block to applying it
+	stratumSubmit hist // seconds to handle one stratum submit, read to reply
+	prefetch      hist // seconds to hash a block's unknown settlement shares ahead
 
 	seen     map[[32]byte]time.Time // when a header was first heard of
 	tipSeen  time.Time              // when the applied tip was first heard of
@@ -119,6 +122,20 @@ func (s *netStats) reorged(depth uint64) {
 	s.mu.Unlock()
 }
 
+func (s *netStats) prefetched(shares int, took time.Duration) {
+	s.mu.Lock()
+	s.prefetchedShares += uint64(shares)
+	s.prefetch.observe(took.Seconds())
+	s.mu.Unlock()
+}
+
+// submitted records how long a stratum submit took to handle.
+func (s *netStats) submitted(took time.Duration) {
+	s.mu.Lock()
+	s.stratumSubmit.observe(took.Seconds())
+	s.mu.Unlock()
+}
+
 func (s *netStats) siblingSwitched() {
 	s.mu.Lock()
 	s.siblingSwitches++
@@ -178,12 +195,28 @@ func (s *netStats) write(b *strings.Builder, n *Node) {
 	gauge := func(name, help string, v float64) {
 		fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n%s %s\n", name, help, name, name, strconv.FormatFloat(v, 'f', -1, 64))
 	}
+	// What the share PoW dedupe saves (sharepow.go): the copies of a share that did not cost a
+	// hash, beside the hashes that were computed. The shares_received outcomes above do not move
+	// with it — a copy is still "known" or "accepted" as before; this is the work behind them.
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s counter\n", "powm_share_pow_dedup_total",
+		"share PoW computations avoided: a copy waited for the same share's hash in flight, or found it among the recent ones",
+		"powm_share_pow_dedup_total")
+	fmt.Fprintf(b, "powm_share_pow_dedup_total{%s} %d\n", label("reason", "inflight"), n.sharePoW.avoidedFlight.Load())
+	fmt.Fprintf(b, "powm_share_pow_dedup_total{%s} %d\n", label("reason", "recent"), n.sharePoW.avoidedRecent.Load())
+	counter("powm_share_pow_computed_total", "share PoW hashes computed (P2P, stratum, RPC, settlement checks)",
+		n.sharePoW.computed.Load())
 	gauge("powm_orphan_shares", "shares waiting for the block they build on", float64(n.shareOrphans.len()))
 	counter("powm_reorgs_total", "reorgs of the UTXO set", s.reorgs)
 	counter("powm_reorg_blocks_total", "blocks rolled back by reorgs", s.reorgBlocks)
 	gauge("powm_reorg_depth_max", "the deepest reorg since the node started", float64(s.reorgDepthMax))
+	counter("powm_settlement_prefetched_shares_total", "shares of applied blocks the pool did not have, hashed ahead of the settlement check on every PoW thread",
+		s.prefetchedShares)
 	counter("powm_sibling_switches_total", "times share votes made a sibling of the tip the preferred block", s.siblingSwitches)
 	histogram(b, "powm_block_process_seconds", "seconds to validate and apply one block", &s.process)
+	histogram(b, "powm_settlement_prefetch_seconds", "seconds to hash a block's settlement shares the pool did not have, ahead of the check, on every PoW thread",
+		&s.prefetch)
+	histogram(b, "powm_stratum_submit_seconds", "seconds to handle one stratum submit, from the request read to the reply queued",
+		&s.stratumSubmit)
 	histogram(b, "powm_block_seen_to_applied_seconds", "seconds from first hearing of a block to applying it", &s.seenToApplied)
 	if !s.tipSeen.IsZero() {
 		// Compared across nodes it is how long a block took to reach each of them.

@@ -112,6 +112,12 @@ var ErrSyncing = errors.New("the node is still syncing — no work until it reac
 // that is the last block the node verified — and takes a new one once the tip is applied.
 var ErrTipNotApplied = errors.New("the state is not at the tip yet — no work until the tip is applied")
 
+// ErrBlockBeside: a block found on the applied block while the tip's body was on its way. It is
+// valid, stored and announced beside the tip, and becomes the tip only if the tip's body never comes.
+// The node returns it together with its own "stale" error, so a miner that knows only that one still
+// takes a new template; the stratum server tells the two apart, because this one is no failure.
+var ErrBlockBeside = errors.New("valid and stored beside the tip; it becomes the tip only if the tip's body does not come")
+
 // Build assembles a job from a template: the coinbase to `payout` with a random extranonce (two jobs with
 // the same address never hash the same thing), the transactions from the template, the share
 // commitment, the merkle root, the header. The job looks for a block, the share of the heaviest

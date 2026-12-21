@@ -35,7 +35,7 @@ func TestNodeSettlesAShareOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := shareOn(t, node, 1, 11), shareOn(t, node, 2, 12)
-	if _, err := node.chain.CheckShare(a, epochHasher{node.epochs}); err != nil {
+	if _, err := node.chain.CheckShare(a, epochHasher{c: node.epochs}); err != nil {
 		t.Fatalf("the share as relayed: %v", err)
 	}
 	if err := node.SubmitBlock(mineBlockWith(t, node, nil, a, b)); err != nil {

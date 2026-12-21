@@ -9,9 +9,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -44,6 +46,7 @@ func main() {
 	fixedDiff := flag.Bool("fixed-difficulty", false, "regtest only: pin every block to the difficulty floor (no retarget) — for propagation/soak harnesses; every node in the cluster must run with it")
 	rpcAddr := flag.String("rpc", "", "address of the RPC server (e.g. 127.0.0.1:27697 on regtest; mainnet 7697); any other than loopback needs POWM_RPC_TOKEN")
 	stratumAddr := flag.String("stratum", "", "stratum server for miners (e.g. 0.0.0.0:27699 on regtest; mainnet 7699)")
+	stratumProxyFrom := flag.String("stratum-proxy-from", "", "comma-separated CIDRs of a DDoS proxy in front of the stratum port; connections from them must start with a PROXY protocol v2 header that carries the miner's address")
 	stratumPay := flag.String("stratum-address", "", "pay every stratum block here (a single-owner farm); otherwise to the address from the miner login")
 	mineAddr := flag.String("mineaddress", "", "address -mine pays to (without it a throwaway key, the reward is lost)")
 	noFinality := flag.Bool("no-finality", false, "do not trust the finality quorum — run the chain on plain PoW (the finality spec §5)")
@@ -62,7 +65,8 @@ func main() {
 	banList := flag.String("banlist", "", "file the node writes banned IPs into for the firewall (one IP or /64 per line)")
 	geoipPath := flag.String("geoip", "", "DB-IP country CSV (.csv or .csv.gz) for the SharePool map of where shares come from; empty = off")
 	geoipIgnore := flag.String("geoip-ignore", "", "addresses or networks of the network's own nodes, comma separated: shares they relay here are not counted on the map (they were counted where they came in)")
-	metrics := flag.String("metrics", "", "address of the /metrics endpoint in Prometheus format (internal network only, e.g. 127.0.0.1:17694)")
+	metrics := flag.String("metrics", "", "address of the /metrics endpoint in Prometheus format, with Go's /debug/pprof/ beside it (internal network only, e.g. 127.0.0.1:17694)")
+	powThreads := flag.Int("pow-threads", 0, "how many PoW hashes the node computes at once (headers, block settlements, shares); 0 = one per core; 1 = a single hasher behind one lock, the node before the hasher pool")
 	flag.Parse()
 
 	// A typo in the name should show up right away, not once the node decides to start the network.
@@ -81,6 +85,16 @@ func main() {
 		}
 		return
 	}
+	// Set before the datadir is opened: opening it verifies blocks, and the epochs built for that
+	// already take their pool size from here.
+	switch {
+	case *powThreads < 0 || *powThreads > maxPoWThreads:
+		fmt.Fprintf(os.Stderr, "-pow-threads: %d is not between 0 and %d\n", *powThreads, maxPoWThreads)
+		os.Exit(2)
+	case *powThreads > 0:
+		defaultPoWThreads = *powThreads
+	}
+	log.Printf("PoW: up to %d hashes at once per epoch (-pow-threads)", defaultPoWThreads)
 	dagMode, err := parseDagMode(*dag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "-dag: %v\n", err)
@@ -94,6 +108,17 @@ func main() {
 	if *stratumAddr != "" && dagMode != dagFull {
 		dagMode = dagFull
 		log.Printf("-stratum: the full DAG is on, the node verifies its miners' shares")
+	}
+	var proxyFrom []netip.Prefix
+	if *stratumProxyFrom != "" {
+		if *stratumAddr == "" {
+			log.Fatalf("-stratum-proxy-from needs -stratum")
+		}
+		p, err := stratum.ParseTrustedCIDRs(*stratumProxyFrom)
+		if err != nil {
+			log.Fatalf("-stratum-proxy-from: %v", err)
+		}
+		proxyFrom = p
 	}
 	params, err := networkFlags(*testnet, *regtest)
 	if err != nil {
@@ -125,7 +150,7 @@ func main() {
 		params.NoRetarget = true
 		log.Printf("regtest: difficulty pinned to the floor (-fixed-difficulty)")
 	}
-	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork)
+	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom)
 }
 
 // networkFlags picks the network: mainnet without a flag, -testnet or -regtest otherwise.
@@ -143,7 +168,7 @@ func networkFlags(testnet, regtest bool) (chain.NetParams, error) {
 
 func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAddr, stratumPay, mineAddr, anchorsPath, addnode, datadir,
 	blockSrc, serveBlocks, metricsAddr, nodeName, banList string, dag dagMode, serveBudgetMiB int64, mine int,
-	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool) {
+	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix) {
 	genesis := chain.Genesis(params)
 	if genesis == nil {
 		log.Fatalf("network %s has no genesis", params.Name)
@@ -288,6 +313,8 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 			log.Fatalf("RPC cannot listen on %s: %v", rpcAddr, err)
 		}
 		log.Printf("RPC listening on %s", rpcLn.Addr())
+		// The handlers read the store: Close stops the server before the store closes.
+		node.stopOnClose(shutdownHTTP(srv))
 		go func() {
 			if err := srv.Serve(rpcLn); err != nil && err != http.ErrServerClosed {
 				log.Printf("RPC stopped: %v", err)
@@ -308,7 +335,19 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 		if err != nil {
 			log.Fatalf("stratum: cannot listen on %s: %v", stratumAddr, err)
 		}
-		srv := stratum.NewServer(node, stratum.ServerOptions{Payout: payout, MinerVersion: version, NodeNotice: node.minerNotice})
+		if len(stratumProxyFrom) > 0 {
+			pl := stratum.NewProxyListener(sln, stratumProxyFrom)
+			pl.OnReject = func(from string, err error) {
+				if errors.Is(err, io.EOF) {
+					return // the proxy's health check: it connects and hangs up
+				}
+				log.Printf("stratum: connection from proxy %s hung up: %v", from, err)
+			}
+			sln = pl
+			log.Printf("stratum: PROXY v2 header read from %d trusted source(s)", len(stratumProxyFrom))
+		}
+		srv := stratum.NewServer(node, stratum.ServerOptions{Payout: payout, MinerVersion: version, NodeNotice: node.minerNotice,
+			OnSubmit: node.stats.submitted})
 		node.SetStratum(srv)
 		go func() {
 			if err := srv.Serve(sln); err != nil {
@@ -374,11 +413,17 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 // consensus change this binary does not implement. It checks every few minutes and logs each
 // warning once — when it first appears and when it clears — so a long-running node is not quiet
 // about becoming outdated, without turning the log into a stream.
+//
+// The newer-release notice (newer_release.go) is logged here too, on its own line and the same
+// way: once when it appears or names another release, once when it clears. It is a notice, so
+// the degraded mode below never sees it.
 func watchUpgradeWarnings(node *Node, degrade bool, stop <-chan struct{}) {
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()
 	active := map[string]bool{} // warning-severity codes already logged
+	newer := ""                 // the newer release last logged
 	check := func() {
+		newer = node.logNewerRelease(newer, log.Printf)
 		now := map[string]bool{}
 		for _, w := range node.ForkStatus().Warnings() {
 			if w.Severity != "warning" {

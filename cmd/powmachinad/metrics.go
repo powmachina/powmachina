@@ -6,6 +6,8 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/http/pprof"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +31,11 @@ import (
 // it belongs on an internal address, not on the internet.
 func (n *Node) ServeMetricsHTTP(addr string) error {
 	srv := &http.Server{Addr: addr, Handler: n.metricsHandler(), ReadHeaderTimeout: 10 * time.Second}
-	return srv.ListenAndServe()
+	n.stopOnClose(shutdownHTTP(srv))
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }
 
 // metricsHandler is separate from ServeMetricsHTTP so the test goes through the same handler
@@ -40,6 +46,16 @@ func (n *Node) metricsHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write([]byte(n.metrics(time.Now())))
 	})
+	// Go's profiler, on this listener only: it is the internal one, and a CPU or goroutine
+	// profile of a node that applies blocks slowly is worth more than any guess (2026-12-21).
+	// The handlers are mounted on this mux by hand. Importing net/http/pprof also registers them
+	// on http.DefaultServeMux, which no server of the node serves (RPC, stratum and the block
+	// mirror have handlers of their own) — TestPprofOnlyOnMetrics holds that.
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return mux
 }
 
@@ -129,6 +145,29 @@ func (n *Node) metrics(now time.Time) string {
 	}
 
 	g("powm_peers", "number of connections", float64(len(n.connSnapshot())))
+	// How far a release has spread among the peers, by their own word (peer_releases.go). The label
+	// is only ever a canonical "vX.Y.Z" rebuilt by the node or "unknown" — never text a peer sent —
+	// and there is at most one series per connection, so a peer cannot blow up the cardinality.
+	// Sorted, so the scrape is the same for the same state.
+	releases := n.PeerReleases()
+	rels := make([]string, 0, len(releases))
+	for r := range releases {
+		rels = append(rels, r)
+	}
+	sort.Strings(rels)
+	for _, r := range rels {
+		name := r
+		if name == "" {
+			name = "unknown"
+		}
+		g("powm_peers_by_release", "connected peers by the release they report (unknown = no clean release)",
+			float64(releases[r]), label("release", name))
+	}
+	// 1 while the newer-release notice is up (newer_release.go): enough netgroups report a release
+	// newer than this node's. An alert on it tells the operator to update before the miners do.
+	_, _, newer := n.newerRelease()
+	g("powm_newer_release_available", "1 = peers in enough network groups report a newer release than this node's",
+		bl(newer))
 
 	// The body driver from the outside. Without these the only visible symptom of a body that
 	// never arrives is a chain that mysteriously stops applying.
@@ -141,6 +180,19 @@ func (n *Node) metrics(now time.Time) string {
 	c("powm_bodies_delivered_total", "bodies delivered since the node started", float64(bDelivered))
 	c("powm_body_timeouts_total", "body requests that ran into their timeout", float64(bTimeouts))
 	c("powm_body_mismatch_total", "bodies that did not match the manifest", float64(bMismatch))
+	// The wait that parks a block: how long the UTXO set has been waiting for the lowest missing
+	// body. It is the number the stuck-body warning (bodyStallWarn) and the park (bodyParkAfter)
+	// are measured against; powm_oldest_missing_body_seconds above is the oldest request in
+	// flight, which a re-sent request resets and a body further up can inflate.
+	g("powm_body_wait_seconds", "how long the UTXO set has been waiting for the lowest missing body (0 = waiting for none)",
+		n.bodyWaitAge(now).Seconds())
+	c("powm_body_stall_warnings_total", "stuck-body warnings written (a body missing longer than the warning threshold)",
+		float64(n.bodyStallWarns.Load()))
+	c("powm_blocks_parked_total", "blocks parked because their body did not come", float64(n.blocksParked.Load()))
+	// A peer that does not read costs a send its whole write deadline; sendAsync then hangs up.
+	// Many of these mean slow or stuck peers — the launch-day failure, seen from the other side.
+	c("powm_peer_write_timeouts_total", "sends that ran into the write deadline and closed the peer's connection",
+		float64(sendTimeouts.Load()))
 
 	mpCount, mpBytes := n.MempoolStats()
 	g("powm_mempool_txs", "transactions in the mempool", float64(mpCount))

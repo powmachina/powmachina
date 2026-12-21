@@ -130,3 +130,31 @@ func TestNewerRelease(t *testing.T) {
 		}
 	}
 }
+
+// A peer's release string goes into getinfo, a /metrics label and an update notice, so only a clean
+// release is taken, and it comes out rebuilt from its numbers.
+func TestCanonicalRelease(t *testing.T) {
+	cases := []struct {
+		in, want string
+		ok       bool
+	}{
+		{"v1.0.2", "v1.0.2", true},
+		{"1.0.2", "v1.0.2", true},
+		{"v01.000.2", "v1.0.2", true},
+		{"v1.0.3-rc1", "", false},
+		{"v1.0.3+build7", "", false},
+		{"dev", "", false},
+		{"", "", false},
+		{"v1.0", "", false},
+		{"v1.0.2.1", "", false},
+		{`v1.0.2"}`, "", false},
+		{"v1.0.2 ", "", false},
+		{"v1.0.99999999999999999999999", "", false},
+	}
+	for _, c := range cases {
+		got, ok := CanonicalRelease(c.in)
+		if got != c.want || ok != c.ok {
+			t.Errorf("CanonicalRelease(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}

@@ -29,6 +29,8 @@ type Client struct {
 	id    atomic.Uint64
 	// network: the network the node has to be on (ExpectNetwork); empty = whatever it is on.
 	network string
+	// noBelowTip: the node refused gettemplate's below_tip (a node from before v1.0.3).
+	noBelowTip atomic.Bool
 }
 
 // ErrWrongNetwork: the node is on another network than the caller works on.
@@ -254,10 +256,26 @@ func hex32(s string) ([32]byte, error) {
 type Template = work.Template
 
 // Template asks for a template for a lane ("C" or "G").
+//
+// It asks with below_tip: while the node has the tip's header and not yet its body, a node from
+// v1.0.3 then hands out work on the block it applied last instead of an error, and the template's
+// prev_block says which block that is (NodeFeed replaces the job once it is on the tip). A node from
+// before v1.0.3 refuses the unknown parameter; the client then asks the old way, and remembers it.
 func (c *Client) Template(lane string) (*Template, error) {
 	ctx, cancel := c.ctx()
 	defer cancel()
 	var t Template
+	if !c.noBelowTip.Load() {
+		err := c.Call(ctx, "gettemplate", map[string]any{"lane": lane, "below_tip": true}, &t)
+		if err == nil || !errors.Is(err, ErrRPC) || !strings.Contains(err.Error(), "below_tip") {
+			if err != nil {
+				return nil, err
+			}
+			return &t, nil
+		}
+		c.noBelowTip.Store(true)
+		t = Template{}
+	}
 	if err := c.Call(ctx, "gettemplate", map[string]any{"lane": lane}, &t); err != nil {
 		return nil, err
 	}

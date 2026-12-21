@@ -337,6 +337,24 @@ func (s *Settlement) ShareIDs(v *SettlementView) ([][32]byte, error) {
 	return out, nil
 }
 
+// Headers returns the shares' headers as their miners hashed them, in their order. It checks
+// nothing beyond what it needs to build them: a node uses it to compute the shares' PoW ahead of
+// CheckSettlement, on every core, and CheckSettlement still decides.
+func (s *Settlement) Headers(v *SettlementView) ([]*Header, error) {
+	if err := s.CheckStructure(); err != nil {
+		return nil, err
+	}
+	out := make([]*Header, len(s.Shares))
+	for i := range s.Shares {
+		h, err := s.header(i, v)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = h
+	}
+	return out, nil
+}
+
 // SettledShare is a share a block pays for: who and how much.
 type SettledShare struct {
 	ID    [32]byte

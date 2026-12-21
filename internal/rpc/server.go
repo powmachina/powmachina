@@ -73,6 +73,10 @@ type Backend interface {
 	// finished up to. Without a target "I am at 40 %" cannot be said — the node knows its own
 	// tip, not the end.
 	SyncState() (peers int, bestKnown, applied uint64)
+	// PeerReleases is how many connected peers run each release, as they reported it themselves:
+	// canonical "vX.Y.Z" keys, "" for a peer that sent no clean release. Diagnostics only — a peer
+	// can claim any release, nothing is decided by it.
+	PeerReleases() map[string]int
 	UTXOCount() int
 	MempoolStats() (count, bytes int)
 	MempoolIDs() [][32]byte
@@ -86,6 +90,9 @@ type Backend interface {
 	FinalityStatus() FinalityStatus
 	SubmitTx(tx *chain.Tx) error
 	Template(lane mh.Lane) (*Template, error)
+	// TemplateBelowTip is Template that, while the tip's body is on its way, builds on the block
+	// the node applied last instead of failing (gettemplate with below_tip).
+	TemplateBelowTip(lane mh.Lane) (*Template, error)
 	AllowedLanes() []mh.Lane
 	// StratumInfo is the devices connected to the node's stratum port.
 	StratumInfo() (any, error)
@@ -456,6 +463,11 @@ func (s *Server) getInfo() (any, error) {
 		}
 	}
 
+	peerReleases := s.backend.PeerReleases()
+	if peerReleases == nil {
+		peerReleases = map[string]int{}
+	}
+
 	trustedWork := s.backend.TrustedWork() && !degraded
 	synced := applied >= height && (bestKnown == 0 || height >= bestKnown) && !degraded
 
@@ -488,6 +500,9 @@ func (s *Server) getInfo() (any, error) {
 		"best_known":     bestKnown,
 		"applied_height": applied,
 		"synced":         synced,
+		// peer_releases: how many peers run which release, by their own word ("" = unknown). It
+		// shows an operator how far a new release has spread; it is not used for anything else.
+		"peer_releases": peerReleases,
 		// settlement_check: "all" — the node verifies the PoW of every share the blocks settle;
 		// "sampled" — a light node, it checks a few at random and takes the rest on trust. An
 		// exchange, a pool and a miner want "all".
@@ -789,6 +804,11 @@ func (s *Server) getRawBlocks(params json.RawMessage) (any, error) {
 func (s *Server) getTemplate(params json.RawMessage) (any, error) {
 	var p struct {
 		Lane string `json:"lane"`
+		// BelowTip: the caller can take a template on the block the node applied last while the
+		// tip's body is on its way (prev_block is then not the tip). Without it the node answers
+		// that the state is not at the tip yet, as before v1.0.3: an older miner would keep such a
+		// template as the job for the new tip and hash on the old block until its next refresh.
+		BelowTip bool `json:"below_tip"`
 	}
 	if len(params) > 0 {
 		if err := decodeParams(params, &p); err != nil {
@@ -803,6 +823,9 @@ func (s *Server) getTemplate(params json.RawMessage) (any, error) {
 		lane = mh.LaneC
 	default:
 		return nil, fmt.Errorf("unknown lane %q", p.Lane)
+	}
+	if p.BelowTip {
+		return s.backend.TemplateBelowTip(lane)
 	}
 	return s.backend.Template(lane)
 }
@@ -1425,7 +1448,7 @@ var positionalNames = map[string][]string{
 	"getrichlist":        {"limit"},
 	"getcredits":         {"limit", "address"},
 	"sendrawtransaction": {"hex"},
-	"gettemplate":        {"lane"},
+	"gettemplate":        {"lane", "below_tip"},
 	"getrawblocks":       {"from", "count"},
 	"gethashrate":        {"blocks", "window", "points"},
 	"generatetoaddress":  {"nblocks", "address"},

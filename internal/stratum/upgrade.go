@@ -68,6 +68,25 @@ func NewerRelease(have, other string) (newer, ok bool) {
 	return h.less(o), true
 }
 
+// CanonicalRelease returns a release string another node reported as "vX.Y.Z", or ok=false when it is
+// not exactly a clean release: an optional leading 'v' and three non-negative numbers, nothing else.
+//
+// It is stricter than parseSemver on purpose. The string comes from a peer (the genesis message), so
+// it is whatever that peer chose to send, and it ends up in getinfo, in a /metrics label and in the
+// notice that tells an owner to update. Only the numbers are taken and the string is rebuilt from
+// them, so no byte of what the peer typed reaches any of those places; a "-rc1" or "+build" suffix
+// counts as not a release, so a pre-release can never announce itself as the next version.
+func CanonicalRelease(s string) (string, bool) {
+	if strings.ContainsAny(s, "-+") {
+		return "", false
+	}
+	v, ok := parseSemver(s)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("v%d.%d.%d", v.major, v.minor, v.patch), true
+}
+
 // minerVersion pulls the version out of a miner's agent string, or false if it is not our miner or
 // the version is not a clean x.y.z.
 func minerVersion(agent string) (semver, bool) {

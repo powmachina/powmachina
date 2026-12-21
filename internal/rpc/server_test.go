@@ -39,6 +39,8 @@ type fakeBackend struct {
 	syncPeers   int
 	syncBest    uint64
 	syncApplied uint64
+	// releases is what PeerReleases reports; nil stands for a node with no peers
+	releases map[string]int
 }
 
 type addrEntry struct {
@@ -168,6 +170,8 @@ func (f *fakeBackend) Credits(addr string, limit int) (int64, uint64, int, []cha
 func (f *fakeBackend) TrustedWork() bool               { return true }
 func (f *fakeBackend) ClockSkew() (time.Duration, int) { return 0, 0 }
 
+func (f *fakeBackend) PeerReleases() map[string]int { return f.releases }
+
 // SyncState: two peers, the chain reaches the tip according to them and the UTXO set is
 // finished — that is, a synced node. Tests that want the opposite set the fields themselves.
 func (f *fakeBackend) SyncState() (int, uint64, uint64) {
@@ -208,6 +212,9 @@ func (f *fakeBackend) WalletInfo() (string, uint32, string) { return "/tmp/w", 3
 func (f *fakeBackend) DumpSeed() string                     { return "00112233" }
 func (f *fakeBackend) Template(lane mh.Lane) (*Template, error) {
 	return &Template{Height: f.height + 1, Lane: lane.String()}, nil
+}
+func (f *fakeBackend) TemplateBelowTip(lane mh.Lane) (*Template, error) {
+	return &Template{Height: f.height, Lane: lane.String()}, nil
 }
 
 func call(t *testing.T, s *Server, token, method string, params any) (map[string]any, *rpcError) {
@@ -258,6 +265,27 @@ func TestGetInfo(t *testing.T) {
 	// Whether the node verifies every share or a sample: what an exchange checks before it trusts it.
 	if res["settlement_check"] != "all" {
 		t.Fatalf("settlement_check: %v", res["settlement_check"])
+	}
+}
+
+// peer_releases is always an object, even with no peers, so a consumer need not special-case null;
+// with peers it carries the counts as the node reported them, "" for the unknown ones.
+func TestGetInfoPeerReleases(t *testing.T) {
+	res, rerr := call(t, NewServer(&fakeBackend{height: 1}, ""), "", "getinfo", nil)
+	if rerr != nil {
+		t.Fatalf("getinfo failed: %v", rerr.Message)
+	}
+	if m, ok := res["peer_releases"].(map[string]any); !ok || len(m) != 0 {
+		t.Fatalf("peer_releases without peers: %#v", res["peer_releases"])
+	}
+	b := &fakeBackend{height: 1, releases: map[string]int{"v1.0.2": 41, "v1.0.1": 87, "": 3}}
+	res, rerr = call(t, NewServer(b, ""), "", "getinfo", nil)
+	if rerr != nil {
+		t.Fatalf("getinfo failed: %v", rerr.Message)
+	}
+	m, _ := res["peer_releases"].(map[string]any)
+	if m["v1.0.2"] != float64(41) || m["v1.0.1"] != float64(87) || m[""] != float64(3) {
+		t.Fatalf("peer_releases: %#v", res["peer_releases"])
 	}
 }
 
@@ -1246,5 +1274,19 @@ func TestHostIsLocal(t *testing.T) {
 		if got := hostIsLocal(c.host); got != c.want {
 			t.Errorf("hostIsLocal(%q) = %v, want %v", c.host, got, c.want)
 		}
+	}
+}
+
+// gettemplate goes below the tip only when asked to (below_tip): a miner from before v1.0.3 does
+// not ask and keeps getting what it always got.
+func TestGetTemplateBelowTipIsOptIn(t *testing.T) {
+	s := NewServer(&fakeBackend{height: 10}, "")
+	res, rerr := call(t, s, "", "gettemplate", map[string]any{"lane": "G"})
+	if rerr != nil || res["height"] != float64(11) {
+		t.Fatalf("plain gettemplate: %v %v", res, rerr)
+	}
+	res, rerr = call(t, s, "", "gettemplate", map[string]any{"lane": "G", "below_tip": true})
+	if rerr != nil || res["height"] != float64(10) {
+		t.Fatalf("gettemplate with below_tip did not reach TemplateBelowTip: %v %v", res, rerr)
 	}
 }

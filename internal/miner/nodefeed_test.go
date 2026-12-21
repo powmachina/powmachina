@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -202,5 +203,96 @@ func TestTipWithoutItsBodyKeepsTheJob(t *testing.T) {
 	<-done
 	if idle != 0 {
 		t.Fatalf("the lane went idle %d times while the tip's body was coming", idle)
+	}
+}
+
+// belowTipNode has a new tip whose body has not been applied, and hands out work on the block below
+// it, the way a node from v1.0.3 does for gettemplate with below_tip.
+type belowTipNode struct {
+	fakeNode
+	below *[32]byte // the applied block while the tip's body is missing; nil = the tip is applied
+}
+
+func (n *belowTipNode) Template(lane string) (*nodeclient.Template, error) {
+	t, err := n.fakeNode.Template(lane)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err == nil && n.below != nil {
+		t.PrevBlock, t.Height = hex.EncodeToString(n.below[:]), n.height
+	}
+	return t, err
+}
+
+// A job on the block below the tip is used at once, kept while it is still the block below (not
+// rebuilt at every poll), and replaced as soon as the tip is applied — not at the next refresh.
+func TestJobBelowTheTipIsReplacedOnceTheTipIsApplied(t *testing.T) {
+	n := &belowTipNode{}
+	genesis := chain.RegtestGenesis().ID()
+	n.tip = genesis
+	f := &NodeFeed{Src: n, Payout: make([]byte, 32), Params: chain.RegTest,
+		Poll: 5 * time.Millisecond, Log: log.New(io.Discard, "", 0)}
+	var mu sync.Mutex
+	var prevs []string
+	idle := 0
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.Run([]mh.Lane{mh.LaneC}, func(_ mh.Lane, j *work.Job) {
+			mu.Lock()
+			defer mu.Unlock()
+			if j == nil {
+				idle++
+				return
+			}
+			prevs = append(prevs, hex.EncodeToString(j.Header.PrevBlock[:]))
+		}, quit)
+	}()
+	jobs := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(prevs)
+	}
+	wait := func(want int) bool {
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			if jobs() >= want {
+				return true
+			}
+		}
+		return false
+	}
+	if !wait(1) {
+		t.Fatal("no first job")
+	}
+
+	// A new tip arrives as a header; the node offers work on the block below it (the genesis).
+	n.mu.Lock()
+	n.tip, n.height, n.below = [32]byte{1}, 1, &genesis
+	n.mu.Unlock()
+	if !wait(2) {
+		t.Fatal("no job while the tip's body was coming")
+	}
+	time.Sleep(60 * time.Millisecond) // a dozen polls
+	if got := jobs(); got != 2 {
+		t.Fatalf("%d jobs: the job below the tip was rebuilt at every poll", got)
+	}
+
+	// The body comes: the next poll moves onto the tip, long before the 20 s refresh.
+	n.mu.Lock()
+	n.below = nil
+	n.mu.Unlock()
+	if !wait(3) {
+		t.Fatal("the job stayed below the tip after the tip was applied")
+	}
+	close(quit)
+	<-done
+	tip := [32]byte{1}
+	mu.Lock()
+	defer mu.Unlock()
+	if prevs[1] != hex.EncodeToString(genesis[:]) || prevs[2] != hex.EncodeToString(tip[:]) {
+		t.Fatalf("jobs built on %q", prevs)
+	}
+	if idle != 0 {
+		t.Fatalf("the lane went idle %d times", idle)
 	}
 }

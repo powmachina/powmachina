@@ -28,15 +28,19 @@ type settledIndex struct {
 	ids map[[32]byte][][32]byte // block id → the ids of the shares it settled
 }
 
-// epochHasher computes a share's PoW with the epoch its height needs.
-type epochHasher struct{ c *epochCache }
+// epochHasher computes a share's PoW with the epoch its height needs. urgent puts it ahead of the
+// ordinary shares waiting for a hasher: the shares of a block being applied are.
+type epochHasher struct {
+	c      *epochCache
+	urgent bool
+}
 
 func (e epochHasher) PoWHash(h *chain.Header) ([32]byte, error) {
 	set, err := e.c.forHeight(uint64(h.Height))
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return set.Hash(h)
+	return set.Hash(h, e.urgent)
 }
 
 // checkSettlement verifies a block's settlement body against its branch and remembers what it
@@ -65,9 +69,9 @@ func (n *Node) checkSettlement(b *chain.Block) error {
 	var pow chain.PoWHasher
 	switch {
 	case n.epochs.isFull():
-		pow = n.shares.PoWHash(epochHasher{n.epochs})
+		pow = n.prefetchSettlement(b, v, n.shares.PoWHash(n.sharePoW.recentOr(epochHasher{n.epochs, true})))
 	case time.Since(b.Header.Timestamp()) < lightSampleWithin:
-		pow = newSampledPoW(epochHasher{n.epochs}, len(b.Settlement.Shares), lightSampleShares)
+		pow = newSampledPoW(epochHasher{n.epochs, true}, len(b.Settlement.Shares), lightSampleShares)
 	}
 	paid, err := b.CheckSettlement(v, pow, n.params)
 	if err != nil {
@@ -168,7 +172,7 @@ func (n *Node) acceptShare(s *chain.Share, from, origin string) (err error) {
 		known = true
 		return nil
 	}
-	hash, err := n.chain.CheckShare(s, epochHasher{n.epochs})
+	hash, err := n.chain.CheckShare(s, n.sharePoW.via(epochHasher{c: n.epochs}))
 	if errors.Is(err, chain.ErrUnknownParent) {
 		n.shareOrphans.add(s, from, origin, time.Now())
 		return err
@@ -208,6 +212,9 @@ func (n *Node) SharePool() (bool, map[[32]byte]chain.ShareTally) {
 	full := n.epochs.isFull()
 	n.applyMu.RLock()
 	defer n.applyMu.RUnlock()
+	if n.storeClosed {
+		return full, nil
+	}
 	st, err := n.store.Tip()
 	if err != nil {
 		return full, n.shares.Tally()
@@ -233,6 +240,9 @@ func (n *Node) ShareWork() (bool, map[[32]byte]chain.ShareWork, float64) {
 	full := n.epochs.isFull()
 	n.applyMu.RLock()
 	defer n.applyMu.RUnlock()
+	if n.storeClosed {
+		return full, nil, 0
+	}
 	st, err := n.store.Tip()
 	if err != nil {
 		return full, nil, 0
@@ -306,7 +316,7 @@ func (n *Node) submitShare(s *chain.Share, origin string) (bool, error) {
 	if err := n.acceptShare(s, "", origin); err != nil {
 		return false, err
 	}
-	hash, err := n.shares.PoWHash(epochHasher{n.epochs}).PoWHash(&s.Header)
+	hash, err := n.shares.PoWHash(n.sharePoW.via(epochHasher{c: n.epochs})).PoWHash(&s.Header)
 	if err != nil {
 		return false, err
 	}
@@ -393,4 +403,78 @@ func newSampledPoW(h chain.PoWHasher, n, k int) sampledPoW {
 		pick[i] = true
 	}
 	return sampledPoW{h, pick}
+}
+
+// prefetchSettlement computes the PoW of a block's shares the pool does not have, on every hasher
+// of the epoch, before CheckSettlement walks them one by one: a block is applied under applyMu,
+// and with its shares hashed in a row a settlement of a thousand unknown shares took seconds on
+// one core while everything else waited. The results go into a map for this block only (a
+// settlement can hold more shares than the recent results keep); CheckSettlement then reads them
+// and still decides everything, the PoW included — a hash that failed here is computed again
+// there and its error reported as before.
+//
+// The work is bounded the way the check itself is: a block reaches this only with a valid header
+// PoW, and a settlement it could make up cost the node the same hashes in a row before.
+func (n *Node) prefetchSettlement(b *chain.Block, v *chain.SettlementView, pow chain.PoWHasher) chain.PoWHasher {
+	threads := n.epochs.threads
+	if threads <= 1 {
+		return pow // -pow-threads 1: the check as it was
+	}
+	headers, err := b.Settlement.Headers(v)
+	if err != nil {
+		return pow // CheckSettlement reports it
+	}
+	var missing []*chain.Header
+	for _, h := range headers {
+		if !n.shares.Has(h.ID()) {
+			missing = append(missing, h)
+		}
+	}
+	if len(missing) < 2 {
+		return pow
+	}
+	began := time.Now()
+	found := make(map[[32]byte][32]byte, len(missing))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	next := make(chan *chain.Header)
+	for range min(threads, len(missing)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for h := range next {
+				if hash, err := pow.PoWHash(h); err == nil {
+					mu.Lock()
+					found[h.ID()] = hash
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, h := range missing {
+		next <- h
+	}
+	close(next)
+	wg.Wait()
+	took := time.Since(began)
+	n.stats.prefetched(len(missing), took)
+	if took > time.Second {
+		id := b.Header.ID()
+		log.Printf("settlement of %x: %d shares the pool did not have hashed ahead in %v on %d threads",
+			id[:6], len(missing), took.Round(time.Millisecond), min(threads, len(missing)))
+	}
+	return prefetchedPoW{found, pow}
+}
+
+// prefetchedPoW answers from the hashes prefetchSettlement computed, and asks `rest` for any other.
+type prefetchedPoW struct {
+	found map[[32]byte][32]byte
+	rest  chain.PoWHasher
+}
+
+func (p prefetchedPoW) PoWHash(h *chain.Header) ([32]byte, error) {
+	if hash, ok := p.found[h.ID()]; ok {
+		return hash, nil
+	}
+	return p.rest.PoWHash(h)
 }

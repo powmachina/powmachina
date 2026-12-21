@@ -171,21 +171,40 @@ func (n *Node) Generate(count int, addr string) ([][32]byte, error) {
 // between "the block is applied" and "the mempool is cleaned", take a transaction the new tip
 // has already confirmed, and the block the miner finds from it is rejected by the node —
 // see the comment on Node.applyMu.
-func (n *Node) Template(lane mh.Lane) (*rpc.Template, error) { return n.template(lane, false) }
+func (n *Node) Template(lane mh.Lane) (*rpc.Template, error) { return n.template(lane, false, false) }
+
+// TemplateBelowTip is Template for a caller that can take work on the applied block while the tip's
+// body is on its way (workParent): gettemplate with below_tip, which the miner from v1.0.3 sends.
+// Plain gettemplate keeps answering ErrTipNotApplied then, because a miner from before v1.0.3 marks
+// whatever template it gets as the job for the current tip and would not ask again for up to 20 s
+// after the body came — hashing on the old block all that time.
+func (n *Node) TemplateBelowTip(lane mh.Lane) (*rpc.Template, error) {
+	return n.template(lane, false, true)
+}
 
 // template is Template; sharesOnly lets a lane the rotation rule blocks have a template all the
 // same, marked NoBlock, when the node takes shares: a share does not depend on the rotation (it
 // is work on its parent, and the Sharepool pays it), so the devices on the node's stratum port go
-// on mining shares instead of standing still until the other lane's block.
-func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
+// on mining shares instead of standing still until the other lane's block. belowTip lets the
+// template build on the applied block while the tip's body is missing (workParent).
+func (n *Node) template(lane mh.Lane, sharesOnly, belowTip bool) (*rpc.Template, error) {
 	n.applyMu.RLock()
 	defer n.applyMu.RUnlock()
+	if n.storeClosed {
+		return nil, errNodeClosing
+	}
 
 	// The parent is read once, here, and everything below asks about **that** block by its id:
 	// headers come in without applyMu, so "the tip" read a second time can already be another
 	// block, and a job would pair one parent with another block's rotation or difficulty.
+	//
+	// Normally the parent is the tip. While the tip's body is on its way it is the last block the
+	// node applied, if that is close enough below (workParent); `ready` is false when there is no
+	// parent the state can build on, and the template then ends with ErrTipNotApplied — at the
+	// same point it always did, so a lane the rotation blocks still says so first.
 	tip, height, tipID := n.chain.Tip()
-	allowed, err := n.chain.AllowedLanesOn(tipID, time.Now())
+	parent, parentHeight, parentID, ready := n.workParent(tip, height, tipID, belowTip)
+	allowed, err := n.chain.AllowedLanesOn(parentID, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -213,20 +232,24 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 		return nil, work.ErrSyncing
 	}
 
-	// Everything below — the credit payouts, the settlement's branch — reads the applied state,
-	// so the header tip without its body yet has no work.
-	if st, err := n.store.Tip(); err != nil || st.ID != tipID {
+	// Everything below — the credit payouts, the settlement's branch, the mempool — reads the
+	// applied state, so the parent has to be the block the UTXO set stands on.
+	if !ready {
 		return nil, work.ErrTipNotApplied
 	}
-	bits, err := n.chain.NextBitsOn(tipID, lane)
+	bits, err := n.chain.NextBitsOn(parentID, lane)
 	if err != nil {
 		return nil, err
 	}
-	next := height + 1
+	next := parentHeight + 1
 
 	// The coinbase keeps its own cap; the rest of the block belongs to transactions.
 	txs := n.mempool.Select(chain.MaxBlockBytes-chain.MaxCoinbaseBytes,
 		chain.MaxBlockStorageMass-chain.CoinbaseStorageMassReserve)
+	if parentID != tipID {
+		// The mempool took its transactions for the block above the header tip; this one is lower.
+		txs = n.fitForHeight(txs, next)
+	}
 	ids := make([]string, 0, len(txs))
 	raws := make([]string, 0, len(txs))
 	var fees int64
@@ -239,18 +262,18 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 		raws = append(raws, fmt.Sprintf("%x", tx.Serialize()))
 	}
 
-	minTime, err := n.chain.MinTimeOn(tipID)
+	minTime, err := n.chain.MinTimeOn(parentID)
 	if err != nil {
 		return nil, err
 	}
-	if !n.params.Active(chain.ForkLaneDifficulty, next) && tip.Time >= minTime {
-		minTime = tip.Time + 1
+	if !n.params.Active(chain.ForkLaneDifficulty, next) && parent.Time >= minTime {
+		minTime = parent.Time + 1
 	}
 	t := &rpc.Template{
 		Height:    next,
 		Lane:      lane.String(),
 		Bits:      fmt.Sprintf("%08x", bits),
-		PrevBlock: fmt.Sprintf("%x", tipID),
+		PrevBlock: fmt.Sprintf("%x", parentID),
 		MinTime:   minTime,
 		Version:   n.params.BlockVersion(next),
 		Subsidy:   chain.Subsidy(next),
@@ -263,14 +286,15 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 	if key := n.FinalityKey(); key != nil {
 		t.FinalityKey = fmt.Sprintf("%x", key[:])
 	}
-	settlement, err := n.templateSettlement(tipID, height)
+	settlement, err := n.templateSettlement(parentID, parentHeight)
 	if err != nil {
 		return nil, err
 	}
 	if t.Shares = len(settlement.Shares); t.Shares > 0 {
 		t.Settlement = fmt.Sprintf("%x", settlement.Serialize())
 	}
-	// The coinbase pays what the credit state of the tip owes (checked above to be the tip's).
+	// The coinbase pays what the credit state of the parent owes (workParent made sure the
+	// applied state is the parent's).
 	payouts, err := chain.CreditPayouts(next, n.store)
 	if err != nil {
 		return nil, err
@@ -283,6 +307,115 @@ func (n *Node) template(lane mh.Lane, sharesOnly bool) (*rpc.Template, error) {
 	t.TakesShares = n.epochs.isFull()
 	t.NoBlock = noBlock
 	return t, nil
+}
+
+// Work on the last applied block while the tip's body is on its way.
+//
+// When a block is found, its header usually travels faster than its body, and on mainnet launch
+// day the body often took tens of seconds (a finder on v1.0.1 sending to a slow peer). Until it
+// came the node had no template at all: a device that already had a job kept it, but one without
+// a job — a miner that just logged in, a lane whose previous job had failed — was told "paused by
+// server: the state is not at the tip yet" and stood still.
+//
+// The applied block is the last one the node verified, and everything a template needs is the
+// state of exactly that block: the UTXO set and the credits (the store stands on it), the mempool
+// (cleaned against it under applyMu), the settlement's branch and the difficulty, rotation and
+// minimum time asked about it by id (HeaderChain.*On). So a template on it is built the same way
+// as one on the tip, just one or two blocks lower; it is what every device with an older job is
+// hashing on anyway. A block found there is valid: it is a sibling of the tip, or of a block
+// below it, and it wins if the tip's body never comes and the tip is parked (bodysync.go).
+//
+// Only a small lag qualifies. Two blocks is a header that arrived with the next one right behind
+// it; more than that is a node that is catching up, where ErrTipNotApplied stays the answer and
+// nobody should be hashing on a block the network has left behind.
+const workParentLag = 2
+
+// workParent is the block a template builds on: the tip when its body is applied, otherwise — when
+// belowTip allows it — the applied block while it qualifies (appliedStandIn). ready is false when
+// neither can be built on. Called under applyMu (read or write).
+func (n *Node) workParent(tip *chain.Header, height uint64, tipID [32]byte, belowTip bool) (*chain.Header, uint64, [32]byte, bool) {
+	st, err := n.store.Tip()
+	if err != nil {
+		return tip, height, tipID, false
+	}
+	if st.ID == tipID {
+		return tip, height, tipID, true
+	}
+	if !belowTip {
+		return tip, height, tipID, false
+	}
+	if h, ok := n.appliedStandIn(st, height); ok {
+		return h, st.Height, st.ID, true
+	}
+	return tip, height, tipID, false
+}
+
+// appliedStandIn returns the header of the applied block when it may stand in for a header tip at
+// tipHeight whose body is missing. Every condition is one under which the applied state would not
+// be a consistent base for the next block:
+//
+//   - the lag is 1..workParentLag (above: a node catching up; zero or negative: not this case);
+//   - no reorg is half done: the UTXO set may already stand on the new branch while the mempool is
+//     still the old branch's until settleMempool runs at the end of applying (n.reorged);
+//   - the applied block is on the active branch — the tip builds on it, so work on it is a sibling
+//     of the tip and not a block on a branch the node itself has left;
+//   - no fork activates between the applied block's child and the block above the tip: the mempool
+//     was checked against the rules of the latter (onBlockApplied revalidates only when the next
+//     block's rules change), and a transaction valid there could be invalid lower down.
+//
+// What varies with the height without a fork — a lock time, a coinbase's maturity — is checked per
+// transaction (fitForHeight). Called under applyMu.
+func (n *Node) appliedStandIn(st store.Tip, tipHeight uint64) (*chain.Header, bool) {
+	if st.Height >= tipHeight || tipHeight-st.Height > workParentLag {
+		return nil, false
+	}
+	if n.reorged {
+		return nil, false
+	}
+	if id, ok := n.chain.BlockIDAt(st.Height); !ok || id != st.ID {
+		return nil, false
+	}
+	for h := st.Height + 2; h <= tipHeight+1; h++ {
+		if n.params.RulesChangeAt(h) {
+			return nil, false
+		}
+	}
+	return n.chain.HeaderByID(st.ID)
+}
+
+// fitForHeight drops from a template's transactions those that cannot go into a block at `height`,
+// and with them every one that spends their outputs.
+//
+// The mempool accepts a transaction for the block above the header tip (SubmitTx, the relay), so a
+// lock time of that height, or a coinbase output that matures exactly there, is fine for it — and
+// one or two blocks lower it is not: the block the miner finds would be invalid. Select returns
+// parents before their children, so one pass sees every parent before anything that spends it.
+func (n *Node) fitForHeight(txs []*chain.Tx, height uint64) []*chain.Tx {
+	rules := n.params.At(height)
+	dropped := make(map[[32]byte]bool)
+	out := make([]*chain.Tx, 0, len(txs))
+	for _, tx := range txs {
+		fits := tx.CheckRules(rules) == nil
+		for _, in := range tx.Inputs {
+			if !fits {
+				break
+			}
+			if dropped[in.PrevTxID] {
+				fits = false
+				break
+			}
+			coin, found := n.store.Get(chain.Outpoint{TxID: in.PrevTxID, Index: in.PrevIndex})
+			if found && coin.Coinbase && height < coin.Height+chain.CoinbaseMaturity {
+				fits = false
+			}
+		}
+		if !fits {
+			dropped[tx.TxID()] = true
+			continue
+		}
+		out = append(out, tx)
+	}
+	return out
 }
 
 // Tx finds a transaction by txid. It needs the index on (-txindex); without it, it returns
@@ -360,7 +493,7 @@ func (n *Node) LaneStats() chain.LaneStats { return n.chain.LaneStats() }
 // ForkStatus implements rpc.Backend.
 func (n *Node) ForkStatus() chain.ForkStatus {
 	st := n.chain.ForkStatus()
-	st.Network = n.genesisWarnings()
+	st.Network = append(n.genesisWarnings(), n.releaseWarnings()...)
 	return st
 }
 

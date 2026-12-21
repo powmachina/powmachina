@@ -1,6 +1,7 @@
 package miner
 
 import (
+	"encoding/hex"
 	"errors"
 	"log"
 	"math/big"
@@ -108,6 +109,12 @@ func (f *NodeFeed) Run(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-cha
 		tip  [32]byte
 		at   time.Time
 		have bool
+		// below: the job builds on a block under the tip — the node has the tip's header and not
+		// yet its body, and from v1.0.3 hands out work on the last block it applied instead of
+		// ErrTipNotApplied. prev is that block. Such a job is not "the job for this tip": the feed
+		// asks again at every poll and replaces it as soon as the template moves onto the tip.
+		below bool
+		prev  string
 	}
 	st := map[mh.Lane]*state{}
 	for _, l := range lanes {
@@ -122,10 +129,10 @@ func (f *NodeFeed) Run(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-cha
 		}
 		for _, l := range lanes {
 			s := st[l]
-			if err != nil || (s.have && s.tip == tip && time.Since(s.at) < f.Refresh) {
+			if err != nil || (s.have && !s.below && s.tip == tip && time.Since(s.at) < f.Refresh) {
 				continue
 			}
-			j, jerr := f.job(l)
+			j, prev, jerr := f.job(l)
 			f.mu.Lock()
 			blocked := f.logged[l]
 			f.mu.Unlock()
@@ -145,13 +152,19 @@ func (f *NodeFeed) Run(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-cha
 				set(l, nil)
 				continue
 			}
+			below := prev != hex.EncodeToString(tip[:])
+			if below && s.have && s.below && s.prev == prev && time.Since(s.at) < f.Refresh {
+				// Still the block under the tip, and the job on it is fresh: restarting the devices
+				// on an equivalent job at every poll would only cost them their work.
+				continue
+			}
 			if blocked {
 				f.Log.Printf("lane %s: mining again", l)
 			}
 			f.mu.Lock()
 			f.logged[l] = false
 			f.mu.Unlock()
-			s.tip, s.at, s.have = tip, time.Now(), true
+			s.tip, s.at, s.have, s.below, s.prev = tip, time.Now(), true, below, prev
 			set(l, j)
 		}
 		select {
@@ -172,14 +185,15 @@ func tipNotApplied(err error) bool {
 	return errors.Is(err, work.ErrTipNotApplied) || strings.Contains(err.Error(), work.ErrTipNotApplied.Error())
 }
 
-func (f *NodeFeed) job(l mh.Lane) (*work.Job, error) {
+// job builds a job for the lane and returns the block it builds on (the template's prev_block).
+func (f *NodeFeed) job(l mh.Lane) (*work.Job, string, error) {
 	t, err := f.Src.Template(l.String())
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	bits, err := work.ParseBits(t.Bits)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	f.mu.Lock()
 	weight := shareWeight(f.rate[l], bits)
@@ -190,7 +204,7 @@ func (f *NodeFeed) job(l mh.Lane) (*work.Job, error) {
 	if err == nil && j.Shares && (!had || last != weight) {
 		f.Log.Printf("lane %s: shares of weight %d (%d units each)", l, weight, uint64(1)<<weight)
 	}
-	return j, err
+	return j, strings.ToLower(t.PrevBlock), err
 }
 
 // How hard a block is pushed at a node that does not answer: this many more times, and not for

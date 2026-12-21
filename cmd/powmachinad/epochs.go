@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -33,40 +34,79 @@ const warmAhead = 20
 
 // epochSet is everything needed to verify a block of one epoch.
 //
-// `mh.Hasher` is not safe for concurrent use, so hashing sits behind a mutex. In practice
-// there is no contention — PoW is verified once per header.
+// The PoW is computed by a pool of hashers over the epoch's one RandomX context and one DAG
+// (mh.HasherPool): every hash in the node goes through here — a header's, the shares of a block
+// being applied, every share relayed by a peer or submitted on the stratum port. Behind one hasher
+// and one mutex they all queued on a single core; on launch day a block waited ~12 s on average
+// to be applied while its settlement's shares stood in line behind relayed ones, and stratum jobs
+// and replies came late behind it (-pow-threads).
+//
+// mu guards the verifier, the RandomX context and the pool against switchLocked and close, which
+// replace and free them. A hash holds it for reading while it runs, so a switch waits for the
+// hashes in progress. With a pool of one (-pow-threads 1) a hash holds it exclusively instead:
+// that is the node as it was before the pool, one hash at a time behind one lock, kept as the
+// way back.
 type epochSet struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	epoch    uint64
 	verifier *mh.Verifier
 	rx       *mh.RandomX
-	hasher   *mh.Hasher
+	pool     *mh.HasherPool
+	// single is fixed when the set is built (a switch keeps the size), so lock can read it
+	// before it holds mu — the pool itself is what a switch replaces.
+	single bool
 }
 
-// VerifyPoW implements chain.PoWChecker.
+// lock takes mu for a hash: shared over a pool, exclusive over a single hasher.
+func (s *epochSet) lock() (unlock func()) {
+	if s.single {
+		s.mu.Lock()
+		return s.mu.Unlock
+	}
+	s.mu.RLock()
+	return s.mu.RUnlock
+}
+
+// VerifyPoW implements chain.PoWChecker. A header is urgent: it goes ahead of the shares waiting
+// for a hasher.
 func (s *epochSet) VerifyPoW(h *chain.Header) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return h.CheckPoW(s.hasher, s.verifier)
+	unlock := s.lock()
+	defer unlock()
+	var ok bool
+	var herr error
+	if err := s.pool.Do(true, func(hasher *mh.Hasher) { ok, herr = h.CheckPoW(hasher, s.verifier) }); err != nil {
+		return false, err
+	}
+	return ok, herr
 }
 
-// Hash computes the header's PoW hash — stratum verifies shares with it (it needs the value, not just yes/no).
-func (s *epochSet) Hash(h *chain.Header) ([32]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Hash computes the header's PoW hash — a share needs the value, not just yes/no. urgent is for
+// the shares of a block being applied (under applyMu, with everything else waiting on it).
+func (s *epochSet) Hash(h *chain.Header, urgent bool) ([32]byte, error) {
+	unlock := s.lock()
+	defer unlock()
 	pow := h.PoWInput()
-	return s.hasher.Hash(s.verifier, &pow, h.Nonce, h.Lane)
+	return s.pool.Hash(s.verifier, &pow, h.Nonce, h.Lane, urgent)
 }
 
 func (s *epochSet) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.hasher.Close()
+	s.pool.Close()
 	if s.rx != nil {
 		s.rx.Close()
 	}
 	s.verifier.Close()
 }
+
+// defaultPoWThreads is the size of every epoch's hasher pool: -pow-threads, the cores by default.
+// It is read when an epoch is built, and the datadir is opened (which verifies blocks) only after
+// the flags are parsed, so it is a variable set once in main and not a field passed around.
+var defaultPoWThreads = runtime.NumCPU()
+
+// maxPoWThreads bounds -pow-threads: every hasher is a RandomX VM (~2 MiB) per held epoch, and
+// more of them than cores only queue in the scheduler instead of in the pool.
+const maxPoWThreads = 1024
 
 // dagMode says whether the node holds the full DAG (~1 GiB and growing) or only the cache (light).
 type dagMode int
@@ -105,6 +145,8 @@ func (m dagMode) String() string {
 type epochCache struct {
 	mu      sync.Mutex
 	profile mh.DagProfile
+	// threads is the size of each epoch's hasher pool (defaultPoWThreads when the cache is made).
+	threads int
 	sets    map[uint64]*epochSet
 	// order holds the use order, the most recent last
 	order []uint64
@@ -125,7 +167,7 @@ type epochCache struct {
 var errEpochsClosed = errors.New("the epochs are closed (the node is shutting down)")
 
 func newEpochCache(profile mh.DagProfile) *epochCache {
-	c := &epochCache{profile: profile, sets: make(map[uint64]*epochSet)}
+	c := &epochCache{profile: profile, threads: max(defaultPoWThreads, 1), sets: make(map[uint64]*epochSet)}
 	c.full.Store(true)
 	return c
 }
@@ -176,17 +218,18 @@ func (c *epochCache) switchLocked(full bool) {
 		}
 		// RandomX follows the DAG: its dataset (2.1 GiB) is what makes a lane C share cost 5 ms
 		// instead of 35 — the difference between a node keeping up with the shares and not.
-		oldRx, oldHasher := s.rx, s.hasher
-		if rx, h, err := newRandomXSet(s.epoch, c.fastRandomX(full)); err != nil {
+		oldRx, oldPool := s.rx, s.pool
+		if rx, pool, err := newRandomXSet(s.epoch, c.fastRandomX(full), c.threads); err != nil {
 			log.Printf("epoch %d: RandomX stays as it was: %v", s.epoch, err)
-			oldRx, oldHasher = nil, nil
+			oldRx, oldPool = nil, nil
 		} else {
-			s.rx, s.hasher = rx, h
+			s.rx, s.pool = rx, pool
 		}
 		s.mu.Unlock()
 		old.Close()
-		if oldHasher != nil {
-			oldHasher.Close()
+		if oldPool != nil {
+			// Every hasher is back in the old pool: the switch held mu exclusively.
+			oldPool.Close()
 			oldRx.Close()
 		}
 	}
@@ -226,12 +269,12 @@ func (c *epochCache) forHeight(height uint64) (*epochSet, error) {
 		log.Printf("building epoch %d (light: DAG cache + RandomX key)", epoch)
 		v = mh.NewLightVerifier(epoch, c.profile)
 	}
-	rx, h, err := newRandomXSet(epoch, c.fastRandomX(c.full.Load()))
+	rx, pool, err := newRandomXSet(epoch, c.fastRandomX(c.full.Load()), c.threads)
 	if err != nil {
 		v.Close()
 		return nil, fmt.Errorf("epoch %d: %w", epoch, err)
 	}
-	s := &epochSet{epoch: epoch, verifier: v, rx: rx, hasher: h}
+	s := &epochSet{epoch: epoch, verifier: v, rx: rx, pool: pool, single: c.threads <= 1}
 	c.sets[epoch] = s
 	c.touchLocked(epoch)
 	c.evictLocked()
@@ -245,19 +288,20 @@ func (c *epochCache) fastRandomX(full bool) bool {
 	return full && c.profile != mh.TestProfile
 }
 
-// newRandomXSet builds lane C's RandomX for an epoch and a hasher over it: with the full dataset
-// (`fast`, 2.1 GiB, filled on every core) or with the cache only.
-func newRandomXSet(epoch uint64, fast bool) (*mh.RandomX, *mh.Hasher, error) {
+// newRandomXSet builds lane C's RandomX for an epoch and a pool of up to `threads` hashers over
+// it: with the full dataset (`fast`, 2.1 GiB, filled on every core) or with the cache only. The
+// pool makes its first hasher now and the others when the load asks for them.
+func newRandomXSet(epoch uint64, fast bool, threads int) (*mh.RandomX, *mh.HasherPool, error) {
 	rx, err := mh.NewRandomX(epoch, fast)
 	if err != nil {
 		return nil, nil, err
 	}
-	h, err := mh.NewHasherWithRandomX(rx)
+	pool, err := mh.NewHasherPool(rx, threads)
 	if err != nil {
 		rx.Close()
 		return nil, nil, err
 	}
-	return rx, h, nil
+	return rx, pool, nil
 }
 
 func (c *epochCache) touchLocked(epoch uint64) {

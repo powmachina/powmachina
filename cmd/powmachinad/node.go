@@ -25,6 +25,7 @@ import (
 	"powmachina/internal/finkey"
 	"powmachina/internal/mh"
 	"powmachina/internal/p2p"
+	"powmachina/internal/work"
 )
 
 // Node ties together the header chain, the addrman and the peer manager: it listens, shakes
@@ -66,6 +67,7 @@ type Node struct {
 	epochs     *epochCache
 	settled    settledIndex     // what the recent blocks settled (settlement.go)
 	shares     *chain.SharePool // the verified shares a block could still settle
+	sharePoW   sharePoW         // a share's PoW computed once for all its copies (sharepow.go)
 	// shareOrphans are shares that came before the block they build on (shareorphans.go).
 	shareOrphans shareOrphans
 	nonce        uint64
@@ -112,6 +114,14 @@ type Node struct {
 	closing   chan struct{}
 	closeOnce sync.Once
 	loops     sync.WaitGroup
+	// stopFirst are the servers that read the store from goroutines of their own (stratum, RPC,
+	// /metrics, the block mirror): Close stops them, and waits for them, before anything else
+	// (lifecycle.go). storeClosed is set under applyMu.Lock just before the store closes, and the
+	// paths that read the store under applyMu.RLock check it.
+	stopMu         sync.Mutex
+	stopFirst      []func()
+	serversStopped bool
+	storeClosed    bool
 	// clock collects how far our clock differs from the peers'. Consensus does not follow it
 	// (that stays on the local clock), it is diagnostics — a machine with a shifted clock
 	// otherwise cuts itself off the network silently and has no way to find out.
@@ -136,6 +146,10 @@ type Node struct {
 	// (under n.mu) — a block whose body does not come is parked after bodyParkAfter.
 	bodyWaitID    [32]byte
 	bodyWaitSince time.Time
+	// bodyStallWarns and blocksParked count the stuck-body warnings written and the blocks parked
+	// for a missing body, for /metrics.
+	bodyStallWarns atomic.Uint64
+	blocksParked   atomic.Uint64
 	// lastParkedAsk is when the bodies of parked blocks were last asked for (under n.mu).
 	lastParkedAsk time.Time
 	// lastAttestPoll is when it last asked for missing finality attestations (under n.mu).
@@ -150,6 +164,9 @@ type Node struct {
 	shareLinks map[string]*shareLink
 	// gossips are the connections that take part in address gossip (addrgossip.go).
 	gossips map[string]bool
+	// peerReleases is the release each connection's peer said it runs, for peers on our genesis
+	// (peer_releases.go). Forgotten with the connection.
+	peerReleases map[string]peerRelease
 	// listenPort is the P2P port the node listens on, 0 when it does not; it announces it.
 	listenPort atomic.Uint32
 	// privatePeers are the -addnode peers on private addresses, set once by Bootstrap.
@@ -458,6 +475,10 @@ func (n *Node) SetMinerAddress(addr string) error {
 // theoretical one.
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
+		// The servers first: their goroutines build templates and answer queries out of the
+		// store, and on 2026-12-21 the stratum server's watch loop did so after the store was
+		// closed — "panic: pebble: closed" on every `docker compose stop` of a stratum node.
+		n.stopServers()
 		// Closing the channel and unregistering the connections both happen under n.mu, so
 		// there is no gap between "the node is closing" and "a goroutine just registered".
 		n.mu.Lock()
@@ -476,12 +497,17 @@ func (n *Node) Close() {
 		// The mempool dump goes before storage closes but after the loops — otherwise we would
 		// be dumping a pool somebody is still writing to.
 		n.saveMempool()
+		// Anything that still reads the store under applyMu (a template, the share pool's
+		// tally) has finished once the lock is ours, and whatever comes after sees storeClosed.
+		n.applyMu.Lock()
+		n.storeClosed = true
 		n.epochs.close()
 		if n.store != nil {
 			if err := n.store.Close(); err != nil {
 				log.Printf("⚠ storage did not close cleanly: %v", err)
 			}
 		}
+		n.applyMu.Unlock()
 	})
 }
 
@@ -1227,12 +1253,21 @@ func sendAsync(c *p2p.Conn, msgs ...*p2p.Message) {
 	go func() {
 		for _, msg := range msgs {
 			if err := c.Send(msg); err != nil {
+				if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+					sendTimeouts.Add(1)
+				}
 				c.Close()
 				return
 			}
 		}
 	}()
 }
+
+// sendTimeouts counts the sends of sendAsync that ran into the write deadline — each one hangs up
+// on a peer that did not read for WriteTimeout. Only timeouts are counted: the sends queued behind
+// one fail at once on the closed socket and say nothing new. It is per process rather than per
+// Node because sendAsync has no node; a process runs one node (tests aside).
+var sendTimeouts atomic.Uint64
 
 // wakeBodySync asks the body driver for a round now. It never blocks: when a wake is already
 // pending, that round will see whatever this caller wanted it to see. On a Node without the
@@ -1268,6 +1303,7 @@ func (n *Node) removeConn(addr p2p.Address) {
 	delete(n.fullDag, addr.String())
 	delete(n.gossips, addr.String())
 	delete(n.shareLinks, addr.String())
+	delete(n.peerReleases, addr.String())
 	n.mu.Unlock()
 }
 
@@ -1342,14 +1378,26 @@ func (n *Node) SubmitBlock(blk *chain.Block) error {
 func (n *Node) submitBlock(blk *chain.Block) error {
 	n.applyMu.Lock()
 	defer n.applyMu.Unlock()
+	if n.storeClosed {
+		return errNodeClosing
+	}
 	n.applyStart = time.Now()
 	h := blk.Header
 	id := h.ID()
 	if n.chain.Has(id) {
 		return ErrBlockDuplicate
 	}
-	if _, tipHeight, tipID := n.chain.Tip(); h.PrevBlock != tipID || uint64(h.Height) != tipHeight+1 {
-		return ErrBlockStale
+	// A block on the tip, or — while the tip's body is on its way — on the applied block below it,
+	// which is what the node's templates build on then (workParent in rpcbackend.go). Anything else
+	// is stale. In both cases the store stands on the block's parent, so the body is validated
+	// against exactly the state it was built on.
+	beside := false
+	if tip, tipHeight, tipID := n.chain.Tip(); h.PrevBlock != tipID || uint64(h.Height) != tipHeight+1 {
+		_, parentHeight, parentID, ready := n.workParent(tip, tipHeight, tipID, true)
+		if !ready || parentID == tipID || h.PrevBlock != parentID || uint64(h.Height) != parentHeight+1 {
+			return ErrBlockStale
+		}
+		beside = true
 	}
 	// The body is verified before the header goes into the chain — a header without a valid
 	// body would otherwise move the header tip to a block that will never have one.
@@ -1369,6 +1417,19 @@ func (n *Node) submitBlock(blk *chain.Block) error {
 	n.stats.heard(id, n.applyStart)
 	if err := n.store.PutBlock(blk); err != nil {
 		return err
+	}
+	if beside {
+		if _, _, tipID := n.chain.Tip(); tipID != id {
+			// The header chain kept the other block as its tip (more work, or it wins the tie).
+			// Ours is valid and stored, and it is announced like any block: if the tip's body never
+			// comes, the tip is parked and this block takes its place everywhere it reached — then
+			// it is applied the way a block from a peer is (ApplyReadyBodies). It is not applied
+			// now, because the UTXO set follows the active branch. The miner hears "stale", so the
+			// stratum server hands the work in as a share too, which the Sharepool pays whichever
+			// block wins.
+			n.announceBlock(blk, "")
+			return fmt.Errorf("%w: %w", ErrBlockStale, work.ErrBlockBeside)
+		}
 	}
 	if _, err := n.store.ApplyBlockDirect(blk); err != nil {
 		return err

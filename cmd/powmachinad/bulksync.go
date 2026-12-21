@@ -154,7 +154,11 @@ func (n *Node) ServeBlocksHTTP(addr string, byteBudget int64) error {
 	log.Printf("the HTTP block mirror is listening on %s%s (budget %s)",
 		addr, blocksync.BlockPath, humanBytes(byteBudget))
 	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
-	return srv.ListenAndServe()
+	n.stopOnClose(shutdownHTTP(srv))
+	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+		return err
+	}
+	return nil
 }
 
 func humanBytes(n int64) string {

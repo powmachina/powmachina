@@ -147,3 +147,46 @@ func TestHeadersAboveAParkedBlockWaitWithIt(t *testing.T) {
 		t.Fatalf("applied height is %d, want 3", applied)
 	}
 }
+
+// Only a body missing near the header tip parks its block. Far below the tip — a first sync, a node
+// catching up — the body is history every peer has, and the node keeps waiting for it instead of
+// throwing the whole header chain above it out of the running.
+func TestOnlyABodyNearTheTipIsParked(t *testing.T) {
+	src := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer src.Close()
+	if err := src.MineBlocks(bodyParkNearTip + 3); err != nil {
+		t.Fatal(err)
+	}
+	tipHeight := uint64(bodyParkNearTip + 3)
+
+	// Far: block 2 is missing and the header tip is bodyParkNearTip+1 blocks above it.
+	far := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer far.Close()
+	feedBranch(t, far, src, 1, 1)
+	headerOnly(t, far, src, 2, tipHeight)
+	fakeConn(t, far, "198.51.100.1", 1)
+	farID := mustBlockID(t, far, 2)
+	now := time.Now()
+	far.SyncBodiesOnce(now)
+	far.SyncBodiesOnce(now.Add(3 * bodyParkAfter))
+	if far.chain.IsParked(farID) {
+		t.Fatal("a block far below the header tip was parked")
+	}
+	if _, h, _ := far.chain.Tip(); h != tipHeight {
+		t.Fatalf("the header tip moved to %d, want %d", h, tipHeight)
+	}
+
+	// Near: block tipHeight-bodyParkNearTip is missing, exactly bodyParkNearTip below the tip.
+	near := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer near.Close()
+	low := tipHeight - bodyParkNearTip
+	feedBranch(t, near, src, 1, low-1)
+	headerOnly(t, near, src, low, tipHeight)
+	fakeConn(t, near, "198.51.100.1", 1)
+	nearID := mustBlockID(t, near, low)
+	near.SyncBodiesOnce(now)
+	near.SyncBodiesOnce(now.Add(bodyParkAfter + time.Second))
+	if !near.chain.IsParked(nearID) {
+		t.Fatal("a block near the header tip whose body never came was not parked")
+	}
+}

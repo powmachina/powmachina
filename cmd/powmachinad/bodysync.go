@@ -46,7 +46,14 @@ const (
 	// frequent would just be work for nothing.
 	poolExpireInterval = 5 * time.Minute
 	// bodyRequestTimeout is how long until an undelivered body is requested again (from another peer too).
-	bodyRequestTimeout = 20 * time.Second
+	//
+	// 8 s, well below bodyParkAfter (20 s): a body that one peer did not deliver is asked of
+	// somebody else twice before the block is parked. It was 20 s while the block was parked at
+	// 45 s. The cost of a shorter timeout is a duplicate request now and then — a body verifies
+	// itself against the manifest, so a duplicate costs only bandwidth — and on a slow link a full
+	// batch of large bodies can outlast it; the late answer is still taken (storeBody), it is only
+	// asked of a second peer as well.
+	bodyRequestTimeout = 8 * time.Second
 	// bodyWindowBatches is how many batches may be in flight. It keeps memory and overhead in
 	// check and is at the same time enough that the link does not idle between batches.
 	bodyWindowBatches = 4
@@ -71,7 +78,7 @@ const (
 
 // bodySync tracks which bodies are in flight and since when.
 type bodySync struct {
-	// timeout is bodyRequestTimeout; the tests shorten it so they do not have to wait 20 s.
+	// timeout is bodyRequestTimeout; the tests change it so they do not depend on the clock.
 	timeout time.Duration
 	// batch is how many bodies are requested from one peer at a time (MaxGetDataItems). The
 	// tests shrink it so a multi-round sync can be exercised on a short chain.
@@ -313,7 +320,8 @@ func (n *Node) SyncBodiesOnce(now time.Time) {
 		return
 	}
 	// The lowest missing body is the one everything above waits for. When it has not come for
-	// bodyParkAfter, the block is parked and the tip falls back to where blocks can be applied.
+	// bodyParkAfter and it is near the header tip (bodyParkNearTip), the block is parked and the
+	// tip falls back to where blocks can be applied. Farther down the node keeps waiting.
 	//
 	// The wait counts only while bodies can arrive at all: a peer whose batch of headers is still
 	// being verified cannot hand over anything else, so the clock starts again once it is done.
@@ -321,7 +329,7 @@ func (n *Node) SyncBodiesOnce(now time.Time) {
 	switch waited := n.waitingForBody(cands[0], now); {
 	case n.verifyingHeaders.Load() > 0:
 		n.waitingForBody([32]byte{}, now)
-	case waited >= bodyParkAfter:
+	case waited >= bodyParkAfter && n.nearHeaderTip(cands[0], headerTip):
 		n.parkBlock(cands[0])
 		return
 	}
@@ -365,11 +373,42 @@ func (n *Node) SyncBodiesOnce(now time.Time) {
 
 // bodyParkAfter is how long the UTXO set waits for one body, with peers to ask, before the block
 // is parked. Two request timeouts and a little: an honest body arrives with its header, and one
-// that got lost is delivered by the first retry.
-const bodyParkAfter = 45 * time.Second
+// that got lost is delivered by the first retry (bodyRequestTimeout, 8 s) or the second; the
+// lowest missing body is besides asked of every peer every headBroadcastEvery (5 s).
+//
+// It was 45 s until v1.0.3. On mainnet launch day a header whose body was slow — the finder on
+// v1.0.1, its sends stuck behind a slow peer — held every miner of the nodes that had the header
+// for most of a block interval: their templates waited for the body and the stratum paused the
+// devices that had no job. 20 s still leaves an honest body many times the time it needs, and a
+// block parked too early is not lost: when its body comes it competes for the tip again
+// (storeBody → unparkBlock).
+const bodyParkAfter = 20 * time.Second
 
-// parkedAskInterval is how often the bodies of parked blocks are asked for again.
-const parkedAskInterval = bodyRequestTimeout
+// bodyParkNearTip is how close below the header tip the lowest missing body has to be for its block
+// to be parked: at most this many blocks.
+//
+// Parking is the answer to a header announced without its body at the head of the chain — a finder
+// that is slow or withholds. Far below the tip it is the wrong answer. That is a node on its first
+// sync or catching up: its peers serve batches of up to 128 bodies, and on a slow link the lowest
+// one can wait behind a batch for longer than bodyParkAfter. Parking it would throw the whole header
+// chain above it out of the running for nothing — the body is history every peer has, and it comes.
+// There the node keeps waiting and asking (the timeout retries and the broadcast of the lowest
+// missing body), as it always did; the stall warning still says so. Ten blocks is five minutes of
+// chain: a withheld block at the head never gets that deep before it is parked.
+const bodyParkNearTip = 10
+
+// nearHeaderTip says whether the block is at most bodyParkNearTip blocks below the header tip.
+func (n *Node) nearHeaderTip(id [32]byte, headerTip uint64) bool {
+	h, ok := n.chain.HeaderByID(id)
+	return ok && uint64(h.Height) <= headerTip && headerTip-uint64(h.Height) <= bodyParkNearTip
+}
+
+// parkedAskInterval is how often the bodies of parked blocks are asked for again, of every peer.
+//
+// It used to be bodyRequestTimeout. With the timeout at 8 s that would be a getdata to every peer
+// every 8 s for a body that most likely never comes (a parked block is one whose body nobody
+// delivered), so it stays at the old 20 s on its own.
+const parkedAskInterval = 20 * time.Second
 
 // waitingForBody notes which body the UTXO set is waiting for and returns how long it has been
 // waiting for that one. The zero id means it is waiting for nothing.
@@ -411,6 +450,7 @@ func (n *Node) parkBlock(id [32]byte) {
 	}
 	n.waitingForBody([32]byte{}, time.Time{})
 	n.bodies.forget(id)
+	n.blocksParked.Add(1)
 	height := uint32(0)
 	if hdr != nil {
 		height = hdr.Height
@@ -480,11 +520,11 @@ func (n *Node) unparkBlock(id [32]byte) {
 }
 
 // bodyStallWarn is how long a body may be missing before the node says so. It is above the
-// request timeout on purpose: an ordinary retry is not worth a line in the log, a body that
-// nobody delivers is. It is also below bodyParkAfter on purpose: the wait it measures is the
-// same one that parks the block, so at bodyParkAfter or above the block would always be parked
+// request timeout (8 s) on purpose: an ordinary retry is not worth a line in the log, a body that
+// nobody delivers is. It is also below bodyParkAfter (20 s) on purpose: the wait it measures is
+// the same one that parks the block, so at bodyParkAfter or above the block would always be parked
 // first and the warning would never be written.
-const bodyStallWarn = 30 * time.Second
+const bodyStallWarn = 12 * time.Second
 
 // warnStuckBody says out loud that the chain cannot move because one body is missing. Without
 // it this state is invisible: the headers keep growing, the node answers everything, and only
@@ -509,6 +549,7 @@ func (n *Node) warnStuckBody(now time.Time, height uint64, peers int) {
 	if quiet {
 		return
 	}
+	n.bodyStallWarns.Add(1)
 	_, delivered, timeouts, mismatch := n.bodies.counters()
 	log.Printf("⚠ the body for height %d has been missing %s (%d in flight, %d peers, "+
 		"delivered %d, timeouts %d, mismatched %d) — the UTXO set cannot move past it",
@@ -585,6 +626,9 @@ func (n *Node) pollHeaders(now time.Time) {
 func (n *Node) ApplyReadyBodies() error {
 	n.applyMu.Lock()
 	defer n.applyMu.Unlock()
+	if n.storeClosed {
+		return errNodeClosing
+	}
 	defer n.settleMempool()
 
 	// At most two rounds: when a body fails validation, the branch is marked invalid, the chain

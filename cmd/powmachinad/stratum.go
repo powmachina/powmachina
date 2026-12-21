@@ -13,9 +13,11 @@ import (
 // The node as the backend of the stratum server (-stratum): miners connect to the node and
 // mine solo, every device with its own coinbase. the stratum spec.
 
-// WorkTemplate implements stratum.Backend.
+// WorkTemplate implements stratum.Backend. The stratum server takes work below the tip (workParent):
+// it pushes new jobs itself when the tip is applied (TipID, onBlockApplied), so a device never stays
+// on the lower block longer than the body takes.
 func (n *Node) WorkTemplate(lane mh.Lane) (*work.Template, error) {
-	t, err := n.template(lane, true)
+	t, err := n.template(lane, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -40,13 +42,11 @@ func (n *Node) TipID() [32]byte {
 	return id
 }
 
-// PoWHash implements stratum.Backend.
+// PoWHash implements stratum.Backend. The result is kept among the recent share hashes: a device's
+// share that is a Sharepool share too comes back through SubmitStratumShare at once, and its
+// CheckShare takes the hash from there instead of computing it a second time.
 func (n *Node) PoWHash(h *chain.Header) ([32]byte, error) {
-	s, err := n.epochs.forHeight(uint64(h.Height))
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return s.Hash(h)
+	return n.sharePoW.via(epochHasher{c: n.epochs}).PoWHash(h)
 }
 
 // SetStratum attaches a running stratum server (for getstratuminfo).
@@ -55,6 +55,9 @@ func (n *Node) SetStratum(s *stratum.Server) {
 	n.stratum = s
 	n.mu.Unlock()
 	n.stratumKick.Store(s)
+	// Its watch loop and its connections build templates out of the store: Close stops the
+	// server and waits for them before the store closes.
+	n.stopOnClose(s.Close)
 }
 
 // ChecksEveryShare implements rpc.Backend: a node with the full DAG verifies every share.

@@ -248,7 +248,7 @@ func TestBlockedLaneHasASharesOnlyTemplate(t *testing.T) {
 	if _, err := node.Template(blocked); err == nil {
 		t.Fatal("gettemplate gave a template for a blocked lane")
 	}
-	tpl, err := node.template(blocked, true)
+	tpl, err := node.template(blocked, true, true)
 	if node.epochs.isFull() {
 		if err != nil || !tpl.NoBlock || !tpl.TakesShares {
 			t.Fatalf("a full node's stratum: %+v, %v; want a shares-only template", tpl, err)

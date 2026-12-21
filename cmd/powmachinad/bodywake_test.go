@@ -121,3 +121,23 @@ func TestStuckPeerDoesNotBlockTheBodyDriver(t *testing.T) {
 		t.Fatalf("in flight %d, expected %d", got, len(headers))
 	}
 }
+
+// The body timings only work in one order: a retry (and the broadcast of the lowest missing body)
+// comes before the warning, the warning before the park, and the park leaves room for two retries.
+// With the warning at or above the park it would never be written; with the timeout at half the
+// park or more a lost body would get one retry at most.
+func TestBodyTimingsKeepTheirOrder(t *testing.T) {
+	switch {
+	case headBroadcastEvery >= bodyRequestTimeout:
+		t.Errorf("headBroadcastEvery %v is not below bodyRequestTimeout %v", headBroadcastEvery, bodyRequestTimeout)
+	case bodyRequestTimeout >= bodyStallWarn:
+		t.Errorf("bodyRequestTimeout %v is not below bodyStallWarn %v", bodyRequestTimeout, bodyStallWarn)
+	case bodyStallWarn >= bodyParkAfter:
+		t.Errorf("bodyStallWarn %v is not below bodyParkAfter %v", bodyStallWarn, bodyParkAfter)
+	case 2*bodyRequestTimeout >= bodyParkAfter:
+		t.Errorf("bodyParkAfter %v leaves no room for two retries of %v", bodyParkAfter, bodyRequestTimeout)
+	case parkedAskInterval < bodyRequestTimeout:
+		t.Errorf("parkedAskInterval %v asks for parked bodies more often than for missing ones (%v)",
+			parkedAskInterval, bodyRequestTimeout)
+	}
+}

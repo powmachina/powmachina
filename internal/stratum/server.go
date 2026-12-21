@@ -56,7 +56,10 @@ type ServerOptions struct {
 	// on a network the others have left (a testnet reset it has not been updated for). It takes
 	// precedence over the miner update notice: a miner on such a node mines blocks that do not count.
 	NodeNotice func() string
-	Log        *log.Logger
+	// OnSubmit, when set, is told how long each submit took to handle: from its line read to its
+	// reply queued — the PoW check, the block or share handed to the node (the node's /metrics).
+	OnSubmit func(time.Duration)
+	Log      *log.Logger
 }
 
 // Server is the node's stratum server.
@@ -74,6 +77,11 @@ type Server struct {
 	closed   chan struct{}
 	closeOne sync.Once
 	kick     chan struct{}
+	// running is the watch loop and the connection goroutines; Close waits for them, because
+	// they call into the backend (templates read the node's store) and the node closes its
+	// store right after. Add happens under mu, after a check of `closed`, so nothing registers
+	// once Close has started waiting.
+	running sync.WaitGroup
 }
 
 // NewServer creates the server.
@@ -97,9 +105,18 @@ func NewServer(b Backend, opt ServerOptions) *Server {
 // Serve accepts connections until the listener is closed.
 func (s *Server) Serve(ln net.Listener) error {
 	s.mu.Lock()
+	if s.isClosed() {
+		s.mu.Unlock()
+		ln.Close()
+		return nil
+	}
 	s.ln = ln
+	s.running.Add(1)
 	s.mu.Unlock()
-	go s.watch()
+	go func() {
+		defer s.running.Done()
+		s.watch()
+	}()
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -115,7 +132,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		ip, _, _ := net.SplitHostPort(c.RemoteAddr().String())
 		s.mu.Lock()
-		if len(s.conns) >= s.opt.MaxConns || s.perIP[ip] >= s.opt.MaxPerIP {
+		if s.isClosed() || len(s.conns) >= s.opt.MaxConns || s.perIP[ip] >= s.opt.MaxPerIP {
 			s.mu.Unlock()
 			c.Close()
 			continue
@@ -123,17 +140,32 @@ func (s *Server) Serve(ln net.Listener) error {
 		sc := newSconn(s, c, ip)
 		s.conns[sc] = true
 		s.perIP[ip]++
+		s.running.Add(1)
 		s.mu.Unlock()
-		go sc.serve()
+		go func() {
+			defer s.running.Done()
+			sc.serve()
+		}()
 	}
 }
 
-// Close stops the server. It is idempotent and safe from several goroutines — both the signal handler
-// and the test cleanup call it.
+func (s *Server) isClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Close stops the server and returns once its goroutines have: the watch loop and every
+// connection. It is idempotent and safe from several goroutines — both the node's Close and the
+// test cleanup call it. A backend call in progress (a template, a share) finishes first; nothing
+// calls the backend after Close returns.
 func (s *Server) Close() {
 	s.closeOne.Do(func() {
-		close(s.closed)
 		s.mu.Lock()
+		close(s.closed)
 		if s.ln != nil {
 			s.ln.Close()
 		}
@@ -142,6 +174,7 @@ func (s *Server) Close() {
 		}
 		s.mu.Unlock()
 	})
+	s.running.Wait()
 }
 
 func (s *Server) drop(c *sconn) {
@@ -195,11 +228,17 @@ func (s *Server) watch() {
 		if changed || time.Since(last) > 30*time.Second {
 			last = time.Now()
 			for _, c := range s.all() {
+				if s.isClosed() {
+					return // the node is going down: no more templates
+				}
 				c.pushJobs()
 			}
 		}
 		if changed {
 			for _, c := range s.all() {
+				if s.isClosed() {
+					return
+				}
 				c.askAttest()
 			}
 		}
@@ -264,7 +303,27 @@ type sconn struct {
 	conn net.Conn
 	ip   string
 	enc  *json.Encoder
-	wmu  sync.Mutex
+
+	// The outgoing messages, written in order by one goroutine at a time (drain), so neither
+	// the read loop nor the watch loop waits on a slow device's TCP window. A job still waiting
+	// here when a newer job of its lane comes is dropped: the device would only switch to the
+	// newer one at once. The newer job goes to the end, so it never overtakes a reply or a pause
+	// that came before it.
+	qmu     sync.Mutex
+	queue   []outMsg
+	writing bool
+	dead    bool
+
+	// jobs asks the connection's job pusher for new jobs: lanes and attest are set under mu,
+	// jobKick wakes it. Building a job means a template from the node — under its applyMu, while
+	// a block is applied — and the read loop must not wait for that: a submit behind it timed out
+	// on the miner's side.
+	jobKick chan struct{}
+	want    map[mh.Lane]bool
+	attest  bool
+	// retarget is a lane vardiff retargeted during the current submit; it is handed to the
+	// pusher only after the submit's reply is queued.
+	retarget map[mh.Lane]bool
 
 	mu       sync.Mutex
 	loggedIn bool
@@ -288,15 +347,152 @@ type sconn struct {
 
 func newSconn(s *Server, c net.Conn, ip string) *sconn {
 	return &sconn{s: s, conn: c, ip: ip, enc: json.NewEncoder(c), since: time.Now(),
-		lanes: map[mh.Lane]*laneState{}, tokens: 40, tokensAt: time.Now()}
+		lanes: map[mh.Lane]*laneState{}, tokens: 40, tokensAt: time.Now(),
+		jobKick: make(chan struct{}, 1), want: map[mh.Lane]bool{}, retarget: map[mh.Lane]bool{}}
 }
 
-func (c *sconn) write(v any) {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
-	if err := c.enc.Encode(v); err != nil {
+// outMsg is a queued message; jobLane is the lane of a job, -1 for anything else.
+type outMsg struct {
+	v       any
+	jobLane int
+}
+
+// maxQueued is how many messages may wait for a device that does not read. A healthy one has a
+// few at most (a reply, a job per lane); a device a thousand behind is gone, and the connection
+// is closed rather than kept in memory.
+const maxQueued = 256
+
+func (c *sconn) write(v any) { c.enqueue(v, -1) }
+
+func (c *sconn) enqueue(v any, jobLane int) {
+	c.qmu.Lock()
+	if c.dead {
+		c.qmu.Unlock()
+		return
+	}
+	if jobLane >= 0 {
+		kept := c.queue[:0]
+		for _, m := range c.queue {
+			if m.jobLane != jobLane {
+				kept = append(kept, m)
+			}
+		}
+		clear(c.queue[len(kept):])
+		c.queue = kept
+	}
+	if len(c.queue) >= maxQueued {
+		c.dead = true
+		c.queue = nil
+		c.qmu.Unlock()
 		c.conn.Close()
+		return
+	}
+	c.queue = append(c.queue, outMsg{v, jobLane})
+	start := !c.writing
+	c.writing = true
+	c.qmu.Unlock()
+	if start {
+		go c.drain()
+	}
+}
+
+// drain writes the queue out and ends when it is empty; the next message starts it again. One
+// drain at a time (writing), so the order is the order of enqueue.
+func (c *sconn) drain() {
+	for {
+		c.qmu.Lock()
+		if len(c.queue) == 0 || c.dead {
+			c.writing = false
+			c.qmu.Unlock()
+			return
+		}
+		m := c.queue[0]
+		c.queue[0] = outMsg{}
+		c.queue = c.queue[1:]
+		c.qmu.Unlock()
+		_ = c.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		if err := c.enc.Encode(m.v); err != nil {
+			c.qmu.Lock()
+			c.dead, c.queue, c.writing = true, nil, false
+			c.qmu.Unlock()
+			c.conn.Close()
+			return
+		}
+	}
+}
+
+// flush waits, at most `limit`, for the queued messages to be written.
+func (c *sconn) flush(limit time.Duration) {
+	until := time.Now().Add(limit)
+	for time.Now().Before(until) {
+		c.qmu.Lock()
+		idle := !c.writing || c.dead
+		c.qmu.Unlock()
+		if idle {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// requestJobs asks the job pusher for new jobs for `lanes` (and, with attest, to ask the miner
+// for a finality signature after them).
+func (c *sconn) requestJobs(lanes []mh.Lane, attest bool) {
+	c.mu.Lock()
+	for _, l := range lanes {
+		c.want[l] = true
+	}
+	c.attest = c.attest || attest
+	c.mu.Unlock()
+	select {
+	case c.jobKick <- struct{}{}:
+	default:
+	}
+}
+
+// flushRetarget hands the lanes vardiff retargeted to the pusher — after the submit's reply.
+func (c *sconn) flushRetarget() {
+	c.mu.Lock()
+	var lanes []mh.Lane
+	for l := range c.retarget {
+		lanes = append(lanes, l)
+	}
+	clear(c.retarget)
+	c.mu.Unlock()
+	if len(lanes) > 0 {
+		c.requestJobs(lanes, false)
+	}
+}
+
+// pushLoop is the connection's job pusher: it builds the jobs asked for, until done closes.
+func (c *sconn) pushLoop(done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-c.jobKick:
+		}
+		c.mu.Lock()
+		var lanes []mh.Lane
+		for l := range c.want {
+			lanes = append(lanes, l)
+		}
+		clear(c.want)
+		attest := c.attest
+		c.attest = false
+		c.mu.Unlock()
+		sort.Slice(lanes, func(i, j int) bool { return lanes[i] < lanes[j] })
+		for _, l := range lanes {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			c.pushJob(l)
+		}
+		if attest {
+			c.askAttest()
+		}
 	}
 }
 
@@ -317,6 +513,21 @@ func (c *sconn) notify(method string, params any) {
 func (c *sconn) serve() {
 	defer c.s.drop(c)
 	defer c.conn.Close()
+	// The pusher calls the backend, so serve returns (and Server.Close with it) only after the
+	// pusher has.
+	done := make(chan struct{})
+	pusher := make(chan struct{})
+	go func() {
+		defer close(pusher)
+		c.pushLoop(done)
+	}()
+	defer func() {
+		close(done)
+		<-pusher
+		// A last reply (a refused login, the disconnect for invalid shares) still goes out
+		// before the connection closes.
+		c.flush(2 * time.Second)
+	}()
 	r := bufio.NewReaderSize(c.conn, MaxLine)
 	deadline := 30 * time.Second // na login
 	for {
@@ -346,12 +557,25 @@ func (c *sconn) serve() {
 				}
 			}
 			c.reply(*req.ID, res, nil)
-			c.pushJobs()
-			c.askAttest()
+			// The jobs come from the pusher, after the reply: the read loop goes on reading.
+			c.mu.Lock()
+			lanes := make([]mh.Lane, 0, len(c.lanes))
+			for l := range c.lanes {
+				lanes = append(lanes, l)
+			}
+			c.mu.Unlock()
+			c.requestJobs(lanes, true)
 			deadline = 10 * time.Minute
 		case "submit":
+			began := time.Now()
 			res, e := c.submit(req.Params)
 			c.reply(*req.ID, res, e)
+			if f := c.s.opt.OnSubmit; f != nil {
+				f(time.Since(began))
+			}
+			// The reply first, a retargeted job after it: a new job was built here before the
+			// reply went out, and the template behind it waits for a block being applied.
+			c.flushRetarget()
 			c.mu.Lock()
 			bad := c.invalid > 50
 			c.mu.Unlock()
@@ -519,7 +743,8 @@ func (c *sconn) pushJob(id mh.Lane) {
 		st.jobs = st.jobs[len(st.jobs)-8:]
 	}
 	c.mu.Unlock()
-	c.notify("job", JobParamsFrom(j))
+	raw, _ := json.Marshal(JobParamsFrom(j))
+	c.enqueue(Request{Method: "job", Params: raw}, int(id))
 }
 
 // askAttest asks a miner with its own finality key to sign the block at the finality depth, once
@@ -699,7 +924,12 @@ func (c *sconn) submit(raw json.RawMessage) (*SubmitResult, *Error) {
 	// A job for a lane the rotation rule blocks (NoBlock) has no block to find: a hash at the
 	// block's target is a share like any other.
 	if !job.NoBlock && mh.MeetsTarget(&hash, &job.BlockTarget) {
-		if err := c.s.b.SubmitBlock(job.Block(nonce)); err != nil {
+		if err := c.s.b.SubmitBlock(job.Block(nonce)); errors.Is(err, work.ErrBlockBeside) {
+			// Not a failure: the block is valid and the node keeps it beside the tip (see
+			// work.ErrBlockBeside). The work still goes in as a share below.
+			c.s.opt.Log.Printf("stratum: block from %s/%s, lane %s, height %d, stored beside the tip (the tip's body was on its way)",
+				c.worker, c.addr, job.Lane, job.Height)
+		} else if err != nil {
 			c.s.opt.Log.Printf("stratum: block from %s/%s rejected by node: %v", c.addr, c.worker, err)
 		} else {
 			isBlock = true
@@ -707,22 +937,38 @@ func (c *sconn) submit(raw json.RawMessage) (*SubmitResult, *Error) {
 		}
 	}
 	// A block is its own share; any other that meets the job's Sharepool target goes to the node.
+	//
+	// A share the node refuses is not answered OK: the miner would count a share that pays
+	// nothing (a job on a block that fell too far below the tip, the commonest one). It gets the
+	// stale code — the client takes that as the work being late, not wrong — and the connection
+	// counts it rejected. One that waits for its block (unknown parent) is not refused: the node
+	// takes it when the block comes.
+	var refused error
 	if !isBlock && job.Shares && mh.MeetsTarget(&hash, &job.ShareTarget) {
-		if _, err := c.s.b.SubmitStratumShare(job.ShareAt(nonce), c.ip); err != nil {
+		if _, err := c.s.b.SubmitStratumShare(job.ShareAt(nonce), c.ip); err != nil && !errors.Is(err, chain.ErrUnknownParent) {
 			c.s.opt.Log.Printf("stratum: share from %s/%s refused by node: %v", c.addr, c.worker, err)
+			refused = err
 		}
 	}
 	c.mu.Lock()
-	c.accepted++
+	if refused != nil {
+		c.rejected++
+	} else {
+		c.accepted++
+	}
 	if isBlock {
 		c.blocks++
 	}
+	// Vardiff and the hashrate estimate count a refused share too: the device did the work at
+	// its target, and leaving it out would ease the target exactly when the node is slow.
 	st.shares++
 	st.work.Add(st.work, new(big.Int).Div(two256, new(big.Int).Add(new(big.Int).SetBytes(job.Target[:]), big.NewInt(1))))
-	retarget := c.vardiffLocked(st)
+	if c.vardiffLocked(st) {
+		c.retarget[job.Lane] = true // pushed once the reply is out (flushRetarget)
+	}
 	c.mu.Unlock()
-	if retarget {
-		c.pushJob(job.Lane)
+	if refused != nil {
+		return nil, &Error{ErrCodeStale, "share refused by the node: " + refused.Error()}
 	}
 	return &SubmitResult{Status: "OK", Block: isBlock}, nil
 }

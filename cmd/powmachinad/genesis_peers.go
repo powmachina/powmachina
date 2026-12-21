@@ -130,6 +130,7 @@ func (n *Node) onGenesis(peer *p2p.Peer, payload []byte) error {
 	}
 	ours := n.chain.GenesisID()
 	if g.ID == ours {
+		n.notePeerRelease(peer, g.Release)
 		return nil
 	}
 	if n.params.Magic != chain.MainNet.Magic {
@@ -167,10 +168,12 @@ func (n *Node) genesisWarnings() []chain.UpgradeWarning {
 }
 
 // minerNotice is the stratum login notice for the same situation (stratum.ServerOptions.NodeNotice).
+// When the network has not moved to another genesis, it is the newer-release notice instead, if
+// there is one (newer_release.go): an old chain matters more than an old release.
 func (n *Node) minerNotice() string {
 	w := n.genesisWarnings()
 	if len(w) == 0 {
-		return ""
+		return n.releaseNotice()
 	}
 	return fmt.Sprintf("this node is on an old %s chain — the network moved to a new genesis. Blocks mined here do not "+
 		"count. Ask the node's owner to update, or point the miner at an updated node: %s", n.params.Name, updatePage)
