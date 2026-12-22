@@ -66,8 +66,14 @@ func (n *Node) checkSettlement(b *chain.Block) error {
 	// share a block's settlement would take minutes. For a block near the tip it verifies a few
 	// shares it picks at random, so a block that pays made-up shares is caught by light nodes too,
 	// not only by the full ones; deep in history it trusts the PoW of the blocks above.
+	//
+	// Below a checkpoint a full node takes the PoW of the shares on trust too: it is 98 % of the
+	// time of a sync, days for a year of history. The release that baked the checkpoint in had
+	// verified them, and the block's ID leaves no room for others. What the hash decides is only
+	// whether a share is valid; the units paid come from its weight, which is checked as ever.
 	var pow chain.PoWHasher
 	switch {
+	case !n.params.VerifyAllShares && n.chain.BelowCheckpoint(id):
 	case n.epochs.isFull():
 		pow = n.prefetchSettlement(b, v, n.shares.PoWHash(n.sharePoW.recentOr(epochHasher{n.epochs, true})))
 	case time.Since(b.Header.Timestamp()) < lightSampleWithin:

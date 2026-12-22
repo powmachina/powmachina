@@ -134,6 +134,12 @@ func (n *Node) metrics(now time.Time) string {
 		g("powm_finality_members", "keys in the quorum of the block at the finality depth", float64(st.Members))
 		g("powm_finality_signed_ratio", "share of the quorum's weight that signed the block at the finality depth",
 			float64(st.Signed)/float64(st.Total))
+		if st.LiveKnown {
+			// signed_ratio stops just above two thirds, because a final block takes no more signatures;
+			// this one shows the margin. Finality stops when it falls to two thirds.
+			g("powm_finality_live_ratio", "share of the quorum's weight whose keys signed any of the last 120 blocks (a lower bound; absent for the first hour)",
+				float64(st.Live)/float64(st.Total))
+		}
 		g("powm_finality_own_ratio", "share of the quorum's weight held by this node's key", float64(st.Own)/float64(st.Total))
 	}
 	g("powm_trusted_work", "1 = the chain meets the network's MinChainWork", bl(n.chain.TrustedWork()))

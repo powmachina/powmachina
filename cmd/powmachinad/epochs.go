@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"powmachina/internal/chain"
 	"powmachina/internal/mh"
@@ -22,7 +23,19 @@ import (
 //
 // Why at least two: a reorg across an epoch boundary needs the old one too. `keepEpochs` is
 // therefore a minimum, not an optimization.
+//
+// Only the newest needs its datasets, though: the old one is kept light once the tip is
+// retireAfter blocks past the boundary (retire).
 const keepEpochs = 2
+
+// retireAfter is how many blocks past an epoch boundary the old epoch gives its datasets back
+// (the DAG and RandomX's 2.1 GiB, over 3 GiB together) and is kept light.
+//
+// Until the shares of the old epoch have expired the blocks still settle them, about a thousand a
+// block, and hashing those light would take minutes. After that only a reorg back across the
+// boundary asks for the old epoch, and a light set verifies it just the same, only slower. The
+// warmAhead on top is the margin for a reorg right at that point.
+const retireAfter = chain.ShareExpiry + warmAhead
 
 // warmAhead is how many blocks before an epoch boundary the next one starts being built.
 //
@@ -55,6 +68,25 @@ type epochSet struct {
 	// single is fixed when the set is built (a switch keeps the size), so lock can read it
 	// before it holds mu — the pool itself is what a switch replaces.
 	single bool
+}
+
+// light says whether the set runs without the datasets.
+func (s *epochSet) light() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.verifier.Light()
+}
+
+// replace swaps in what the set hashes with and frees what it had. It waits for the hashes in
+// progress, so afterwards every hasher is back in the old pool.
+func (s *epochSet) replace(v *mh.Verifier, rx *mh.RandomX, pool *mh.HasherPool) {
+	s.mu.Lock()
+	oldV, oldRx, oldPool := s.verifier, s.rx, s.pool
+	s.verifier, s.rx, s.pool = v, rx, pool
+	s.mu.Unlock()
+	oldV.Close()
+	oldPool.Close()
+	oldRx.Close()
 }
 
 // lock takes mu for a hash: shared over a pool, exclusive over a single hasher.
@@ -158,6 +190,10 @@ type epochCache struct {
 	// full is the mode the built sets are in right now. Atomic, so a handshake does not wait
 	// for an epoch build (seconds under c.mu).
 	full atomic.Bool
+	// building is not nil while an epoch is being built, and is closed when the build ends. The
+	// build runs outside mu, so the epochs already held go on verifying during it; one build at a
+	// time, because each takes every core and gigabytes.
+	building chan struct{}
 	// closed is true after close(); further calls return an error instead of writing into a
 	// freed map. The node closes even while a connection goroutine is still running.
 	closed bool
@@ -209,29 +245,7 @@ func (c *epochCache) switchLocked(full bool) {
 		log.Printf("DAG: switching to light — the node is at the tip, the full DAG is not needed")
 	}
 	for _, s := range c.sets {
-		s.mu.Lock()
-		old := s.verifier
-		if full {
-			s.verifier = old.Filled()
-		} else {
-			s.verifier = old.Lightened()
-		}
-		// RandomX follows the DAG: its dataset (2.1 GiB) is what makes a lane C share cost 5 ms
-		// instead of 35 — the difference between a node keeping up with the shares and not.
-		oldRx, oldPool := s.rx, s.pool
-		if rx, pool, err := newRandomXSet(s.epoch, c.fastRandomX(full), c.threads); err != nil {
-			log.Printf("epoch %d: RandomX stays as it was: %v", s.epoch, err)
-			oldRx, oldPool = nil, nil
-		} else {
-			s.rx, s.pool = rx, pool
-		}
-		s.mu.Unlock()
-		old.Close()
-		if oldPool != nil {
-			// Every hasher is back in the old pool: the switch held mu exclusively.
-			oldPool.Close()
-			oldRx.Close()
-		}
+		c.convertLocked(s, full)
 	}
 	// Give the freed dataset (a gigabyte) back to the system right away, not whenever the GC remembers.
 	if !full {
@@ -239,46 +253,145 @@ func (c *epochCache) switchLocked(full bool) {
 	}
 }
 
+// convertLocked moves one set into the requested mode, unless it is in it already (a retired epoch
+// is light in a full node).
+func (c *epochCache) convertLocked(s *epochSet, full bool) {
+	if s.light() == !full {
+		return
+	}
+	// RandomX follows the DAG: its dataset (2.1 GiB) is what makes a lane C share cost 5 ms
+	// instead of 35 — the difference between a node keeping up with the shares and not.
+	rx, pool, err := newRandomXSet(s.epoch, c.fastRandomX(full), c.threads)
+	if err != nil {
+		log.Printf("epoch %d stays as it was: %v", s.epoch, err)
+		return
+	}
+	// The set's verifier changes only under c.mu, which we hold.
+	v := s.verifier
+	if full {
+		v = v.Filled()
+	} else {
+		v = v.Lightened()
+	}
+	s.replace(v, rx, pool)
+}
+
 // forHeight returns the set for the epoch of a given height; when it does not have it, it
 // builds it.
 //
-// Building costs seconds (the DAG + the RandomX Argon2d cache) and gigabytes. It is called
-// under the lock, so a second goroutine waits instead of building the same thing twice.
+// Building costs seconds (the DAG + the RandomX Argon2d cache) and gigabytes. It runs outside the
+// lock: the next epoch is built ahead while blocks and shares of the current one keep arriving,
+// and under the lock every one of them would wait until the build is done. A caller whose epoch is
+// missing waits for the build in progress instead of building the same thing twice.
 func (c *epochCache) forHeight(height uint64) (*epochSet, error) {
 	epoch := mh.EpochForHeight(height)
+	for {
+		c.mu.Lock()
+		// After close an error is returned rather than a panic. The caller is a connection
+		// goroutine and it is allowed to end on an error — `Close` does wait for them, but racing
+		// with them is worse than one `if`.
+		if c.closed {
+			c.mu.Unlock()
+			return nil, errEpochsClosed
+		}
+		c.switchLocked(c.wantFullLocked())
+		if s, ok := c.sets[epoch]; ok {
+			c.touchLocked(epoch)
+			c.mu.Unlock()
+			return s, nil
+		}
+		if c.building == nil {
+			break // with the lock held
+		}
+		busy := c.building
+		c.mu.Unlock()
+		<-busy
+	}
+	done := make(chan struct{})
+	c.building = done
+	full := c.full.Load()
+	c.mu.Unlock()
+
+	s, err := c.build(epoch, full)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// After close an error is returned rather than a panic. The caller is a connection
-	// goroutine and it is allowed to end on an error — `Close` does wait for them, but racing
-	// with them is worse than one `if`.
+	c.building = nil
+	close(done)
+	if err != nil {
+		return nil, err
+	}
 	if c.closed {
+		s.close()
 		return nil, errEpochsClosed
 	}
-	c.switchLocked(c.wantFullLocked())
+	// The mode may have changed during the build.
+	c.convertLocked(s, c.full.Load())
+	c.sets[epoch] = s
+	c.touchLocked(epoch)
+	c.evictLocked()
+	return s, nil
+}
 
-	if s, ok := c.sets[epoch]; ok {
-		c.touchLocked(epoch)
-		return s, nil
-	}
-
+// build makes the set of an epoch. Called without c.mu.
+func (c *epochCache) build(epoch uint64, full bool) (*epochSet, error) {
+	began := time.Now()
 	var v *mh.Verifier
-	if c.full.Load() {
+	if full {
 		log.Printf("building epoch %d (full DAG + RandomX dataset) — this will take a moment", epoch)
 		v = mh.NewVerifier(epoch, c.profile)
 	} else {
 		log.Printf("building epoch %d (light: DAG cache + RandomX key)", epoch)
 		v = mh.NewLightVerifier(epoch, c.profile)
 	}
-	rx, pool, err := newRandomXSet(epoch, c.fastRandomX(c.full.Load()), c.threads)
+	rx, pool, err := newRandomXSet(epoch, c.fastRandomX(full), c.threads)
 	if err != nil {
 		v.Close()
 		return nil, fmt.Errorf("epoch %d: %w", epoch, err)
 	}
-	s := &epochSet{epoch: epoch, verifier: v, rx: rx, pool: pool, single: c.threads <= 1}
-	c.sets[epoch] = s
-	c.touchLocked(epoch)
-	c.evictLocked()
-	return s, nil
+	log.Printf("epoch %d is ready (%v)", epoch, time.Since(began).Round(time.Millisecond))
+	return &epochSet{epoch: epoch, verifier: v, rx: rx, pool: pool, single: c.threads <= 1}, nil
+}
+
+// retirable returns the full sets of the epochs a chain applied up to `height` is done with.
+func (c *epochCache) retirable(height uint64) []*epochSet {
+	if height < retireAfter {
+		return nil
+	}
+	current := mh.EpochForHeight(height - retireAfter)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []*epochSet
+	for epoch, s := range c.sets {
+		if epoch < current && !s.light() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// retire makes a set light and gives its datasets back to the system.
+//
+// The light RandomX (its Argon2d cache, a fraction of a second) is made before the lock is taken,
+// so the current epoch does not wait for it.
+func (c *epochCache) retire(s *epochSet) {
+	rx, pool, err := newRandomXSet(s.epoch, false, c.threads)
+	if err != nil {
+		log.Printf("⚠ epoch %d keeps its datasets: %v", s.epoch, err)
+		return
+	}
+	c.mu.Lock()
+	// Meanwhile the set may have been evicted, or switched to light with the whole node.
+	if c.sets[s.epoch] != s || s.light() {
+		c.mu.Unlock()
+		pool.Close()
+		rx.Close()
+		return
+	}
+	s.replace(s.verifier.Lightened(), rx, pool)
+	c.mu.Unlock()
+	debug.FreeOSMemory()
+	log.Printf("epoch %d is kept light from now on: its shares have expired, the datasets are freed", s.epoch)
 }
 
 // fastRandomX says whether RandomX gets its full dataset: with the full DAG, on a network whose
@@ -369,4 +482,21 @@ func (n *Node) warmNextEpoch(height uint64) {
 	target := next * mh.EpochBlocks
 	log.Printf("epoch %d is approaching (tip %d) — building it ahead", next, height)
 	n.goTracked(func() { n.epochs.warm(target) })
+}
+
+// retireEpochs frees the datasets of the epochs the applied chain is done with (retireAfter). In
+// the background: a block is being applied.
+func (n *Node) retireEpochs(height uint64) {
+	sets := n.epochs.retirable(height)
+	if len(sets) == 0 || !n.retiring.CompareAndSwap(false, true) {
+		return
+	}
+	if !n.goTracked(func() {
+		defer n.retiring.Store(false)
+		for _, s := range sets {
+			n.epochs.retire(s)
+		}
+	}) {
+		n.retiring.Store(false)
+	}
 }

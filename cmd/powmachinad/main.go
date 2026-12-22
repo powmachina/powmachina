@@ -50,6 +50,7 @@ func main() {
 	stratumPay := flag.String("stratum-address", "", "pay every stratum block here (a single-owner farm); otherwise to the address from the miner login")
 	mineAddr := flag.String("mineaddress", "", "address -mine pays to (without it a throwaway key, the reward is lost)")
 	noFinality := flag.Bool("no-finality", false, "do not trust the finality quorum — run the chain on plain PoW (the finality spec §5)")
+	verifyAll := flag.Bool("verify-all-shares", false, "verify the PoW of every share the blocks settle from the genesis on, those below the release's checkpoint too (a full DAG; a year of history takes days)")
 	degradeOnFork := flag.Bool("degrade-on-unknown-fork", false, "when the network signals a consensus change this node does not implement, stop reporting the chain as synced/trusted in getinfo (the node keeps running); off by default")
 	nodeName := flag.String("nodename", "", "node label peers will see you under (max 24 characters)")
 	txIndex := flag.Bool("txindex", false, "keep a transaction index (txid → block); the explorer and an exchange need it")
@@ -134,6 +135,7 @@ func main() {
 		params.FinalityWindow = 0
 		log.Printf("finality disabled by --no-finality: running plain PoW")
 	}
+	params.VerifyAllShares = *verifyAll
 	if *mine > 0 && params.Magic != chain.RegTest.Magic {
 		// On testnet and mainnet mining is done by the miner, not the node: -mine is a
 		// development shortcut that assembles blocks itself and bypasses stratum.

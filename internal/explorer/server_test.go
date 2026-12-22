@@ -903,3 +903,41 @@ func TestSkipLinkAndLinkPreview(t *testing.T) {
 		}
 	}
 }
+
+// The rich list takes the share of everything mined, coins and unpaid credits together, and names
+// the dev fee: in the first day the dev fee (a coin in every block) was 86 % of the coins while
+// the miners' earnings still waited as credits.
+func TestRichListCountsCredits(t *testing.T) {
+	node := fakeNode(t, map[string]any{
+		"getrichlist": map[string]any{
+			"supply_cogs": 6_000_000_000, "height": 2163, "mined_cogs": 120_000_000_000,
+			"unpaid_cogs": 114_000_000_000, "dev_fee_address": "rpowm1qdev",
+			"addresses": []any{
+				map[string]any{"rank": 1, "address": "rpowm1qdev", "balance_cogs": 5_900_000_000, "share_permille": 983},
+				map[string]any{"rank": 2, "address": "rpowm1qtest", "balance_cogs": 100_000_000, "share_permille": 16},
+			},
+		},
+		"getcredits": map[string]any{"height": 2163, "count": 2, "credits": []any{
+			map[string]any{"address": "rpowm1qtest", "amount_cogs": 21_500_000_000, "need_cogs": 5_000_000,
+				"last_share": 2163, "paid_at": 34, "ready_at": 60},
+			// A miner whose earnings are all still credit: no coins, so not in the node's coin list.
+			map[string]any{"address": "rpowm1qbig", "amount_cogs": 30_000_000_000, "need_cogs": 5_000_000,
+				"last_share": 2163, "paid_at": 0, "ready_at": 0},
+		}},
+	})
+	defer node.Close()
+	body := get(t, newTestServer(t, node), "/explorer/richlist").Body.String()
+	for _, want := range []string{"dev fee", "4.9%", "18.0%", "215", "mined", "waiting in the Sharepool", "1,140"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the rich list is missing %q", want)
+		}
+	}
+	// The credit-only miner is listed, ranked by coins and credit: above the dev fee.
+	big, dev := strings.Index(body, "rpowm1qbig"), strings.Index(body, "rpowm1qdev")
+	if big < 0 || dev < 0 || big > dev {
+		t.Errorf("the miner with only credit is not ranked above the dev fee (at %d, dev fee at %d)", big, dev)
+	}
+	if strings.Contains(body, "98.3%") {
+		t.Error("the dev fee's share is still taken of the coins only")
+	}
+}

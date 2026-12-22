@@ -37,6 +37,8 @@ type Node struct {
 	chain   *chain.HeaderChain
 	store   *store.Store
 	mempool *chain.Mempool
+	// minedSum caches the sum of the block rewards for the rich list (Mined).
+	minedSum minedCache
 	// orphans holds transactions whose parent has not arrived yet. Without it a child that
 	// overtook its parent is silently dropped — and with chained payments that is a coin flip.
 	orphans *chain.OrphanPool
@@ -129,6 +131,8 @@ type Node struct {
 	// warmedEpoch is the epoch the node already started building ahead (under n.mu). Without
 	// it the build would start over at every block before the boundary.
 	warmedEpoch uint64
+	// retiring is true while an old epoch's datasets are being freed (retireEpochs).
+	retiring atomic.Bool
 	// lastHeaderPoll is when the node last asked its peers for headers (under n.mu).
 	lastHeaderPoll time.Time
 	// lastBodyWarn is when the node last complained about a body nobody delivers (under n.mu).

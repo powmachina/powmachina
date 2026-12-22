@@ -74,6 +74,9 @@ type NetParams struct {
 	// cannot slip it a cheap fake chain, because it hits the first checkpoint. Empty before the
 	// genesis; every release adds a checkpoint deep below the tip (a fixed one, not a rolling one).
 	Checkpoints []Checkpoint
+	// VerifyAllShares makes a full node verify the PoW of every settled share, those below a
+	// checkpoint too (-verify-all-shares). A node's own choice, not a rule of the network.
+	VerifyAllShares bool
 	// Forks are the consensus rules added after the genesis and the height each starts at on this
 	// network (forks.go). A rule that is not listed is not active here.
 	Forks []ForkAt

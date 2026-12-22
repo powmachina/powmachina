@@ -10,8 +10,9 @@
 # Three steps, all in containers, the same on a workstation and in the release workflow:
 #   1. hipcc (ROCm $ROCM from AMD's apt repository) compiles kernels.hip into one code object for
 #      every RDNA card in ARCHS (--genco); the bytes are embedded in a header.
-#   2. g++ on Debian bookworm builds the Linux host — the same glibc as the other release binaries.
-#   3. MinGW-w64 on the same image builds the Windows DLL, everything static.
+#   2. g++ on Ubuntu 22.04 builds the Linux host, so the plugin loads there and on HiveOS. On Debian
+#      bookworm it needs glibc 2.36 (libgcc 12 and arc4random), and 22.04 has 2.35.
+#   3. MinGW-w64 on Debian bookworm builds the Windows DLL, everything static.
 # Neither plugin links ROCm: the runtime comes with the driver.
 #
 # Only wave32 GPUs (RDNA 1–4). GCN/CDNA (Vega, MI) run wave64 and are refused in compat.cuh.
@@ -27,7 +28,7 @@ OBJ=hip/obj
 mkdir -p bin "$OBJ"
 U="$(id -u):$(id -g)"
 
-# The two toolchain images, built once and then cached by docker. The pin matters: Ubuntu ships its
+# The three toolchain images, built once and then cached by docker. The pin matters: Ubuntu ships its
 # own, much older hipcc (ROCm 5.7) under the same package name, and without it apt picks that one.
 # rocm-device-libs and libxml2 (for lld) are needed but not pulled in by hip-dev.
 docker build -q -t "powm-hipcc:$ROCM" - >/dev/null <<EOF
@@ -39,6 +40,11 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-cert
       > /etc/apt/sources.list.d/rocm.list \
  && printf 'Package: *\nPin: origin repo.radeon.com\nPin-Priority: 600\n' > /etc/apt/preferences.d/rocm-pin-600 \
  && apt-get update -qq && apt-get install -y -qq --no-install-recommends hip-dev rocm-device-libs libxml2 \
+ && rm -rf /var/lib/apt/lists/*
+EOF
+docker build -q -t powm-hip-host:jammy - >/dev/null <<'EOF'
+FROM ubuntu:22.04
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ binutils \
  && rm -rf /var/lib/apt/lists/*
 EOF
 docker build -q -t powm-hip-host:bookworm - >/dev/null <<'EOF'
@@ -67,12 +73,16 @@ echo "code object: $(stat -c %s "$OBJ/kernels.hipfb") B for $ARCHS (ROCm $ROCM)"
 
 CXXFLAGS="-O2 -std=c++17 -Wall -Wextra -Wno-unused-result -I$OBJ/include -Ihip"
 
-# 2. Linux: libstdc++ static, so the .so needs only glibc (2.36+) and the runtime.
+# 2. Linux: libstdc++ static, so the .so needs only glibc (2.34+) and the runtime.
 if [[ " $TARGETS " == *" linux "* ]]; then
-    docker run --rm -u "$U" -v "$PWD:/w" -w /w powm-hip-host:bookworm \
+    docker run --rm -u "$U" -v "$PWD:/w" -w /w powm-hip-host:jammy \
         g++ $CXXFLAGS -fPIC -shared -static-libstdc++ -static-libgcc \
         -o bin/libpowm-hip.so hip/powm_hip.cpp -ldl
-    echo "bin/libpowm-hip.so"
+    # Nothing newer than glibc 2.34, what the miner itself needs, or the plugin does not load on 22.04.
+    max=$(docker run --rm -v "$PWD:/w" -w /w powm-hip-host:jammy objdump -T bin/libpowm-hip.so \
+        | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
+    [ "${max#GLIBC_2.}" -le 34 ] || { echo "the plugin needs $max, newer than 2.34"; exit 1; }
+    echo "bin/libpowm-hip.so ($max)"
 fi
 
 # 3. Windows: posix threads for std::call_once, everything static → one DLL, no runtime DLLs. No link

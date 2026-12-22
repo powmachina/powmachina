@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sync"
 	"time"
 
 	"powmachina/internal/address"
@@ -56,6 +57,10 @@ func (n *Node) Finality() (uint64, [32]byte, bool) {
 	return n.finality.Finalized()
 }
 
+// liveSignerSpan is how many heights a key has to have signed one of to count as live: an hour, long
+// enough for a slow signer to make it into the first two thirds at least once.
+const liveSignerSpan = 120
+
 // FinalityStatus implements rpc.Backend: the quorum of the block the network is signing now.
 func (n *Node) FinalityStatus() rpc.FinalityStatus {
 	if n.finality == nil {
@@ -76,6 +81,7 @@ func (n *Node) FinalityStatus() rpc.FinalityStatus {
 	st.PendingBlock = id
 	st.Members, st.Total = q.Members(), q.Total()
 	st.Signed = n.finality.Signed(st.PendingHeight, id, q)
+	st.Live, st.LiveKnown = n.finality.LiveSigners(q, liveSignerSpan)
 	if st.Key != nil {
 		st.Own = q.Weight(*st.Key)
 	}
@@ -485,6 +491,55 @@ func (n *Node) RichList(limit int) ([]store.RichEntry, int64, error) {
 		return nil, 0, err
 	}
 	return entries, supply, nil
+}
+
+// Mined is how much the chain has created up to its applied tip: the sum of the block rewards
+// (chain.Subsidy, the dev fee included) from height 1. The rich list's supply counts only coins;
+// what the miners earned and the Sharepool has not paid out yet is a credit in the chain's state,
+// not a coin, and about a day of emission sits there (the Sharepool spec §5.2). Mined minus the
+// supply is that part, the pot included, so a rich list can say what share of everything mined
+// an address holds and not only of what was paid out.
+func (n *Node) Mined() (height uint64, mined int64, err error) {
+	n.mu.Lock()
+	tip, err := n.store.Tip()
+	n.mu.Unlock()
+	if err != nil {
+		return 0, 0, err
+	}
+	return tip.Height, n.minedSum.through(tip.Height), nil
+}
+
+// DevFeeAddress is the address the dev fee is paid to (SPEC §2.1), so a rich list can name it.
+func (n *Node) DevFeeAddress() string {
+	if len(n.params.DevFeeKey) != 32 {
+		return ""
+	}
+	a, err := address.Encode(n.params.Bech32HRP, chain.ScriptVersionBasic, n.params.DevFeeKey)
+	if err != nil {
+		return ""
+	}
+	return a
+}
+
+// minedCache keeps the last sum of the rewards, so a rich list does not add up the whole chain
+// at every request: going up it adds the new blocks, after a reorg below it starts over.
+type minedCache struct {
+	mu     sync.Mutex
+	height uint64
+	sum    int64
+}
+
+func (c *minedCache) through(height uint64) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if height < c.height {
+		c.height, c.sum = 0, 0
+	}
+	for h := c.height + 1; h <= height; h++ {
+		c.sum += chain.Subsidy(h)
+	}
+	c.height = height
+	return c.sum
 }
 
 // LaneStats is the state of the individual lanes.

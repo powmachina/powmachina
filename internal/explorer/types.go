@@ -148,11 +148,26 @@ type RichEntry struct {
 	Address       string `json:"address"`
 	BalanceCogs   int64  `json:"balance_cogs"`
 	SharePermille int64  `json:"share_permille"`
+
+	// Filled in by the explorer, not by the node: the address's unpaid Sharepool credit, its share
+	// of everything mined (coins and credits), and a name for a known address (the dev fee).
+	CreditCogs    int64  `json:"-"`
+	MinedPermille int64  `json:"-"`
+	HasMinedShare bool   `json:"-"`
+	Label         string `json:"-"`
 }
 
 type RichList struct {
 	SupplyCogs int64       `json:"supply_cogs"`
 	Addresses  []RichEntry `json:"addresses"`
+	// From v1.0.4 nodes: everything mined up to Height (coins and credits), the part of it the
+	// Sharepool has not paid out yet, and the dev fee's address. Zero/empty from older nodes.
+	Height        uint64 `json:"height"`
+	MinedCogs     int64  `json:"mined_cogs"`
+	UnpaidCogs    int64  `json:"unpaid_cogs"`
+	DevFeeAddress string `json:"dev_fee_address"`
+	// CreditsCogs is the sum of the credits shown in the list's rows (explorer-side).
+	CreditsCogs int64 `json:"-"`
 }
 
 type LaneShare struct {

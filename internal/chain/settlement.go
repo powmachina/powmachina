@@ -371,7 +371,7 @@ type SettledShare struct {
 // The PoW is the expensive part — a full node pays 1.5–5 ms per share. `pow` is where a node
 // answers from the shares it already verified when they were relayed. A SampledPoW checks only
 // the shares it picks (a light node at the tip), and a nil `pow` takes the PoW on trust (a light
-// node catching up on history); either way everything else is checked (the Sharepool spec §7).
+// node catching up on history, any node below a checkpoint); either way everything else is checked (the Sharepool spec §7).
 func (b *Block) CheckSettlement(v *SettlementView, pow PoWHasher, params NetParams) ([]SettledShare, error) {
 	if v == nil {
 		return nil, errSettlementMissing

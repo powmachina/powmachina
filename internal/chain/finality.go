@@ -292,6 +292,10 @@ type FinalityState struct {
 	finalized uint64
 	finalID   [32]byte
 	hasFinal  bool
+	// lastSigned is the highest height each key has signed, firstSigned the lowest height this state
+	// ever filed a signature for. They outlive pruneBelow; see LiveSigners.
+	lastSigned  map[[32]byte]uint64
+	firstSigned uint64
 }
 
 func NewFinalityState(genesisID [32]byte) *FinalityState {
@@ -300,6 +304,8 @@ func NewFinalityState(genesisID [32]byte) *FinalityState {
 		byHeight:  make(map[uint64]map[[32]byte]Attestation),
 		seen:      make(map[attKey]bool),
 		caught:    make(map[[32]byte]*Equivocation),
+
+		lastSigned: make(map[[32]byte]uint64),
 	}
 }
 
@@ -365,7 +371,37 @@ func (f *FinalityState) Add(a Attestation, q *Quorum) (*Equivocation, error) {
 		return ev, ErrSignerConflict
 	}
 	at[a.Key] = a
+	if len(f.lastSigned) == 0 || a.Height < f.firstSigned {
+		f.firstSigned = a.Height
+	}
+	f.lastSigned[a.Key] = max(f.lastSigned[a.Key], a.Height)
 	return nil, nil
+}
+
+// LiveSigners is the weight of the keys of `q` that signed at least one of the `span` heights that
+// end at the quorum's own. It says how much of the quorum is there to sign, which Signed cannot: a
+// block is final once two thirds have signed, and the signatures after that are not taken, so
+// Signed stops just above the threshold however many keys are alive. Which keys make the first two
+// thirds changes from block to block, so over many heights a live key is seen sooner or later; one
+// that is always among the last is missed, so the number is a lower bound.
+//
+// ok is false until this state has watched for the whole span: right after a start it would be low
+// for no reason. It decides nothing — it is for the operator to see.
+func (f *FinalityState) LiveSigners(q *Quorum, span uint64) (weight uint64, ok bool) {
+	if q == nil {
+		return 0, false
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if len(f.lastSigned) == 0 || f.firstSigned+span > q.Height+1 {
+		return 0, false
+	}
+	for key, h := range f.lastSigned {
+		if _, bad := f.caught[key]; !bad && h+span > q.Height {
+			weight += q.Weight(key)
+		}
+	}
+	return weight, true
 }
 
 // AddEquivocation files a proof of double signing that came from the network. `q` is the quorum
@@ -434,6 +470,12 @@ func (f *FinalityState) pruneBelow(height uint64) {
 	for k := range f.seen {
 		if k.height < height {
 			delete(f.seen, k)
+		}
+	}
+	// A key that has not signed for a whole window has no seat or no signer; either way it is not live.
+	for k, h := range f.lastSigned {
+		if h+FinalityWindow < height {
+			delete(f.lastSigned, k)
 		}
 	}
 }

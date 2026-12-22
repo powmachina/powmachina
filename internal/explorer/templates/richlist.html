@@ -2,23 +2,33 @@
 {{$d := .Data}}
 <div class="scroll">
 <table>
-  <thead><tr><th class="num">#</th><th>Address</th><th class="num">Balance</th><th class="num">Share</th></tr></thead>
+  <thead><tr><th class="num">#</th><th>Address</th><th class="num">Balance</th><th class="num">Unpaid credit</th><th class="num">Share</th></tr></thead>
   <tbody>
   {{range $d.Addresses}}
     <tr>
       <td class="num dim">{{.Rank}}</td>
-      <td class="mono"><a href="{{url "/address/"}}{{.Address}}">{{.Address}}</a></td>
+      <td class="mono"><a href="{{url "/address/"}}{{.Address}}">{{.Address}}</a>{{if .Label}} <span class="dim">· {{.Label}}</span>{{end}}</td>
       <td class="num">{{cogsShort .BalanceCogs}}</td>
-      <td class="num dim">{{permille .SharePermille}}</td>
+      <td class="num dim">{{if .CreditCogs}}{{cogsShort .CreditCogs}}{{else}}—{{end}}</td>
+      <td class="num dim">{{if .HasMinedShare}}{{permille .MinedPermille}}{{else}}{{permille .SharePermille}}{{end}}</td>
     </tr>
   {{else}}
-    <tr><td colspan="4" class="dim">The node runs without the address index.</td></tr>
+    <tr><td colspan="5" class="dim">The node runs without the address index.</td></tr>
   {{end}}
   </tbody>
 </table>
 </div>
 <p class="meta">
+  {{if $d.MinedCogs}}
+  <span>mined <b>{{cogsShort $d.MinedCogs}} POWM</b></span>
+  <span>paid out as coins <b>{{cogsShort $d.SupplyCogs}} POWM</b></span>
+  <span>waiting in the Sharepool <b>{{cogsShort $d.UnpaidCogs}} POWM</b></span>
+  {{else}}
   <span>circulating <b>{{cogsShort $d.SupplyCogs}} POWM</b></span>
+  {{end}}
+</p>
+<p class="meta">
+  <span>Miners earn from their shares, not only from the blocks they find. Earnings wait as a Sharepool credit and are paid out as coins at most once a day per address, while the 5 % dev fee is paid as a coin in every block. So the share is taken of everything mined, coins and unpaid credits together.</span>
   <span>one address is not one person — this measures concentration, not ownership</span>
 </p>
 {{template "bottom" .}}{{end}}

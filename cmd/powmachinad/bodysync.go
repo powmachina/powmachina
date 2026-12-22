@@ -1073,6 +1073,7 @@ func (n *Node) onBlockApplied(b *chain.Block) {
 	}
 	n.resolveOrphans(parents, "")
 	n.warmNextEpoch(uint64(b.Header.Height))
+	n.retireEpochs(uint64(b.Header.Height))
 	n.attestTip(b)
 	if _, tip, _ := n.chain.Tip(); tip == uint64(b.Header.Height) {
 		n.shares.Expire(tip)

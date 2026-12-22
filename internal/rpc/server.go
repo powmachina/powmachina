@@ -187,6 +187,11 @@ type FinalityStatus struct {
 	Total   uint64
 	Signed  uint64
 	Own     uint64
+	// Live is the weight of the quorum's keys that have signed any of the last blocks, a lower bound
+	// of what can sign (chain.FinalityState.LiveSigners); LiveKnown is false while the node has not
+	// watched for long enough to say.
+	Live      uint64
+	LiveKnown bool
 	// Caught is the number of keys proven to have signed two blocks at one height.
 	Caught int
 }
@@ -1071,10 +1076,29 @@ func (s *Server) getRichList(params json.RawMessage) (any, error) {
 		}
 		rows = append(rows, row)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"supply_cogs": supply,
 		"addresses":   rows,
-	}, nil
+	}
+	// What the chain has created in all, coins and the Sharepool's unpaid credits together: the
+	// supply above counts coins only, and the miners' earnings wait as credits for up to a day
+	// before they become coins (the Sharepool spec §5.2). Without it the first address of the list
+	// — the dev fee, paid as a coin in every block — looks like most of the money.
+	if m, ok := s.backend.(interface {
+		Mined() (uint64, int64, error)
+	}); ok {
+		if height, mined, err := m.Mined(); err == nil && mined >= supply {
+			out["height"] = height
+			out["mined_cogs"] = mined
+			out["unpaid_cogs"] = mined - supply
+		}
+	}
+	if d, ok := s.backend.(interface{ DevFeeAddress() string }); ok {
+		if a := d.DevFeeAddress(); a != "" {
+			out["dev_fee_address"] = a
+		}
+	}
+	return out, nil
 }
 
 // getBlocks returns a summary of the blocks in a range of heights, from the highest down.

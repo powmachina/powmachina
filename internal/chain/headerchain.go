@@ -49,6 +49,8 @@ type node struct {
 	// (retaintLocked). Asking it is one load — walking down to the genesis for every header was
 	// a step per block of history, and a sync of the whole chain grew with its square.
 	tainted bool
+	// checkpointed: this block is a checkpoint or an ancestor of one (BelowCheckpoint).
+	checkpointed bool
 }
 
 // link fills in what a node inherits from its parent. Every node but the genesis goes through it.
@@ -212,6 +214,40 @@ func (hc *HeaderChain) blockIDAtLocked(height uint64) ([32]byte, bool) {
 		}
 	}
 	return [32]byte{}, false
+}
+
+// BelowCheckpoint says whether a block is a checkpoint baked into the binary or an ancestor of one
+// whose header we have. Its ID is then fixed by the binary, and through the commitment in the
+// coinbase so is everything it settles.
+//
+// A height below the checkpoint is not enough: a branch that has not reached the checkpoint may
+// never do so. The ancestors are marked once, when the checkpoint's header is first seen here.
+func (hc *HeaderChain) BelowCheckpoint(id [32]byte) bool {
+	hc.mu.RLock()
+	n, ok := hc.byID[id]
+	marked, pending := ok && n.checkpointed, hc.checkpointPendingLocked()
+	hc.mu.RUnlock()
+	if !ok || marked || !pending {
+		return marked
+	}
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	for _, cp := range hc.params.Checkpoints {
+		for a := hc.byID[cp.ID]; a != nil && !a.checkpointed; a = hc.byID[a.header.PrevBlock] {
+			a.checkpointed = true
+		}
+	}
+	return n.checkpointed
+}
+
+// checkpointPendingLocked says whether a checkpoint's header is here and its ancestors are not marked yet.
+func (hc *HeaderChain) checkpointPendingLocked() bool {
+	for _, cp := range hc.params.Checkpoints {
+		if n := hc.byID[cp.ID]; n != nil && !n.checkpointed {
+			return true
+		}
+	}
+	return false
 }
 
 // PoWChecker verifies a header's PoW. It is an interface rather than a (hasher, verifier) pair,

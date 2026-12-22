@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -655,11 +656,117 @@ func (s *Server) handleRichList(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var rl RichList
-	if err := s.cli.Call(ctx, "getrichlist", map[string]any{"limit": 100}, &rl); err != nil {
+	if err := s.cli.Call(ctx, "getrichlist", map[string]any{"limit": richListRows}, &rl); err != nil {
 		s.fail(w, r, err)
 		return
 	}
+	s.addCredits(ctx, &rl)
 	s.render(w, r, "richlist.html", "Rich list", "richlist", rl)
+}
+
+// richListRows is the length of the rich list.
+const richListRows = 100
+
+// addCredits completes the rich list with what the coins alone do not show. The node's list ranks
+// coins, but a miner's earnings wait as a Sharepool credit for up to a day before they become a
+// coin (the Sharepool spec §5.2), while the dev fee is paid as a coin in every block. In the first
+// days that made the dev fee look like most of the money and left the biggest miners, whose
+// earnings were all still credit, off the list. So the list is the coins' top and every address
+// with a credit, ranked by coins and credit together; when the node says how much was mined in
+// all, the share is taken of that.
+func (s *Server) addCredits(ctx context.Context, rl *RichList) {
+	var cr Credits
+	if err := s.cli.Call(ctx, "getcredits", map[string]any{"limit": 10000}, &cr); err != nil {
+		log.Printf("richlist: getcredits: %v", err)
+		return
+	}
+	limit := richListRows
+	byAddr := make(map[string]*RichEntry, len(rl.Addresses)+len(cr.Credits))
+	rows := make([]*RichEntry, 0, len(rl.Addresses)+len(cr.Credits))
+	for i := range rl.Addresses {
+		e := rl.Addresses[i]
+		byAddr[e.Address] = &e
+		rows = append(rows, &e)
+	}
+	// The coin list is cut at its limit, so an address below its last row has fewer coins than
+	// that row: its balance is asked for only if its credit gets it into the list.
+	floor := int64(0)
+	if len(rl.Addresses) >= limit { // a shorter list is every address with coins
+		floor = rl.Addresses[len(rl.Addresses)-1].BalanceCogs
+	}
+	var unknown []*RichEntry
+	for _, c := range cr.Credits {
+		if e, ok := byAddr[c.Address]; ok {
+			e.CreditCogs = c.AmountCogs
+			continue
+		}
+		e := &RichEntry{Address: c.Address, CreditCogs: c.AmountCogs}
+		byAddr[c.Address] = e
+		rows = append(rows, e)
+		unknown = append(unknown, e)
+	}
+	if cr.Count > len(cr.Credits) {
+		// More credits than listed: the rows of the coin list ask for theirs one by one.
+		for i := range rl.Addresses {
+			e := byAddr[rl.Addresses[i].Address]
+			if e.CreditCogs == 0 {
+				if c := s.creditOf(ctx, e.Address); c != nil {
+					e.CreditCogs = c.AmountCogs
+				}
+			}
+		}
+	}
+	total := func(e *RichEntry) int64 { return e.BalanceCogs + e.CreditCogs }
+	order := func() {
+		sort.SliceStable(rows, func(i, j int) bool {
+			if total(rows[i]) != total(rows[j]) {
+				return total(rows[i]) > total(rows[j])
+			}
+			return rows[i].Address < rows[j].Address
+		})
+	}
+	// Rank with the credit-only addresses at their upper bound (credit + the floor), then look up
+	// the balance of those that make it into the list, and rank again. The others are below the
+	// list either way; their balance (at most the floor) is not shown.
+	isUnknown := make(map[*RichEntry]bool, len(unknown))
+	for _, e := range unknown {
+		e.BalanceCogs = floor
+		isUnknown[e] = true
+	}
+	order()
+	looked := make(map[*RichEntry]bool)
+	for _, e := range rows[:min(len(rows), limit)] {
+		if !isUnknown[e] {
+			continue
+		}
+		looked[e] = true
+		var a Address
+		if err := s.cli.Call(ctx, "getaddress", map[string]any{"address": e.Address, "limit": 1}, &a); err == nil {
+			e.BalanceCogs = a.BalanceCogs
+		} else {
+			e.BalanceCogs = 0
+		}
+	}
+	for _, e := range unknown {
+		if !looked[e] {
+			e.BalanceCogs = 0
+		}
+	}
+	order()
+	out := make([]RichEntry, 0, limit)
+	for i, e := range rows[:min(len(rows), limit)] {
+		e.Rank = i + 1
+		rl.CreditsCogs += e.CreditCogs
+		if rl.MinedCogs > 0 {
+			e.MinedPermille = total(e) * 1000 / rl.MinedCogs
+			e.HasMinedShare = true
+		}
+		if rl.DevFeeAddress != "" && e.Address == rl.DevFeeAddress {
+			e.Label = "dev fee"
+		}
+		out = append(out, *e)
+	}
+	rl.Addresses = out
 }
 
 // handleSearch decides from the shape of the input where it belongs and redirects. It renders nothing —

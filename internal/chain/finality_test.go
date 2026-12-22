@@ -237,6 +237,53 @@ func TestFinalityTakesMoreThanTwoThirds(t *testing.T) {
 	}
 }
 
+// Signed stops just above the threshold, because a final block takes no more signatures. LiveSigners
+// sees every key that makes it into the first two thirds now and then.
+func TestLiveSignersShowTheMargin(t *testing.T) {
+	const span = 6
+	keys := []ed25519.PrivateKey{finalityKey(1), finalityKey(2), finalityKey(3), finalityKey(4)}
+	w := window{} // four keys of equal weight; the fourth never signs
+	for h := uint64(1); h <= 80; h++ {
+		w.mined(h, h, keys[(h/2)%4])
+	}
+	ids := map[uint64][32]byte{}
+	f := NewFinalityState([32]byte{})
+	if _, ok := f.LiveSigners(quorumsOf(w)(40), span); ok {
+		t.Fatal("live signers known before anybody signed")
+	}
+	step := func(h uint64, who ...ed25519.PrivateKey) (*Quorum, uint64, bool) {
+		ids[h] = blockID(byte(h))
+		q := quorumsOf(w)(h)
+		signAll(t, f, q, h, ids[h], who...)
+		f.Update(h+FinalityDepth, chainOf(ids), quorumsOf(w))
+		live, ok := f.LiveSigners(q, span)
+		return q, live, ok
+	}
+	for h := uint64(40); h < 60; h++ {
+		q, live, ok := step(h, keys[0], keys[1], keys[2])
+		if want := h >= 40+span-1; ok != want {
+			t.Fatalf("height %d: known %v, expected %v", h, ok, want)
+		}
+		if want := q.Total() - q.Weight(pubOf(keys[3])); ok && live != want {
+			t.Fatalf("height %d: live %d, expected %d of %d", h, live, want, q.Total())
+		}
+	}
+	if got, _, ok := f.Finalized(); !ok || got != 59 {
+		t.Fatalf("finality %d (%v), expected 59 — pruning must not matter to the live keys", got, ok)
+	}
+	// A key that goes silent stops counting after the span, not before.
+	for h := uint64(60); h < 60+span; h++ {
+		q, live, _ := step(h, keys[0], keys[1])
+		want := q.Weight(pubOf(keys[0])) + q.Weight(pubOf(keys[1]))
+		if h < 60+span-1 {
+			want += q.Weight(pubOf(keys[2]))
+		}
+		if live != want {
+			t.Fatalf("height %d: live %d, expected %d", h, live, want)
+		}
+	}
+}
+
 // Only a block deep enough below the tip may be finalized.
 func TestFinalityRespectsDepth(t *testing.T) {
 	a := finalityKey(1)
