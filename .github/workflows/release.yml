@@ -219,13 +219,39 @@ jobs:
           path: dist/${{ needs.version.outputs.version }}/
           if-no-files-found: error
 
+  # The custom miner package for HiveOS: the same miner and plugins as in the other assets, plus the
+  # HIP runtime from AMD's and Ubuntu's own packages, pinned by hash (hiveos/). HiveOS reads the
+  # miner's name and version from the archive's name, so the version goes without the "v".
+  hiveos:
+    runs-on: ubuntu-latest
+    needs: [version, binaries, linux-plugin, linux-plugin-pascal, hip-plugin]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Pack powmachina-<version>.tar.gz
+        run: |
+          set -eu
+          mkdir bin
+          cp artifacts/binaries/linux-amd64/powmachina-miner artifacts/powm-cuda-linux-x64/libpowm-cuda.so \
+             artifacts/powm-cuda-pascal-linux-x64/libpowm-cuda-pascal.so artifacts/powm-hip-linux-x64/libpowm-hip.so bin/
+          V="${{ needs.version.outputs.version }}"
+          hiveos/runtime.sh runtime
+          hiveos/build.sh "${V#v}" bin runtime out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hiveos
+          path: out/*.tar.gz
+          if-no-files-found: error
+
   publish:
     runs-on: ubuntu-latest
     # The Pascal plugins are in `needs` only so publish waits for their artifacts. windows-plugin-pascal
     # is skipped until its repository variables are set, so `!cancelled()` plus the explicit success
     # checks let publish run without it instead of being skipped along with it.
-    needs: [version, binaries, gui, linux-plugin-pascal, windows-plugin-pascal]
-    if: ${{ !cancelled() && needs.version.result == 'success' && needs.binaries.result == 'success' && needs.gui.result == 'success' && needs.linux-plugin-pascal.result == 'success' }}
+    needs: [version, binaries, gui, hiveos, linux-plugin-pascal, windows-plugin-pascal]
+    if: ${{ !cancelled() && needs.version.result == 'success' && needs.binaries.result == 'success' && needs.gui.result == 'success' && needs.hiveos.result == 'success' && needs.linux-plugin-pascal.result == 'success' }}
     permissions:
       contents: write
     steps:
@@ -269,6 +295,7 @@ jobs:
 
           # The opt-in Pascal/Volta plugins (sm_61, sm_70), if they were built — standalone assets, not in the
           # archives. The Windows one is there only when windows-plugin-pascal ran.
+          take artifacts/hiveos/powmachina-*.tar.gz
           for f in artifacts/powm-cuda-pascal-linux-x64/libpowm-cuda-pascal.so \
                    artifacts/powm-cuda-pascal-windows-x64/powm-cuda-pascal.dll; do
             [ -f "$f" ] && take "$f"

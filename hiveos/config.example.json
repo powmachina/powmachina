@@ -1,0 +1,10 @@
+{
+  "address": "REPLACE_WITH_YOUR_POWM_ADDRESS",
+  "pool": "stratum+tcp://HOST:7699",
+  "worker": "HiveRig",
+  "password": "x",
+  "cpu": false,
+  "threads": 0,
+  "gpu": true,
+  "devices": "all"
+}
