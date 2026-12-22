@@ -70,7 +70,8 @@ type ProxyListener struct {
 	net.Listener
 	trusted []netip.Prefix
 	conns   chan net.Conn
-	errc    chan error
+	errc    chan error    // errors that pass
+	ended   chan struct{} // the listener underneath is closed
 	done    chan struct{}
 	once    sync.Once
 	// OnReject, when set, hears about a trusted connection that sent no valid header.
@@ -80,7 +81,7 @@ type ProxyListener struct {
 // NewProxyListener starts accepting on ln.
 func NewProxyListener(ln net.Listener, trusted []netip.Prefix) *ProxyListener {
 	p := &ProxyListener{Listener: ln, trusted: trusted, conns: make(chan net.Conn, proxyAcceptQueue),
-		errc: make(chan error, 1), done: make(chan struct{})}
+		errc: make(chan error, 1), ended: make(chan struct{}), done: make(chan struct{})}
 	go p.loop()
 	return p
 }
@@ -104,15 +105,23 @@ func (p *ProxyListener) isTrusted(addr net.Addr) bool {
 }
 
 func (p *ProxyListener) loop() {
+	var retry backoff
 	for {
 		c, err := p.Listener.Accept()
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				close(p.ended)
+				return
 			}
-			p.errc <- err
-			return
+			// It passes (Server.Serve): tell whoever accepts, if it has room for one more error.
+			select {
+			case p.errc <- err:
+			default:
+			}
+			retry.wait(p.done)
+			continue
 		}
+		retry.reset()
 		if !p.isTrusted(c.RemoteAddr()) {
 			p.deliver(c)
 			continue
@@ -145,8 +154,9 @@ func (p *ProxyListener) Accept() (net.Conn, error) {
 	case c := <-p.conns:
 		return c, nil
 	case err := <-p.errc:
-		p.errc <- err // every later Accept sees it too
 		return nil, err
+	case <-p.ended:
+		return nil, net.ErrClosed
 	case <-p.done:
 		return nil, net.ErrClosed
 	}

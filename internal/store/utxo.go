@@ -200,6 +200,16 @@ func decodeUndo(b []byte) (*chain.BlockUndo, error) {
 	return u, nil
 }
 
+// Undo is an applied block's undo data: the coins it spent, and the pot and the credits it changed as
+// they were before it. ErrNotFound for a block that is not applied.
+func (s *Store) Undo(id [32]byte) (*chain.BlockUndo, error) {
+	b, err := s.get(keyWithID(prefixUndo, id))
+	if err != nil {
+		return nil, err
+	}
+	return decodeUndo(b)
+}
+
 // ---------------------------------------------------------------- UTXO
 
 func (s *Store) Coin(op chain.Outpoint) (chain.Coin, bool) {

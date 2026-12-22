@@ -286,12 +286,9 @@ func (b *Block) checkInputs(tx *Tx, u CoinView, inBlock map[Outpoint]Coin,
 
 	// The signatures are verified last — they are the most expensive and there is no point
 	// computing them for a transaction that fails a cheaper check.
-	for i := range tx.Inputs {
-		if !signatures {
-			break
-		}
-		if err := VerifyInput(tx, i, coins, rules); err != nil {
-			return 0, nil, fmt.Errorf("input %d: %w", i, err)
+	if signatures {
+		if err := VerifyInputs(tx, coins, rules); err != nil {
+			return 0, nil, err
 		}
 	}
 
@@ -354,7 +351,11 @@ func (b *Block) checkCoinbase(height uint64, v CreditView, params NetParams) err
 	if err != nil {
 		return err
 	}
-	if want := v.CreditsRoot(); creditRoot != want {
+	_, want, err := v.PotState()
+	if err != nil {
+		return err
+	}
+	if creditRoot != want {
 		return fmt.Errorf("%w: %x, the state is %x", ErrCreditRoot, creditRoot[:6], want[:6])
 	}
 	return nil

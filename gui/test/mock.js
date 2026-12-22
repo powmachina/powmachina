@@ -26,11 +26,11 @@
   const needW = (w) => M.loaded.includes(w || M.loaded[0]) || E("Requested wallet does not exist or is not loaded");
   const rpc = {
     listwallets: () => M.loaded.slice(),
-    createwallet: ([path, pass]) => { if (path.endsWith("/taken")) E("the file already exists: " + path); M.loaded = ["wallet"]; return { name: "wallet", address: ME, mnemonic: WORDS, birth_height: M.height }; },
-    restorewallet: ([path, pass, words]) => { if (words !== WORDS) E("mnemonic: bad checksum"); M.loaded = ["restored"]; return { name: "restored" }; },
+    createwallet: ([path, pass, pp]) => { if (path.endsWith("/taken")) E("the file already exists: " + path); M.loaded = ["wallet"]; M.pp = Boolean(pp); return { name: "wallet", address: ME, mnemonic: WORDS, passphrase: M.pp, birth_height: M.height }; },
+    restorewallet: ([path, pass, words, birth, pp]) => { if (words !== WORDS) E("mnemonic: bad checksum"); M.loaded = ["restored"]; return { name: "restored", address: pp ? OTHER : ME, passphrase: Boolean(pp) }; },
     loadwallet: ([path, pass]) => { if (M.loaded.length) return { name: M.loaded[0], already_loaded: true }; if (pass !== PASS) E("wrong password"); M.loaded = ["wallet"]; return { name: "wallet" }; },
     unloadwallet: () => { M.loaded = []; return {}; },
-    getseed: ([w, pass]) => pass === PASS ? { mnemonic: WORDS, address: ME, network: "testnet" } : E("Error: The wallet passphrase entered was incorrect."),
+    getseed: ([w, pass]) => pass === PASS ? { mnemonic: WORDS, address: ME, network: "testnet", passphrase: Boolean(M.pp || flags.has("passphrase")) } : E("Error: The wallet passphrase entered was incorrect."),
     getinfo: () => M.off ? E("connection refused") : { network: "testnet", height: M.height, applied_height: M.synced ? M.height : 700, best_known: M.height, peers: 5, synced: M.synced, tip_time: now() - 40 },
     getblock: (p) => ({ lane: parseInt(p.id.slice(-6), 16) % 2 ? "G" : "C" }),
     getbalances: () => (M.fail && M.calls.filter((c) => c === "getbalances").length > 1 ? E("node unavailable") : { mine: bal() }),

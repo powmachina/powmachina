@@ -40,6 +40,11 @@ unless asked for. Start the node like this (add -testnet for testnet, where the 
 
   ./powmachinad -rpc 127.0.0.1:7697 -datadir DIR
 
+The chain pays for shares, solo and through a pool alike: a full node passes your shares to the
+network and they are credited to your address, with no pool operator and no pool fee. Finding a
+block adds no bonus. A node running light takes no shares, and a node runs light when less than
+about 6 GiB of memory is available; -dag=full keeps it full.
+
 Once its log says "RPC listening on 127.0.0.1:7697", start the miner and choose solo. Press
 Enter at the RPC token question unless the node was started with POWM_RPC_TOKEN set.
 

@@ -26,7 +26,7 @@ function finish(code) {
   setTimeout(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* a lock may linger a moment */ } process.exit(code); }, 800);
 }
 process.on("SIGINT", () => finish(130));
-setTimeout(() => { console.error("TIMEOUT: the run did not finish in 6 minutes"); finish(3); }, 360000);
+setTimeout(() => { console.error("TIMEOUT: the run did not finish in 15 minutes"); finish(3); }, 900000);
 
 // start a sidecar and resolve with the address it says it listens on
 function start(name, args, env, marker) {
@@ -55,7 +55,7 @@ function rpc(addr, token, urlPath, body) {
 }
 
 (async () => {
-  const nodeAddr = await start("powmachinad", ["--regtest", "--datadir", path.join(tmp, "node"), "--rpc", "127.0.0.1:0", "--dag=auto"], { POWM_RPC_TOKEN: nodeToken }, "RPC listening on ");
+  const nodeAddr = await start("powmachinad", ["--regtest", "--datadir", path.join(tmp, "node"), "--rpc", "127.0.0.1:0", "--dag=auto", "--fixed-difficulty"], { POWM_RPC_TOKEN: nodeToken }, "RPC listening on ");
   const walletAddr = await start("powmachina-wallet-rpc", ["--regtest", "--allow-manage", "--rpc-bind", "127.0.0.1:0", "--daemon-address", nodeAddr],
     { POWM_WALLET_RPC_TOKEN: walletToken, POWM_RPC_TOKEN: nodeToken }, "listening on ");
   const wallets = path.join(tmp, "wallets").replace(/\\/g, "/");

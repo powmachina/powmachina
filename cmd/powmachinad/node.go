@@ -37,8 +37,12 @@ type Node struct {
 	chain   *chain.HeaderChain
 	store   *store.Store
 	mempool *chain.Mempool
+	// snapshots is where savesnapshot writes copies of the chain (snapshot.go).
+	snapshots snapshots
 	// minedSum caches the sum of the block rewards for the rich list (Mined).
 	minedSum minedCache
+	// rewards keeps what the last blocks asked about paid (BlockReward).
+	rewards rewardCache
 	// orphans holds transactions whose parent has not arrived yet. Without it a child that
 	// overtook its parent is silently dropped — and with chained payments that is a coin flip.
 	orphans *chain.OrphanPool
@@ -63,13 +67,15 @@ type Node struct {
 	seats      map[[32]byte]chain.Seat    // block id → its seat (guarded by seatMu)
 	quorums    map[[32]byte]*chain.Quorum // block id → the quorum that finalizes it (guarded by seatMu)
 	finalityMu sync.Mutex                 // one writer of the finality state file at a time
-	addrs      *p2p.AddrMan
-	peers      *p2p.Manager
-	verifier   *mh.Verifier
-	epochs     *epochCache
-	settled    settledIndex     // what the recent blocks settled (settlement.go)
-	shares     *chain.SharePool // the verified shares a block could still settle
-	sharePoW   sharePoW         // a share's PoW computed once for all its copies (sharepow.go)
+	// finalitySwept is when updateFinality last went through more than the newest heights (ns).
+	finalitySwept atomic.Int64
+	addrs         *p2p.AddrMan
+	peers         *p2p.Manager
+	verifier      *mh.Verifier
+	epochs        *epochCache
+	settled       settledIndex     // what the recent blocks settled (settlement.go)
+	shares        *chain.SharePool // the verified shares a block could still settle
+	sharePoW      sharePoW         // a share's PoW computed once for all its copies (sharepow.go)
 	// shareOrphans are shares that came before the block they build on (shareorphans.go).
 	shareOrphans shareOrphans
 	nonce        uint64
@@ -433,6 +439,7 @@ func newNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfil
 		quorums:   make(map[[32]byte]*chain.Quorum),
 	}
 	n.peers.OnBan = n.markBanListDirty
+	n.peers.Drop = n.hangUp
 	n.chain.SetVotes(n.shares.Votes)
 	// A node in memory gets a key for its lifetime; OpenNode replaces it with the one in the datadir.
 	if finality != nil {
@@ -664,6 +671,9 @@ func (n *Node) serve(conn *p2p.Conn, ticket *p2p.Ticket) {
 	defer n.peers.Remove(addr)
 	n.addConn(addr, conn, peer)
 	defer n.removeConn(addr)
+	if !n.peers.Holds(peer) {
+		return // evicted before the connection was filed, so hangUp did not find it
+	}
 	log.Printf("peer %v connected (%s, height %d)", addr.IP, remote.UserAgent, remote.StartHeight)
 
 	// Which chain we stand on goes first, before anything the peer could act on (genesis_peers.go).
@@ -794,14 +804,16 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
 			return err
 		}
+		asked := make(map[p2p.InvItem]bool, len(items))
 		for _, it := range items {
+			if asked[it] {
+				continue // a repeat in one message would be a megabyte for 32 bytes
+			}
+			asked[it] = true
 			switch it.Type {
 			case p2p.InvBlock:
-				n.mu.Lock()
 				b, err := n.store.Block(it.ID)
-				ok := err == nil
-				n.mu.Unlock()
-				if !ok {
+				if err != nil {
 					continue
 				}
 				payload, err := p2p.EncodeBlock(b)
@@ -941,7 +953,10 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
 			return err
 		}
-		n.acceptEquivocation(ev, addrOf(peer))
+		if err := n.acceptEquivocation(ev, addrOf(peer)); err != nil {
+			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			return err
+		}
 		return nil
 
 	case p2p.CmdGetAddr:
@@ -1137,7 +1152,8 @@ func (n *Node) announceRaw(cmd p2p.Command, payload []byte, except string) {
 // acceptTx verifies a transaction, files it into the mempool and offers it to the other peers.
 //
 // An invalid transaction is not a reason to ban — it may be a conflict or something we have
-// already seen. Only what cannot even be decoded is banned (the caller handles that).
+// already seen. What costs points is a signature that does not hold and what cannot even be
+// decoded (the caller handles that).
 func (n *Node) acceptTx(peer *p2p.Peer, tx *chain.Tx, from string) error {
 	_, height, _ := n.chain.Tip()
 	id := tx.TxID()
@@ -1152,6 +1168,11 @@ func (n *Node) acceptTx(peer *p2p.Peer, tx *chain.Tx, from string) error {
 					id[:6], len(parents), n.orphans.Len())
 				n.requestParents(parents, from)
 			}
+		}
+		// A signature that does not hold passed every cheap check, so it cost us the expensive
+		// one; an honest node relays only what it verified itself.
+		if errors.Is(err, chain.ErrBadTxSignature) && peer != nil {
+			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
 		}
 		return nil
 	}
@@ -1291,7 +1312,9 @@ func (n *Node) addConn(addr p2p.Address, c *p2p.Conn, peer *p2p.Peer) {
 		n.gossips = make(map[string]bool)
 		n.shareLinks = make(map[string]*shareLink)
 	}
-	n.shareLinks[addr.String()] = newShareLink(c)
+	link := newShareLink(c)
+	link.peer = peer
+	n.shareLinks[addr.String()] = link
 	if peer != nil && peer.Version != nil && peer.Version.Services&p2p.ServiceFullDag != 0 {
 		n.fullDag[addr.String()] = true
 	}
@@ -1309,6 +1332,16 @@ func (n *Node) removeConn(addr p2p.Address) {
 	delete(n.shareLinks, addr.String())
 	delete(n.peerReleases, addr.String())
 	n.mu.Unlock()
+}
+
+// hangUp closes a peer's connection; its read loop cleans up the rest.
+func (n *Node) hangUp(addr p2p.Address) {
+	n.mu.Lock()
+	c := n.conns[addr.String()]
+	n.mu.Unlock()
+	if c != nil {
+		c.Close()
+	}
 }
 
 func addrOf(p *p2p.Peer) string { return p.Addr.String() }

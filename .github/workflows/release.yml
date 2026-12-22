@@ -3,6 +3,13 @@
 # Why GitHub Actions and not our own runners: three of the four artifacts cannot be built on Linux
 # runners. Tauri links the system webview so the Windows installer needs a Windows machine, and
 # `nvcc` drives MSVC there, so the GPU plugin for Windows needs one too.
+#
+# Every action is pinned to a commit, with its version beside it: a tag can be moved to other code by
+# whoever takes over the action, and that code would build what people run. Nothing here restores a
+# cache, for the same reason — any workflow that can write the cache could plant a file in it.
+#
+# Inputs and names of refs reach the shell through `env:`, never as an expression inside a script,
+# where a tag called `v1$(…)` would be executed.
 name: release
 
 on:
@@ -27,15 +34,19 @@ jobs:
     steps:
       - id: v
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -eu
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-            echo "release=yes" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            V=$GITHUB_REF_NAME R=yes
           else
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "release=no" >> "$GITHUB_OUTPUT"
+            V=$INPUT_VERSION R=no
           fi
+          # The same check as in scripts/release.sh; everything below takes the version from here.
+          [[ $V =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "not a version: $V" >&2; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "release=$R" >> "$GITHUB_OUTPUT"
 
   # The GPU plugin for Linux. Compiling needs no card — only running does, and that happens on a
   # self-hosted runner with one. The architecture list has to match cuda-windows.yml, or a release
@@ -44,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     container: nvidia/cuda:13.4.3-devel-ubuntu24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build libpowm-cuda.so
         working-directory: machinahash-cuda
         run: |
@@ -62,7 +73,7 @@ jobs:
                    pmc_set_epoch pmc_set_job pmc_search pmc_hash pmc_config; do
             nm -D --defined-only bin/libpowm-cuda.so | grep -qw "$s" || { echo "$s is not exported"; exit 1; }
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powm-cuda-linux-x64
           path: machinahash-cuda/bin/libpowm-cuda.so
@@ -81,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     container: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build libpowm-cuda-pascal.so
         working-directory: machinahash-cuda
         run: |
@@ -100,7 +111,7 @@ jobs:
                    pmc_set_epoch pmc_set_job pmc_search pmc_hash pmc_config; do
             nm -D --defined-only bin/libpowm-cuda-pascal.so | grep -qw "$s" || { echo "$s is not exported"; exit 1; }
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powm-cuda-pascal-linux-x64
           path: machinahash-cuda/bin/libpowm-cuda-pascal.so
@@ -117,7 +128,7 @@ jobs:
   hip-plugin:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build libpowm-hip.so and powm-hip.dll
         run: |
           set -eux
@@ -127,12 +138,12 @@ jobs:
             nm -D --defined-only machinahash-cuda/bin/libpowm-hip.so | grep -qw "$s" || { echo "$s is not exported (.so)"; exit 1; }
             objdump -p machinahash-cuda/bin/powm-hip.dll | grep -qw "$s" || { echo "$s is not exported (.dll)"; exit 1; }
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powm-hip-linux-x64
           path: machinahash-cuda/bin/libpowm-hip.so
           if-no-files-found: error
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: powm-hip-windows-x64
           path: machinahash-cuda/bin/powm-hip.dll
@@ -173,23 +184,23 @@ jobs:
     runs-on: ubuntu-latest
     needs: [version, linux-plugin, windows-plugin, hip-plugin]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # release.sh reads the commit and its date for reproducible archives
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: powm-cuda-linux-x64
           path: machinahash-cuda/bin
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: powm-cuda-windows-x64
           path: machinahash-cuda/bin
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: powm-hip-linux-x64
           path: machinahash-cuda/bin
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: powm-hip-windows-x64
           path: machinahash-cuda/bin
@@ -207,13 +218,15 @@ jobs:
           test -f machinahash-cuda/bin/powm-hip.dll
 
       - name: Build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -eu
           sudo apt-get update -qq && sudo apt-get install -y -qq zip
-          scripts/release.sh "${{ needs.version.outputs.version }}" --no-sign
-          ls -R "dist/${{ needs.version.outputs.version }}"
+          scripts/release.sh "$VERSION" --no-sign
+          ls -R "dist/$VERSION"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries
           path: dist/${{ needs.version.outputs.version }}/
@@ -226,20 +239,21 @@ jobs:
     runs-on: ubuntu-latest
     needs: [version, binaries, linux-plugin, linux-plugin-pascal, hip-plugin]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
       - name: Pack powmachina-<version>.tar.gz
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -eu
           mkdir bin
           cp artifacts/binaries/linux-amd64/powmachina-miner artifacts/powm-cuda-linux-x64/libpowm-cuda.so \
              artifacts/powm-cuda-pascal-linux-x64/libpowm-cuda-pascal.so artifacts/powm-hip-linux-x64/libpowm-hip.so bin/
-          V="${{ needs.version.outputs.version }}"
           hiveos/runtime.sh runtime
-          hiveos/build.sh "${V#v}" bin runtime out
-      - uses: actions/upload-artifact@v7
+          hiveos/build.sh "${VERSION#v}" bin runtime out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hiveos
           path: out/*.tar.gz
@@ -255,8 +269,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
 
@@ -313,10 +327,10 @@ jobs:
         if: needs.version.outputs.release == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.version.outputs.version }}
         shell: bash
         run: |
           set -eu
-          V="${{ needs.version.outputs.version }}"
           # A draft prerelease: nothing is visible until the signature is on and somebody has run it.
           # The body is written as it should read once published — the draft is not public, so it
           # does not need to warn anybody, and a warning left in it went out with two releases.

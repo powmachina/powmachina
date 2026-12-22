@@ -1,0 +1,52 @@
+{{/* The bands of both lanes over time: the hashrate on the front page, the difficulty on Algorithms. */}}
+{{define "chart"}}{{$c := .}}
+{{if not $c.Empty}}
+<figure class="chart">
+  <figcaption>
+    <h2>{{$c.Title}}</h2>
+    <span class="dim">{{$c.Span}} · {{$c.Note}} · log scale, the same step for both</span>
+    <nav class="ranges" aria-label="Chart range">
+      {{range $c.Ranges}}<a href="{{.Href}}"{{if .Active}} class="on" aria-current="true"{{end}}>{{.Label}}</a>{{end}}
+    </nav>
+  </figcaption>
+  <svg viewBox="0 0 {{$c.W}} {{$c.H}}" role="img" aria-label="{{$c.Aria}}">
+    <defs>
+      <pattern id="cpu-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <line class="hatch" x1="0" y1="0" x2="0" y2="6"/>
+      </pattern>
+    </defs>
+    {{range $c.XTicks}}
+      <line class="vgrid" x1="{{.Pos}}" y1="{{$c.PadT}}" x2="{{.Pos}}" y2="{{subf $c.H $c.PadB}}"/>
+      <text class="tick" x="{{.Pos}}" y="{{subf $c.H 6.0}}" text-anchor="{{.Anchor}}">{{.Label}}</text>
+    {{end}}
+    <line class="axis" x1="{{$c.PadL}}" y1="{{subf $c.H $c.PadB}}" x2="{{subf $c.W $c.PadR}}" y2="{{subf $c.H $c.PadB}}"/>
+    <g class="bands">
+    {{range $c.Lines}}
+      <polygon class="band lane-{{.Lane}}" points="{{.Band}}"/>
+      <polyline class="edge lane-{{.Lane}}" points="{{.Edge}}"/>
+      <text class="bandlabel lane-{{.Lane}}" x="{{.LabelX}}" y="{{.LabelY}}" text-anchor="end">{{algo .Lane}} {{.Last}}</text>
+    {{end}}
+    </g>
+    {{/* The strips under the cursor: the time, both lanes and the block. The link leads to that block,
+         so the chart can be clicked — and reached with the tab key. No JavaScript, only :hover and :focus-within. */}}
+    {{range $c.Tips}}
+      <a class="hit" href="{{url "/block/"}}{{.Height}}" aria-label="Block {{.Height}} at {{.Time}}">
+        <rect class="hit-area" x="{{.X}}" y="{{$c.PadT}}" width="{{.W}}" height="{{subf (subf $c.H $c.PadB) $c.PadT}}"/>
+        <line class="guide" x1="{{.GuideX}}" y1="{{$c.PadT}}" x2="{{.GuideX}}" y2="{{subf $c.H $c.PadB}}"/>
+        <g class="tip">
+          <rect class="tip-box" x="{{.TipX}}" y="{{addf $c.PadT 10.0}}" width="228" height="86" rx="2"/>
+          <text class="tip-t" x="{{addf .TipX 12.0}}" y="{{addf $c.PadT 32.0}}">{{.Time}}</text>
+          {{if .GPU}}<text class="tip-v" x="{{addf .TipX 12.0}}" y="{{addf $c.PadT 54.0}}">MachinaHash-G {{.GPU}}</text>{{end}}
+          {{if .CPU}}<text class="tip-v dim" x="{{addf .TipX 12.0}}" y="{{addf $c.PadT 72.0}}">MachinaHash-C {{.CPU}}</text>{{end}}
+          <text class="tip-b" x="{{addf .TipX 216.0}}" y="{{addf $c.PadT 90.0}}" text-anchor="end">block {{.Height}} →</text>
+        </g>
+      </a>
+    {{end}}
+  </svg>
+  <div class="chart-legend">
+    {{range $c.Lines}}<span><i class="swatch lane-{{.Lane}}"></i>{{algo .Lane}} <b>{{.Last}}</b></span>{{end}}
+    <span class="dim">two algorithms — the numbers don't compare</span>
+  </div>
+</figure>
+{{end}}
+{{end}}

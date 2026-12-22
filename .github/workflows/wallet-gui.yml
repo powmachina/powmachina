@@ -6,6 +6,9 @@
 #
 # The platform is chosen deliberately: macOS runners are the slowest and scarcest of the three, so
 # "build everything" has to be a decision, not a default.
+#
+# The actions are pinned to commits, no cache is restored and inputs reach the shell through `env:` —
+# release.yml says why. The installers hold people's keys.
 name: wallet-gui
 
 on:
@@ -49,6 +52,8 @@ jobs:
     steps:
       - id: set
         shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
         run: |
           WIN='{"os":"windows-latest","triple":"x86_64-pc-windows-msvc","label":"windows-x64"}'
           LIN='{"os":"ubuntu-22.04","triple":"x86_64-unknown-linux-gnu","label":"linux-x64"}'
@@ -57,7 +62,7 @@ jobs:
           # push has no inputs at all, and that — not github.event_name — is what separates them.
           # A called workflow inherits the caller's event, so testing for `push` here silently
           # overrode what release.yml asked for and built macOS on every release.
-          case "${{ inputs.platforms || 'all' }}" in
+          case "$PLATFORMS" in
             windows)        M="[$WIN]";;
             "windows+linux") M="[$WIN,$LIN]";;
             # Intel macOS is absent on purpose: the `macos-13` hosted runner was retired, so a job
@@ -73,23 +78,25 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.select.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      # The version these installers belong to: the caller's, or the tag of a GUI-only release. Not
+      # called VERSION, which the AppImage tools would read too.
+      POWM_VERSION: ${{ inputs.version || (startsWith(github.ref_name, 'wallet-v') && github.ref_name || '') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The same Go as scripts/release.sh (its pinned golang digest): the node and wallet-rpc
           # sidecars in the installer then come from the same toolchain as the standalone binaries.
-          go-version: "1.27.3"
-          cache-dependency-path: go.sum
+          go-version: "1.27.5"
+          cache: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.triple }}
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: gui/src-tauri
 
       # On Linux Tauri links webkit2gtk; on Windows and macOS the webview is in the system.
       - name: Linux dependencies
@@ -120,8 +127,13 @@ jobs:
           set -eux
           mkdir -p gui/src-tauri/binaries
           EXT=""
-          LD="-s -w"
-          if [[ "${{ matrix.triple }}" == *windows* ]]; then
+          V="${POWM_VERSION#wallet-}"
+          V="${V:-dev}"
+          [[ $V =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "not a version: $V" >&2; exit 1; }
+          # The flags of scripts/release-build.sh. Without main.version the node in the wallet says
+          # "dev" and never tells anybody that an update is out.
+          LD="-s -w -buildid= -X main.version=$V"
+          if [[ "$TRIPLE" == *windows* ]]; then
             EXT=".exe"
             # -extldflags=-static is MANDATORY on Windows: without it the .exe depends on
             # libgcc_s_seh-1.dll and libstdc++-6.dll, which a clean Windows does not have and which
@@ -129,14 +141,12 @@ jobs:
             # backend.
             LD="$LD -extldflags=-static"
             # A version block and a manifest, as on the release binaries (scripts/winres.sh): a bare
-            # Go .exe is what antivirus heuristics distrust. A called workflow sees the caller's tag.
-            V=dev
-            [ "${{ github.ref_type }}" = tag ] && V="${GITHUB_REF_NAME#wallet-}"
+            # Go .exe is what antivirus heuristics distrust.
             scripts/winres.sh "$V" powmachina-wallet-rpc powmachinad
           fi
           for cmd in powmachina-wallet-rpc powmachinad; do
-            CGO_ENABLED=1 go build -trimpath -ldflags="$LD" \
-              -o "gui/src-tauri/binaries/$cmd-${{ matrix.triple }}$EXT" "./cmd/$cmd"
+            CGO_ENABLED=1 GOFLAGS=-mod=readonly go build -trimpath -buildvcs=false -ldflags="$LD" \
+              -o "gui/src-tauri/binaries/$cmd-$TRIPLE$EXT" "./cmd/$cmd"
           done
           ls -la gui/src-tauri/binaries/
 
@@ -144,7 +154,8 @@ jobs:
       # An installer whose wallet stops listing payments after twenty of them is not worth building.
       - name: Shell tests
         working-directory: gui/src-tauri
-        run: cargo test --target ${{ matrix.triple }}
+        shell: bash
+        run: cargo test --locked --target "$TRIPLE"
 
       # One release, one number. Without this the installer carries whatever is committed in
       # tauri.conf.json, and a wallet could call itself one version inside a release of another. Tauri
@@ -157,8 +168,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          V="${{ inputs.version || (startsWith(github.ref_name, 'wallet-v') && github.ref_name || '') }}"
-          V="${V#wallet-}"
+          V="${POWM_VERSION#wallet-}"
           V="${V#v}"
           if [ -z "$V" ]; then
             echo "no version given — keeping the one in tauri.conf.json"
@@ -172,12 +182,22 @@ jobs:
             console.log("version:", d.version);
           ' "$V"
 
-      - uses: tauri-apps/tauri-action@v1
+      # The CLI by exact version. Left to itself the action installs whatever `@tauri-apps/cli@v2` is
+      # that day; with `tauriScript` set it takes the one installed here.
+      - name: Tauri CLI
+        shell: bash
+        run: |
+          npm install -g --ignore-scripts @tauri-apps/cli@2.13.1
+          tauri --version
+
+      - uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         with:
           projectPath: gui
-          args: --target ${{ matrix.triple }}
+          tauriScript: tauri
+          # What follows `--` goes to cargo: build what Cargo.lock says or nothing.
+          args: --target ${{ matrix.triple }} -- --locked
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wallet-${{ matrix.label }}
           # The installers and the bare binary — the one without an install is handy for a quick try.

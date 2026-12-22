@@ -10,7 +10,8 @@ import (
 // The naive 2^256/target does not work: the lanes' difficulties are not on the same scale and an
 // attacker would pick the one where work is "bought" cheapest. So work is normalized so that a
 // block from every lane weighs the same — by the geometric mean of the average works (the DigiByte
-// MultiShield model), recomputed once per epoch.
+// MultiShield model), over a rolling window of the last 1,440 blocks of the chain (work_window.go),
+// moved by one block with every block.
 //
 // There are two lanes, so the geometric mean is an integer **square** root.
 //
@@ -32,7 +33,7 @@ func GeoMean2(a, b *big.Int) *big.Int {
 //	W = (2^256 / target) × geomean(avg_C, avg_G) / avg_lane
 //
 // laneAvg is the average work of this lane's blocks over the last window, geo is the geometric
-// mean of both lanes' averages. Both are recomputed once per epoch and derivable from the chain.
+// mean of both lanes' averages. Both move with every block and are derivable from the chain.
 func NormalizedWork(bits uint32, laneAvg, geo *big.Int) (*big.Int, error) {
 	if laneAvg == nil || laneAvg.Sign() == 0 {
 		return nil, ErrNoAverage

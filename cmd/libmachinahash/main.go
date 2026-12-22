@@ -77,8 +77,8 @@ func mh_abi() C.int { return 1 }
 //export mh_header_bytes
 func mh_header_bytes() C.int { return C.int(mh.HeaderBytes) }
 
-// mh_last_error returns the last error as a NUL-terminated string. The caller must not free it; it
-// stays valid until the next failing call on any thread.
+// mh_last_error returns the last error as a NUL-terminated string, or NULL when there was none. Every
+// call returns a copy of its own, which the caller releases with mh_free.
 //
 //export mh_last_error
 func mh_last_error() *C.char {

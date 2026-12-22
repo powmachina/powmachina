@@ -25,6 +25,7 @@ type HashratePoint struct {
 	T  int64  `json:"t"`
 	HS string `json:"hs"`
 	H  uint64 `json:"h"` // the block the window ends at — the chart links to it
+	D  string `json:"d"` // that block's difficulty; empty from a node that does not send it yet
 }
 
 // HashrateLane is one lane's series.
@@ -112,16 +113,17 @@ type ChartTick struct {
 
 // Chart is the finished chart for the template. An empty Chart (Empty) is not drawn by the template.
 type Chart struct {
-	W, H         float64
-	PadL, PadR   float64
-	PadT, PadB   float64
-	Lines        []ChartLine
-	Tips         []ChartTip
-	XTicks       []ChartTick
-	WindowBlocks int
-	Span         string // "last 6 hours"
-	Ranges       []ChartRange
-	Empty        bool
+	Title, Note, Aria string // the heading, what stands after the span, and the image's label
+	W, H              float64
+	PadL, PadR        float64
+	PadT, PadB        float64
+	Lines             []ChartLine
+	Tips              []ChartTip
+	XTicks            []ChartTick
+	WindowBlocks      int
+	Span              string // "last 6 hours"
+	Ranges            []ChartRange
+	Empty             bool
 }
 
 // The chart's dimensions per design 5 ("the chain ribbon"): wide and flat, the drawing area reaches
@@ -153,8 +155,35 @@ const (
 	tipH = 86.0
 )
 
-// BuildChart turns the node's answer into a finished chart for the chosen time range.
+// BuildChart turns the node's answer into the hashrate chart for the chosen time range.
 func BuildChart(s HashrateSeries, rng ChartRange) Chart {
+	c := buildBands(s, rng, FormatHashrate)
+	c.Title, c.Aria = "Network hashrate", "Hashrate of both algorithms over time"
+	c.Note = fmt.Sprintf("%d-block window", s.WindowBlocks)
+	return c
+}
+
+// BuildDifficultyChart draws the same answer's difficulties: of each point, the block it ends at.
+// It is empty when the node does not send them yet.
+func BuildDifficultyChart(s HashrateSeries, rng ChartRange) Chart {
+	d := HashrateSeries{WindowBlocks: s.WindowBlocks}
+	for _, l := range s.Lanes {
+		out := HashrateLane{Lane: l.Lane}
+		for _, p := range l.Points {
+			if p.D != "" {
+				out.Points = append(out.Points, HashratePoint{T: p.T, HS: p.D, H: p.H})
+			}
+		}
+		d.Lanes = append(d.Lanes, out)
+	}
+	c := buildBands(d, rng, FormatDifficulty)
+	c.Title, c.Aria = "Difficulty", "Difficulty of both algorithms over time"
+	c.Note = "average hashes a block takes"
+	return c
+}
+
+// buildBands draws one series as a band per lane; format writes its values.
+func buildBands(s HashrateSeries, rng ChartRange, format func(string) string) Chart {
 	c := Chart{W: chartW, H: chartH, PadL: chartPadL, PadR: chartPadR, PadT: chartPadT,
 		PadB: chartPadB, WindowBlocks: s.WindowBlocks, Empty: true, Ranges: rangeLinks(rng)}
 	s = trimToRange(s, rng.Span)
@@ -263,14 +292,14 @@ func BuildChart(s HashrateSeries, rng ChartRange) Chart {
 		mid := (top[bandSamples-1][1] + bot[bandSamples-1][1]) / 2
 		c.Lines = append(c.Lines, ChartLine{
 			Lane: b.name, Band: closedBand(top, bot), Edge: points(top),
-			Last: FormatHashrate(bigString(b.last)),
+			Last: format(bigString(b.last)),
 			// the label sits in the band near the right edge; the band is at least bandMin tall, so it fits
 			LabelX: chartW - chartPadR - 8, LabelY: mid + 4,
 		})
 	}
 
 	// The strips for the mouse: the time, both lanes and the block that can be clicked.
-	c.Tips = buildTips(lanes, minT, maxT, x)
+	c.Tips = buildTips(lanes, minT, maxT, x, format)
 
 	// The x axis: the start, the middle and the end — more labels would overlap on a phone. The format
 	// depends on the range: with a short one three identical "05:18" would say nothing, with a long one
@@ -350,7 +379,7 @@ type lanePoint struct {
 
 // buildTips splits the area into vertical strips and finds the **actual measured points** for each one
 // (no interpolation — the label should hold a value that really occurred, not a computed one).
-func buildTips(lanes map[string][]lanePoint, minT, maxT int64, x func(int64) float64) []ChartTip {
+func buildTips(lanes map[string][]lanePoint, minT, maxT int64, x func(int64) float64, format func(string) string) []ChartTip {
 	span := maxT - minT
 	if span <= 0 {
 		return nil
@@ -382,11 +411,11 @@ func buildTips(lanes map[string][]lanePoint, minT, maxT int64, x func(int64) flo
 		tip := ChartTip{X: chartPadL + float64(i)*w, W: w, GuideX: x(t),
 			Time: time.Unix(t, 0).UTC().Format("15:04:05")}
 		if v, h, ok := nearest(lanes["G"], t); ok {
-			tip.GPU = FormatHashrate(bigString(v))
+			tip.GPU = format(bigString(v))
 			tip.Height = max(tip.Height, h)
 		}
 		if v, h, ok := nearest(lanes["C"], t); ok {
-			tip.CPU = FormatHashrate(bigString(v))
+			tip.CPU = format(bigString(v))
 			tip.Height = max(tip.Height, h)
 		}
 		if tip.GPU == "" && tip.CPU == "" {

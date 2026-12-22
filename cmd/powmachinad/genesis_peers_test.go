@@ -91,23 +91,35 @@ func TestPeerOnAnotherGenesisIsDropped(t *testing.T) {
 	defer b.Close()
 	b.SetRelease("v0.2.15")
 
-	if err := b.connectOutbound(addrA, p2p.PeerOutboundFull); err != nil {
-		t.Fatal(err)
-	}
 	conns := func(n *Node) int {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		return len(n.conns)
 	}
-	waitFor(t, 5*time.Second, func() bool { return conns(a) == 0 && conns(b) == 0 },
-		"nodes on different genesis blocks stayed connected")
-
-	a.genesisWatch.mu.Lock()
-	r, ok := a.genesisWatch.byGroup[string(p2p.Netgroup(addrA.IP, nil))]
-	a.genesisWatch.mu.Unlock()
-	if !ok || r.id != other.ID() || r.release != "v0.2.15" {
-		t.Fatalf("the listening node did not record the report: %+v %v", r, ok)
+	recorded := func() bool {
+		a.genesisWatch.mu.Lock()
+		defer a.genesisWatch.mu.Unlock()
+		r, ok := a.genesisWatch.byGroup[string(p2p.Netgroup(addrA.IP, nil))]
+		return ok && r.id == other.ID() && r.release == "v0.2.15"
 	}
+	// Whoever hangs up first may do it with the other's messages unread; TCP then resets the
+	// connection, and the report on its way can be lost with it. A node hears it at the next
+	// connection, so this one dials again too.
+	for try := 0; try < 5 && !recorded(); try++ {
+		if err := b.connectOutbound(addrA, p2p.PeerOutboundFull); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 5*time.Second, func() bool { return conns(b) == 0 },
+			"the node that dialled kept a peer on another genesis")
+		for end := time.Now().Add(time.Second); !recorded() && time.Now().Before(end); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !recorded() {
+		t.Fatal("the listening node did not record the report")
+	}
+	waitFor(t, 5*time.Second, func() bool { return conns(a) == 0 },
+		"the listening node kept a peer on another genesis")
 
 	// Nodes on the same genesis stay connected.
 	c := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)

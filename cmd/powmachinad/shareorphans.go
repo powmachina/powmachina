@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -21,6 +22,9 @@ const (
 	maxOrphanSharesPeer = 512
 	orphanShareTTL      = time.Minute
 )
+
+// maxBadOrphans is how many bad shares of one peer are looked at before the rest are dropped.
+const maxBadOrphans = 4
 
 type orphanShare struct {
 	s            *chain.Share
@@ -109,7 +113,21 @@ func (o *shareOrphans) len() int {
 // retryOrphanShares takes the shares that waited for a block. Not under applyMu: taking a share can
 // switch to a sibling, which applies blocks.
 func (n *Node) retryOrphanShares(parent [32]byte) {
+	bad := map[string]int{}
 	for _, e := range n.shareOrphans.take(parent, time.Now()) {
-		_ = n.acceptShare(e.s, e.from, e.origin)
+		if e.from != "" && bad[e.from] >= maxBadOrphans {
+			continue
+		}
+		if err := n.acceptShare(e.s, e.from, e.origin); errors.Is(err, errBadShare) {
+			// Nothing could be checked when it came in, so its sender pays now, and the rest of
+			// what it sent is not worth a hash each.
+			n.mu.Lock()
+			l := n.shareLinks[e.from]
+			n.mu.Unlock()
+			if l != nil && l.peer != nil {
+				n.chargeBadShare(l.peer, err)
+			}
+			bad[e.from]++
+		}
 	}
 }

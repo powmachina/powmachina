@@ -39,6 +39,8 @@ type Config struct {
 	// RatesNode answers getsharerates for the Rigs page — a node with the full DAG, which holds the
 	// network's shares. Nil = ask the main node.
 	RatesNode *Client
+	// Pools are the names of mining pools by payout address (pools.go).
+	Pools map[string]Pool
 	// PublicURL is the site's origin ("https://powmachina.com") for the absolute links of the link
 	// preview (og:url, og:image). It is configured, not taken from the request's Host header, which
 	// the visitor controls.
@@ -77,8 +79,13 @@ type Server struct {
 	// would fall apart. A new address = a new file; purging the cache stops being part of a deployment.
 	css     []byte
 	cssPath string
-	// live is the shared answer of the live API (live.go).
-	live liveCache
+	// live and liveMiners are the shared answers of the live API (live.go); livePaid is whom each
+	// block credited, by block id, and belongs to the build of live.
+	live       shared[liveAnswer]
+	liveMiners shared[[]byte]
+	livePaid   map[string]ShareTally
+	// rich is the rich list as every visitor gets it.
+	rich shared[RichList]
 }
 
 func NewServer(cli *Client, cfg Config) (*Server, error) {
@@ -107,6 +114,8 @@ func (s *Server) funcs() template.FuncMap {
 		"cogsShort": FormatCogsShort,
 		"hashrate":  FormatHashrate,
 		"hashf":     formatHashrateFloat,
+		"diff":      FormatDifficulty,
+		"pool":      s.pool,
 		"algo":      AlgoName,
 		// addf/subf: the template draws an SVG chart and shifts coordinates by a few pixels
 		"addf":      func(a, b float64) float64 { return a + b },
@@ -317,6 +326,14 @@ type homeData struct {
 	Chart    Chart
 }
 
+// series is the hashrate and the difficulty of both lanes over the chosen range.
+func (s *Server) series(ctx context.Context, rng ChartRange) (HashrateSeries, error) {
+	var out HashrateSeries
+	err := s.cli.Call(ctx, "gethashrate",
+		map[string]any{"blocks": rng.Blocks, "window": rng.Window, "points": rng.Points}, &out)
+	return out, err
+}
+
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
@@ -333,13 +350,9 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	_ = s.cli.Call(ctx, "getlanestats", nil, &d.Lanes)
 	_ = s.cli.Call(ctx, "getfinality", nil, &d.Finality)
 	rng := RangeByKey(r.URL.Query().Get("range"))
-	var series HashrateSeries
-	if err := s.cli.Call(ctx, "gethashrate",
-		map[string]any{"blocks": rng.Blocks, "window": rng.Window, "points": rng.Points},
-		&series); err == nil {
+	d.Chart = Chart{Empty: true}
+	if series, err := s.series(ctx, rng); err == nil {
 		d.Chart = BuildChart(series, rng)
-	} else {
-		d.Chart = Chart{Empty: true}
 	}
 
 	s.render(w, r, "home.html", "Network overview", "overview", d)
@@ -392,6 +405,8 @@ func (s *Server) handleBlocks(w http.ResponseWriter, r *http.Request) {
 
 type blockData struct {
 	Block Block
+	// Credited is everybody the block credited, the miner who found it included.
+	Credited ShareTally
 	// Pending: the node has the block's header but no body — a body still on its way, or the
 	// genesis, which has none by design (chain/genesis.go). The page shows what the header knows.
 	Pending bool
@@ -449,7 +464,7 @@ func (s *Server) handleBlock(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	d := blockData{Block: b, Prev: -1, Next: -1}
+	d := blockData{Block: b, Credited: credited(b), Prev: -1, Next: -1}
 	// The transactions are loaded one by one, and each one is a call to the node. A full block has
 	// hundreds of them, so the page shows one stretch of the block and links to the rest: what one
 	// request can make the node do is bounded by the page, not by the block.
@@ -631,7 +646,11 @@ func (s *Server) handleAddress(w http.ResponseWriter, r *http.Request) {
 	d := addressData{Addr: a, Older: -1, PerPage: s.cfg.TxsPerPage, Credit: s.creditOf(ctx, addr)}
 	// Paging goes by height, not by offset: with a new block an offset would shift the rows and one
 	// would be lost.
-	if n := len(a.Txs); n >= s.cfg.TxsPerPage && n > 0 {
+	if a.NextBefore != nil {
+		if *a.NextBefore > 0 {
+			d.Older = int64(*a.NextBefore)
+		}
+	} else if n := len(a.Txs); n >= s.cfg.TxsPerPage && n > 0 {
 		if h := a.Txs[n-1].Height; h > 0 {
 			d.Older = int64(h)
 		}
@@ -639,29 +658,60 @@ func (s *Server) handleAddress(w http.ResponseWriter, r *http.Request) {
 	s.render(w, r, "address.html", "Address", "richlist", d)
 }
 
+// lanesData is the Algorithms page.
+type lanesData struct {
+	LaneStats
+	Chart Chart
+}
+
 func (s *Server) handleLanes(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
 
-	var st LaneStats
-	if err := s.cli.Call(ctx, "getlanestats", nil, &st); err != nil {
+	d := lanesData{Chart: Chart{Empty: true}}
+	if err := s.cli.Call(ctx, "getlanestats", nil, &d.LaneStats); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.render(w, r, "lanes.html", "Algorithms", "algorithms", st)
+	// The chart is an extra: without it the page renders as before.
+	rng := RangeByKey(r.URL.Query().Get("range"))
+	if series, err := s.series(ctx, rng); err == nil {
+		d.Chart = BuildDifficultyChart(series, rng)
+	}
+	s.render(w, r, "lanes.html", "Algorithms", "algorithms", d)
 }
 
 func (s *Server) handleRichList(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
 
-	var rl RichList
-	if err := s.cli.Call(ctx, "getrichlist", map[string]any{"limit": richListRows}, &rl); err != nil {
+	rl, err := s.rich.get(ctx, richListTTL, s.cfg.Timeout, s.buildRichList)
+	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.addCredits(ctx, &rl)
 	s.render(w, r, "richlist.html", "Rich list", "richlist", rl)
+}
+
+// richListTTL: the list costs the node a walk through every coin there is and up to a hundred more
+// calls, and nobody watches it by the second.
+const richListTTL = time.Minute
+
+// buildRichList puts the rich list together. Nothing changes the list after that: the visitors share it.
+func (s *Server) buildRichList(ctx context.Context) (RichList, error) {
+	var rl RichList
+	if err := s.cli.Call(ctx, "getrichlist", map[string]any{"limit": richListRows}, &rl); err != nil {
+		return rl, err
+	}
+	if err := s.addCredits(ctx, &rl); err != nil {
+		return rl, err
+	}
+	for i := range rl.Addresses {
+		if p := s.pool(rl.Addresses[i].Address); p != nil {
+			rl.Addresses[i].Label = p.Name
+		}
+	}
+	return rl, nil
 }
 
 // richListRows is the length of the rich list.
@@ -674,11 +724,18 @@ const richListRows = 100
 // earnings were all still credit, off the list. So the list is the coins' top and every address
 // with a credit, ranked by coins and credit together; when the node says how much was mined in
 // all, the share is taken of that.
-func (s *Server) addCredits(ctx context.Context, rl *RichList) {
+//
+// A node that answers with an error — an old one that does not know the call — leaves the list as
+// it is. One that does not answer is an error: a list without the credits, or with balances of
+// zero, must not be what everybody sees for the next minute.
+func (s *Server) addCredits(ctx context.Context, rl *RichList) error {
+	var rpcErr *Err
 	var cr Credits
-	if err := s.cli.Call(ctx, "getcredits", map[string]any{"limit": 10000}, &cr); err != nil {
+	if err := s.cli.Call(ctx, "getcredits", map[string]any{"limit": 10000}, &cr); errors.As(err, &rpcErr) {
 		log.Printf("richlist: getcredits: %v", err)
-		return
+		return nil
+	} else if err != nil {
+		return err
 	}
 	limit := richListRows
 	byAddr := make(map[string]*RichEntry, len(rl.Addresses)+len(cr.Credits))
@@ -741,11 +798,10 @@ func (s *Server) addCredits(ctx context.Context, rl *RichList) {
 		}
 		looked[e] = true
 		var a Address
-		if err := s.cli.Call(ctx, "getaddress", map[string]any{"address": e.Address, "limit": 1}, &a); err == nil {
-			e.BalanceCogs = a.BalanceCogs
-		} else {
-			e.BalanceCogs = 0
+		if err := s.cli.Call(ctx, "getaddress", map[string]any{"address": e.Address, "limit": 1}, &a); err != nil && !errors.As(err, &rpcErr) {
+			return err
 		}
+		e.BalanceCogs = a.BalanceCogs // 0 when the node does not know the address
 	}
 	for _, e := range unknown {
 		if !looked[e] {
@@ -767,6 +823,7 @@ func (s *Server) addCredits(ctx context.Context, rl *RichList) {
 		out = append(out, *e)
 	}
 	rl.Addresses = out
+	return nil
 }
 
 // handleSearch decides from the shape of the input where it belongs and redirects. It renders nothing —

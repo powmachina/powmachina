@@ -58,6 +58,7 @@ func main() {
 	anchors := flag.String("anchors", "", "file with anchor peers (restored after a restart)")
 	addnode := flag.String("addnode", "", "peer addresses, comma separated (host:port)")
 	allowPrivate := flag.Bool("allow-private", false, "allow connecting to private networks (10/8, 192.168/16, …) — for a closed deployment of your own; on the public network this looks like scanning and providers lock servers for it")
+	snapshotDir := flag.String("snapshot-dir", "", "directory the RPC method savesnapshot writes a copy of the running chain into; on the datadir's filesystem it is quick and takes little space; empty = the method is off")
 	datadir := flag.String("datadir", "", "directory with the chain; empty = memory only (resync after a restart)")
 	blockSrc := flag.String("blocksource", "", "HTTP mirrors of block bodies, comma separated — a sync accelerator, not an authority (bodies are verified anyway)")
 	serveBlocks := flag.String("serve-blocks", "", "address to mirror block bodies on over HTTP (opt-in)")
@@ -152,7 +153,7 @@ func main() {
 		params.NoRetarget = true
 		log.Printf("regtest: difficulty pinned to the floor (-fixed-difficulty)")
 	}
-	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom)
+	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom, *snapshotDir)
 }
 
 // networkFlags picks the network: mainnet without a flag, -testnet or -regtest otherwise.
@@ -170,7 +171,7 @@ func networkFlags(testnet, regtest bool) (chain.NetParams, error) {
 
 func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAddr, stratumPay, mineAddr, anchorsPath, addnode, datadir,
 	blockSrc, serveBlocks, metricsAddr, nodeName, banList string, dag dagMode, serveBudgetMiB int64, mine int,
-	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix) {
+	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix, snapshotDir string) {
 	genesis := chain.Genesis(params)
 	if genesis == nil {
 		log.Fatalf("network %s has no genesis", params.Name)
@@ -213,6 +214,7 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 	}
 
 	node.SetBanListPath(banList)
+	node.snapshots.dir = snapshotDir
 	node.SetDagMode(dag)
 	if geoipPath != "" {
 		db, err := geoip.Load(geoipPath)

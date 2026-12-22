@@ -7,7 +7,7 @@
 // built separately (nvcc drives MSVC there, see BUILDING.md) and sits next to the miner.
 //
 // This is the Windows version (LoadLibrary). It is the POSIX file with dlopen/dlsym swapped for
-// LoadLibraryA/GetProcAddress; everything else is kept identical so the two stay comparable line by line.
+// LoadLibraryEx/GetProcAddress; everything else is kept identical so the two stay comparable line by line.
 package gpu
 
 /*
@@ -32,10 +32,18 @@ typedef struct {
 	f_epoch epoch; f_job job; f_search search; f_hash hash; f_config config;
 } pmc_t;
 
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+
+// The path is absolute (fullPath). The flags are for what the plugin itself links to: its own directory,
+// the miner's and System32 (where the drivers put theirs), not the current directory and not PATH.
 // There is no dlerror() here: a failed LoadLibrary reports GetLastError() through *code.
-static const char* pmc_load(pmc_t *p, const char *path, unsigned long *code) {
+static const char* pmc_load(pmc_t *p, const wchar_t *path, unsigned long *code) {
 	*code = 0;
-	p->h = (void*)LoadLibraryA(path);
+	p->h = (void*)LoadLibraryExW(path, NULL,
+		LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 	if (!p->h) { *code = GetLastError(); return "LoadLibrary failed"; }
 	#define SYM(field, name) p->field = (void*)GetProcAddress((HMODULE)p->h, name); if (!p->field) return "missing symbol " name;
 	SYM(abi, "pmc_abi") SYM(count, "pmc_device_count") SYM(info, "pmc_device_info")
@@ -62,6 +70,8 @@ import (
 	"os"
 	"path/filepath"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // ABI is the version of the plugin interface the miner can speak.
@@ -77,23 +87,44 @@ type Plugin struct {
 	Path string
 }
 
-// candidates are the paths to try for one plugin name: next to the miner binary, then the bare name, so that the
-// normal DLL search path applies. The current working directory is deliberately not a candidate.
+// candidates are the paths to try for one plugin name: next to the miner binary and nowhere else. The bare
+// name would make Windows look in the current directory and in PATH too, where anybody's file may be.
 func candidates(name string) []string {
-	var out []string
-	if exe, err := os.Executable(); err == nil {
-		out = append(out, filepath.Join(filepath.Dir(exe), name))
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
 	}
-	return append(out, name)
+	return []string{filepath.Join(filepath.Dir(exe), name)}
+}
+
+// fullPath makes the path of a plugin absolute. A name alone (--cuda-lib powm-hip.dll) is the file next to
+// the miner when there is one, and otherwise, like any relative path, starts at the current directory:
+// whoever typed it asked for that file.
+func fullPath(c string) (string, error) {
+	if filepath.Base(c) == c {
+		for _, p := range candidates(c) {
+			if _, err := os.Stat(p); err == nil {
+				return p, nil
+			}
+		}
+	}
+	return filepath.Abs(c)
 }
 
 // loadOne loads the plugin from exactly this path.
 func loadOne(c string) (*Plugin, error) {
+	c, err := fullPath(c)
+	if err != nil {
+		return nil, err
+	}
+	// UTF-16, so that a folder with letters outside the system's code page works too.
+	cs, err := windows.UTF16PtrFromString(c)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", c, err)
+	}
 	pl := &Plugin{Path: c}
-	cs := C.CString(c)
 	var code C.ulong
-	msg := C.pmc_load(&pl.p, cs, &code)
-	C.free(unsafe.Pointer(cs))
+	msg := C.pmc_load(&pl.p, (*C.wchar_t)(unsafe.Pointer(cs)), &code)
 	if msg != nil {
 		if code != 0 {
 			return nil, fmt.Errorf("%s: %s, error %d", c, C.GoString(msg), uint32(code))

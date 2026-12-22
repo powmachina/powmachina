@@ -42,7 +42,7 @@ fi
 
 # A checkpoint closer to the tip than the reorg limit could name a block that nodes may still
 # legitimately reorganize away, and then old binaries and new ones would part for good.
-REORG_LIMIT=500
+REORG_LIMIT=2000 # chain.ReorgLimit (internal/chain/params.go)
 if [ "$HEIGHT" -gt $((TIP - REORG_LIMIT)) ]; then
   if [ "$TIP" -le "$REORG_LIMIT" ]; then
     echo "the chain is at $TIP — too short for a checkpoint $REORG_LIMIT below the tip" >&2

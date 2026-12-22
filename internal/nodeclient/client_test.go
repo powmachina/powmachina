@@ -184,3 +184,17 @@ func TestTemplateFallsBackForANodeWithoutBelowTip(t *testing.T) {
 		t.Fatalf("a refusal: %v", err)
 	}
 }
+
+// The wallet forgets no payment while the node says it is not synced. A node that does not say counts
+// as synced, as before.
+func TestSyncedComesFromTheNode(t *testing.T) {
+	for _, c := range []struct {
+		info map[string]any
+		want bool
+	}{{map[string]any{"synced": true}, true}, {map[string]any{"synced": false}, false}, {map[string]any{}, true}} {
+		srv := fakeNode(t, func(string) (any, string, bool) { return c.info, "", false })
+		if got, err := nodeclient.New(srv.URL, "").Synced(); err != nil || got != c.want {
+			t.Errorf("%v: synced %v, %v", c.info, got, err)
+		}
+	}
+}

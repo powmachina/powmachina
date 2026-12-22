@@ -13,14 +13,17 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$ROOT/bin}
-BUILDER=golang@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5
+# The builder of scripts/release.sh (golang:1.27.5-bookworm).
+BUILDER=golang@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
 
 mkdir -p "$OUT"
 if [ "${1:-}" = "--docker" ]; then
 	# The same pinned image as the release, so the pool's library can be rebuilt from a commit.
-	docker run --rm -v "$ROOT":/src:ro -v "$OUT":/out -v powm-release-mod:/go/pkg/mod -w /src \
+	# The image has the C++ compiler; only the modules need the network.
+	docker run --rm -v "$ROOT":/src:ro -v powm-release-mod:/go/pkg/mod -w /src \
+		"$BUILDER" sh -euc 'go mod download; go mod verify'
+	docker run --rm --network=none -v "$ROOT":/src:ro -v "$OUT":/out -v powm-release-mod:/go/pkg/mod:ro -w /src \
 		"$BUILDER" sh -euc '
-			apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential >/dev/null
 			CGO_ENABLED=1 go build -trimpath -buildvcs=false -buildmode=c-shared \
 				-ldflags="-s -w -buildid=" -o /out/libmachinahash.so ./cmd/libmachinahash
 		'

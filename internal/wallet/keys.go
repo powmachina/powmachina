@@ -29,10 +29,15 @@ const (
 // How many addresses ahead the wallet watches. On a restore from the words it finds the coins even on
 // addresses that were handed out but have received nothing yet — as long as the gap is smaller than the
 // lookahead. An exchange hands out addresses in bulk and not every one gets a deposit, which is why the
-// receiving lookahead is generous.
+// receiving lookahead is generous. The change one is as wide: up to v1.0.4 every refused payment used up
+// a change address, so an existing wallet may have a gap of any size there.
+//
+// A wallet with a wider gap still is found with SetLookahead.
 const (
 	receiveLookahead = 1000
-	changeLookahead  = 100
+	changeLookahead  = 1000
+	// MaxLookahead is the most SetLookahead takes. Every key costs time when the wallet is opened.
+	MaxLookahead = 100_000
 )
 
 // keyRef says where a key comes from.

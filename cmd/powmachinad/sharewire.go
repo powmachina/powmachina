@@ -27,6 +27,7 @@ const (
 // shareLink is the share state of one connection.
 type shareLink struct {
 	conn *p2p.Conn
+	peer *p2p.Peer
 	// dec is used by the connection's read loop alone.
 	dec *p2p.ShareDecoder
 
@@ -73,7 +74,11 @@ func (l *shareLink) flush() {
 	}
 	l.mu.Unlock()
 	if len(payload) > 0 {
-		_ = l.conn.Send(&p2p.Message{Command: p2p.CmdShares, Payload: payload})
+		// The next batch builds on this one's dictionaries, and a failed write may have gone out in
+		// part: nothing more can be said on this connection.
+		if err := l.conn.Send(&p2p.Message{Command: p2p.CmdShares, Payload: payload}); err != nil {
+			l.conn.Close()
+		}
 	}
 }
 
@@ -109,9 +114,18 @@ func (n *Node) receiveShares(peer *p2p.Peer, payload []byte) error {
 	}
 	for _, s := range shares {
 		if err := n.acceptShare(s, from, from); errors.Is(err, errBadShare) {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.chargeBadShare(peer, err)
 			return nil
 		}
 	}
 	return nil
+}
+
+// chargeBadShare scores a peer for a share that is wrong on any branch.
+func (n *Node) chargeBadShare(peer *p2p.Peer, err error) {
+	points := p2p.MisbehaviorBadMessage
+	if errors.Is(err, chain.ErrSharePoW) {
+		points = p2p.MisbehaviorBadShare
+	}
+	n.peers.Misbehaving(peer, points)
 }

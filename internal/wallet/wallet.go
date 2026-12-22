@@ -17,7 +17,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"powmachina/internal/address"
@@ -27,7 +29,14 @@ import (
 
 // payloadVersion is the version of the content (inside the encryption). It is raised when the structure
 // changes; older content is converted on load.
-const payloadVersion = 1
+//
+// Version 2 adds the BIP39 passphrase. A wallet without one is still written as version 1, so the file
+// stays readable by older software; a wallet with one is version 2, so older software refuses it
+// instead of ignoring the passphrase and showing different (empty) addresses.
+const (
+	payloadVersion           = 1
+	payloadVersionPassphrase = 2
+)
 
 var (
 	ErrExists       = errors.New("wallet: file already exists — refusing to overwrite it")
@@ -36,6 +45,9 @@ var (
 	ErrBadAddress   = errors.New("wallet: invalid address")
 	ErrNoFunds      = errors.New("wallet: insufficient funds")
 	ErrAmountTooLow = errors.New("wallet: amount is below the dust limit")
+
+	ErrPassphraseChars = errors.New("wallet: the passphrase may contain only printable ASCII characters (letters a–z, A–Z, digits, punctuation, spaces)")
+	ErrPassphraseSpace = errors.New("wallet: the passphrase must not begin or end with a space")
 )
 
 // Coin is a wallet's coin.
@@ -66,6 +78,7 @@ type Output struct {
 type Tx struct {
 	ID       [32]byte
 	Height   uint64 // 0 = unconfirmed (one we sent)
+	WasAt    uint64 // the block an unconfirmed one was in before the wallet went back; 0 = never in one
 	BlockID  [32]byte
 	Time     int64
 	Received int64 // the sum of our outputs
@@ -106,10 +119,12 @@ type Wallet struct {
 	closed bool
 
 	entropy    []byte
+	passphrase string // the BIP39 passphrase ("" = none); part of the backup together with the words
 	keys       *keychain
 	birth      uint64
 	nextRecv   uint32
 	nextChange uint32
+	lookahead  uint32 // a wider lookahead than the default (SetLookahead); 0 = the default
 	imported   map[[32]byte]imported
 	labels     map[string]string // address → label
 	changeTo   *[32]byte         // a fixed change address (SetChangeAddress); nil = a new one every time
@@ -123,9 +138,28 @@ type Wallet struct {
 	txs    map[[32]byte]*Tx
 }
 
-// Create creates a new wallet with new 24 words. `birth` is the height it is worth scanning from (the
-// node's current tip — a new wallet has nothing to look for in history).
+// NewBirth is the height to scan a new wallet from when the node's tip is at `tip`: not the tip itself,
+// because a reorg may yet put the wallet's first payment into a block below it.
+func NewBirth(tip uint64) uint64 {
+	if tip <= chain.ReorgLimit {
+		return 1
+	}
+	return tip - chain.ReorgLimit
+}
+
+// Create creates a new wallet with new 24 words. `birth` is the height it is worth scanning from (NewBirth
+// of the node's current tip — a new wallet has nothing to look for in history).
 func Create(path, password string, params chain.NetParams, birth uint64) (*Wallet, string, error) {
+	return CreateWithPassphrase(path, password, "", params, birth)
+}
+
+// CreateWithPassphrase is Create with a BIP39 passphrase (the "25th word"). The same words with a
+// different passphrase are a different wallet, so the passphrase is part of the backup: lose it and
+// the words alone restore an empty wallet. "" = no passphrase, the same keys as Create.
+func CreateWithPassphrase(path, password, passphrase string, params chain.NetParams, birth uint64) (*Wallet, string, error) {
+	if err := CheckPassphrase(passphrase); err != nil {
+		return nil, "", err
+	}
 	entropy := make([]byte, 32)
 	if _, err := rand.Read(entropy); err != nil {
 		return nil, "", err
@@ -134,7 +168,7 @@ func Create(path, password string, params chain.NetParams, birth uint64) (*Walle
 	if err != nil {
 		return nil, "", err
 	}
-	w, err := create(path, password, params, entropy, birth)
+	w, err := create(path, password, passphrase, params, entropy, birth)
 	if err != nil {
 		return nil, "", err
 	}
@@ -143,18 +177,42 @@ func Create(path, password string, params chain.NetParams, birth uint64) (*Walle
 
 // Restore restores a wallet from its words. `birth` is the height to scan from (0 = the whole history).
 func Restore(path, password, mnemonic string, params chain.NetParams, birth uint64) (*Wallet, error) {
+	return RestoreWithPassphrase(path, password, mnemonic, "", params, birth)
+}
+
+// RestoreWithPassphrase is Restore with the BIP39 passphrase the wallet was created with. A wrong
+// passphrase is not an error — it is a valid, different (and most likely empty) wallet.
+func RestoreWithPassphrase(path, password, mnemonic, passphrase string, params chain.NetParams, birth uint64) (*Wallet, error) {
+	if err := CheckPassphrase(passphrase); err != nil {
+		return nil, err
+	}
 	entropy, err := bip39.Entropy(mnemonic)
 	if err != nil {
 		return nil, err
 	}
-	return create(path, password, params, entropy, birth)
+	return create(path, password, passphrase, params, entropy, birth)
 }
 
-func create(path, password string, params chain.NetParams, entropy []byte, birth uint64) (*Wallet, error) {
+// CheckPassphrase reports whether a BIP39 passphrase can be used: printable ASCII only (see
+// internal/bip39 — we do not do the NFKD normalization, so we refuse what would need it), and no
+// spaces at either end, which are invisible on paper and would silently give another wallet.
+func CheckPassphrase(passphrase string) error {
+	if strings.TrimSpace(passphrase) != passphrase {
+		return ErrPassphraseSpace
+	}
+	for i := 0; i < len(passphrase); i++ {
+		if c := passphrase[i]; c < 0x20 || c > 0x7e {
+			return ErrPassphraseChars
+		}
+	}
+	return nil
+}
+
+func create(path, password, passphrase string, params chain.NetParams, entropy []byte, birth uint64) (*Wallet, error) {
 	if password == "" {
 		return nil, ErrNoPassword
 	}
-	if _, err := os.Stat(path); err == nil {
+	if _, err := os.Lstat(path); err == nil { // Lstat: a link to a missing file is not a free name either
 		return nil, ErrExists
 	}
 	lk, err := lockFile(path)
@@ -162,7 +220,7 @@ func create(path, password string, params chain.NetParams, entropy []byte, birth
 		return nil, err
 	}
 	w := newWallet(path, params, lk)
-	if err := w.initKeys(entropy); err != nil {
+	if err := w.initKeys(entropy, passphrase); err != nil {
 		lk.unlock()
 		return nil, err
 	}
@@ -186,12 +244,12 @@ func newWallet(path string, params chain.NetParams, lk *fileLock) *Wallet {
 		coins: make(map[chain.Outpoint]*Coin), txs: make(map[[32]byte]*Tx)}
 }
 
-func (w *Wallet) initKeys(entropy []byte) error {
+func (w *Wallet) initKeys(entropy []byte, passphrase string) error {
 	mnemonic, err := bip39.NewMnemonic(entropy)
 	if err != nil {
 		return err
 	}
-	seed, err := bip39.Seed(mnemonic, "")
+	seed, err := bip39.Seed(mnemonic, passphrase)
 	if err != nil {
 		return err
 	}
@@ -204,19 +262,48 @@ func (w *Wallet) initKeys(entropy []byte) error {
 		return err
 	}
 	w.entropy = append([]byte{}, entropy...)
+	w.passphrase = passphrase
 	return w.extendLocked()
 }
 
 // extendLocked derives the keys up to the lookahead above the used indices.
 func (w *Wallet) extendLocked() error {
-	if err := w.keys.ensure(branchReceive, w.nextRecv+receiveLookahead); err != nil {
+	if err := w.keys.ensure(branchReceive, w.nextRecv+max(receiveLookahead, w.lookahead)); err != nil {
 		return err
 	}
-	return w.keys.ensure(branchChange, w.nextChange+changeLookahead)
+	return w.keys.ensure(branchChange, w.nextChange+max(changeLookahead, w.lookahead))
+}
+
+// SetLookahead makes the wallet watch `n` addresses beyond the last used one, on both branches, instead
+// of the default 1,000 (0 = back to the default). It is for a wallet restored from its words that shows
+// less than it should: coins beyond a wider gap are found by a rescan after this. The setting is saved,
+// so an interrupted scan goes on with it.
+func (w *Wallet) SetLookahead(n uint32) error {
+	if n > MaxLookahead {
+		return fmt.Errorf("wallet: the lookahead can be at most %d", MaxLookahead)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return ErrClosed
+	}
+	w.lookahead = n
+	if err := w.extendLocked(); err != nil {
+		return err
+	}
+	return w.saveLocked()
 }
 
 // Open opens an existing wallet. The file is locked — a second process will not open it.
+//
+// When `path` is a symbolic link, the wallet works with the file it points to: a save replaces the file,
+// and replacing the link instead would leave the real one behind, silently out of date.
 func Open(path, password string, params chain.NetParams) (*Wallet, error) {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if path, err = filepath.EvalSymlinks(path); err != nil {
+			return nil, err
+		}
+	}
 	lk, err := lockFile(path)
 	if err != nil {
 		return nil, err
@@ -280,6 +367,7 @@ func (w *Wallet) Close() error {
 	for i := range w.entropy {
 		w.entropy[i] = 0
 	}
+	w.passphrase = "" // a Go string cannot be wiped in place; drop the reference at least
 	if w.keys != nil {
 		w.keys.wipe()
 	}
@@ -333,9 +421,15 @@ func (w *Wallet) ChangePassword(oldPassword, newPassword string) error {
 	if err != nil {
 		return err
 	}
+	oldKDF, oldSalt, oldKey := w.kdf, w.salt, w.key
 	w.kdf, w.salt = DefaultKDF, salt
 	w.key = deriveKey(newPassword, salt[:], w.kdf)
-	return w.saveLocked()
+	if err := w.saveLocked(); err != nil {
+		// The caller is told the password did not change, so no later save may use the new one.
+		w.kdf, w.salt, w.key = oldKDF, oldSalt, oldKey
+		return err
+	}
+	return nil
 }
 
 // Mnemonic returns the 24 words. Whoever has them has every derived address (not the imported ones).
@@ -344,6 +438,15 @@ func (w *Wallet) Mnemonic() string {
 	defer w.mu.Unlock()
 	m, _ := bip39.NewMnemonic(w.entropy)
 	return m
+}
+
+// HasPassphrase reports whether the wallet was created with a BIP39 passphrase — then the words alone
+// are not a full backup. The passphrase itself is never handed out: whoever restores the wallet has to
+// have it written down.
+func (w *Wallet) HasPassphrase() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.passphrase != ""
 }
 
 // Params is the wallet's network.
@@ -507,9 +610,11 @@ type payloadJSON struct {
 	Version    int               `json:"version"`
 	Network    string            `json:"network"`
 	Entropy    []byte            `json:"entropy"`
+	Passphrase string            `json:"passphrase,omitempty"`
 	Birth      uint64            `json:"birth"`
 	NextRecv   uint32            `json:"next_receive"`
 	NextChange uint32            `json:"next_change"`
+	Lookahead  uint32            `json:"lookahead,omitempty"`
 	Imported   []importedJSON    `json:"imported,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
 	Synced     bool              `json:"synced"`
@@ -545,6 +650,7 @@ type coinJSON struct {
 type txJSON struct {
 	ID       []byte           `json:"id"`
 	Height   uint64           `json:"height"`
+	WasAt    uint64           `json:"was_at,omitempty"`
 	BlockID  []byte           `json:"block,omitempty"`
 	Time     int64            `json:"time"`
 	Received int64            `json:"received"`
@@ -571,8 +677,8 @@ func a32(b []byte) [32]byte {
 
 func (w *Wallet) marshalPayload() ([]byte, error) {
 	p := payloadJSON{Version: payloadVersion, Network: w.params.Name, Entropy: w.entropy,
-		Birth: w.birth, NextRecv: w.nextRecv, NextChange: w.nextChange, Labels: w.labels,
-		Synced: w.synced, Height: w.height, Tip: b32(w.tip)}
+		Passphrase: w.passphrase, Birth: w.birth, NextRecv: w.nextRecv, NextChange: w.nextChange, Lookahead: w.lookahead,
+		Labels: w.labels, Synced: w.synced, Height: w.height, Tip: b32(w.tip)}
 	for _, im := range w.imported {
 		p.Imported = append(p.Imported, importedJSON{Key: im.Key[:], Birth: im.Birth})
 	}
@@ -585,9 +691,12 @@ func (w *Wallet) marshalPayload() ([]byte, error) {
 			SpentBy: b32(c.SpentBy), SpentHeight: c.SpentHeight, PendingBy: b32(c.PendingBy)})
 	}
 	for _, t := range w.txs {
-		p.Txs = append(p.Txs, txJSON{ID: t.ID[:], Height: t.Height, BlockID: b32(t.BlockID),
+		p.Txs = append(p.Txs, txJSON{ID: t.ID[:], Height: t.Height, WasAt: t.WasAt, BlockID: b32(t.BlockID),
 			Time: t.Time, Received: t.Received, Spent: t.Spent, Fee: t.Fee, Coinbase: t.Coinbase,
 			Outputs: t.Outputs, Raw: t.Raw, Inputs: t.Inputs})
+	}
+	if p.Passphrase != "" {
+		p.Version = payloadVersionPassphrase
 	}
 	return json.Marshal(p)
 }
@@ -597,14 +706,18 @@ func (w *Wallet) loadPayload(plain []byte) error {
 	if err := json.Unmarshal(plain, &p); err != nil {
 		return fmt.Errorf("wallet: cannot read wallet contents: %w", err)
 	}
-	if p.Version != payloadVersion {
+	switch {
+	case p.Version == payloadVersion && p.Passphrase == "":
+	case p.Version == payloadVersionPassphrase && p.Passphrase != "":
+	default:
 		return ErrFileVersion
 	}
 	if p.Network != w.params.Name {
 		return fmt.Errorf("%w (%s)", ErrWrongNetwork, p.Network)
 	}
 	w.birth, w.nextRecv, w.nextChange = p.Birth, p.NextRecv, p.NextChange
-	if err := w.initKeys(p.Entropy); err != nil {
+	w.lookahead = min(p.Lookahead, MaxLookahead)
+	if err := w.initKeys(p.Entropy, p.Passphrase); err != nil {
 		return err
 	}
 	for _, im := range p.Imported {
@@ -629,7 +742,7 @@ func (w *Wallet) loadPayload(plain []byte) error {
 		w.coins[coin.Outpoint] = coin
 	}
 	for _, t := range p.Txs {
-		w.txs[a32(t.ID)] = &Tx{ID: a32(t.ID), Height: t.Height, BlockID: a32(t.BlockID), Time: t.Time,
+		w.txs[a32(t.ID)] = &Tx{ID: a32(t.ID), Height: t.Height, WasAt: t.WasAt, BlockID: a32(t.BlockID), Time: t.Time,
 			Received: t.Received, Spent: t.Spent, Fee: t.Fee, Coinbase: t.Coinbase, Outputs: t.Outputs, Raw: t.Raw,
 			Inputs: t.Inputs}
 	}

@@ -3,6 +3,7 @@
 //	powmachina-wallet-cli                                  (asks for the file name)
 //	powmachina-wallet-cli --generate-new-wallet mywallet
 //	powmachina-wallet-cli --generate-new-wallet mywallet --restore-from-seed
+//	powmachina-wallet-cli --generate-new-wallet mywallet --seed-passphrase   (words + a BIP39 passphrase)
 //	powmachina-wallet-cli --wallet-file mywallet
 //	powmachina-wallet-cli --wallet-file mywallet --command balance
 //
@@ -43,6 +44,8 @@ func main() {
 	file := flag.String("wallet-file", "", "open an existing wallet file")
 	restore := flag.Bool("restore-from-seed", false, "with --generate-new-wallet: restore from 24 words")
 	restoreHeight := flag.Uint64("restore-height", 0, "with --restore-from-seed: scan from this block height")
+	lookahead := flag.Uint("lookahead", 0, "with --restore-from-seed: look this many unused addresses ahead (default 1000, at most 100000); for a restored wallet that shows less than it should")
+	usePass := flag.Bool("seed-passphrase", false, "with --generate-new-wallet: add a BIP39 passphrase to the 24 words (or restore a wallet that has one)")
 	testnet := flag.Bool("testnet", false, "use testnet")
 	regtest := flag.Bool("regtest", false, "use regtest")
 	daemon := flag.String("daemon-address", "", "node RPC host:port (default 127.0.0.1:<network RPC port>)")
@@ -61,7 +64,7 @@ func main() {
 	fmt.Printf("PowMachina wallet (%s)\n", params.Name)
 	switch {
 	case *gen != "":
-		c.create(*gen, *restore, *restoreHeight)
+		c.create(*gen, *restore, *restoreHeight, *usePass, *lookahead)
 	case *file != "":
 		c.open(*file)
 	default:
@@ -105,7 +108,8 @@ func (c *cli) ask() {
 		os.Exit(0)
 	}
 	mode, _ := walletcmd.ReadLine("Create a new wallet (1) or restore from 24 words (2)? [1]: ")
-	c.create(name, strings.TrimSpace(mode) == "2", 0)
+	pp, _ := walletcmd.ReadLine("Use a seed passphrase in addition to the 24 words (advanced)? (Y/Yes/N/No) [N]: ")
+	c.create(name, strings.TrimSpace(mode) == "2", 0, yes(pp), 0)
 }
 
 func yes(s string) bool {
@@ -137,7 +141,10 @@ func (c *cli) open(path string) {
 	fatal(wallet.ErrWrongPassword)
 }
 
-func (c *cli) create(path string, restore bool, restoreHeight uint64) {
+func (c *cli) create(path string, restore bool, restoreHeight uint64, usePass bool, lookahead uint) {
+	if lookahead > wallet.MaxLookahead {
+		fatal(fmt.Errorf("--lookahead can be at most %d", wallet.MaxLookahead))
+	}
 	if _, err := os.Stat(path); err == nil {
 		fatal(fmt.Errorf("%s already exists — refusing to overwrite it", path))
 	}
@@ -162,26 +169,44 @@ func (c *cli) create(path string, restore bool, restoreHeight uint64) {
 			}
 		}
 	}
+	passphrase := ""
+	if usePass {
+		var err error
+		if passphrase, err = newPassphrase(restore); err != nil {
+			fatal(err)
+		}
+	}
 	password, err := walletcmd.NewPassword()
 	if err != nil {
 		fatal(err)
 	}
 	fmt.Println("Generating wallet… (key derivation takes a moment)")
 	if restore {
-		c.w, err = wallet.Restore(path, password, mnemonic, c.params, restoreHeight)
+		c.w, err = wallet.RestoreWithPassphrase(path, password, mnemonic, passphrase, c.params, restoreHeight)
 		if err != nil {
 			fatal(err)
 		}
-		fmt.Printf("Restored wallet: %s\n", path)
+		if lookahead > 0 {
+			if err := c.w.SetLookahead(uint32(lookahead)); err != nil {
+				fatal(err)
+			}
+		}
+		addr, err := c.w.NewAddress("Primary account")
+		if err != nil {
+			fatal(err)
+		}
+		// The first address is how a person sees that the words (and the passphrase) are the right ones:
+		// a wrong passphrase is not an error, it is another, empty wallet.
+		fmt.Printf("Restored wallet: %s\nYour first address: %s\n", path, addr)
 		return
 	}
 	birth := uint64(0)
 	if h, _, err := c.node.Tip(); err == nil {
-		birth = h // a new wallet has nothing to look for in history
+		birth = wallet.NewBirth(h) // a new wallet has nothing to look for in history
 	} else {
 		fmt.Println("Node is not reachable — the wallet will scan the chain from the beginning:", err)
 	}
-	c.w, mnemonic, err = wallet.Create(path, password, c.params, birth)
+	c.w, mnemonic, err = wallet.CreateWithPassphrase(path, password, passphrase, c.params, birth)
 	if err != nil {
 		fatal(err)
 	}
@@ -190,10 +215,42 @@ func (c *cli) create(path string, restore bool, restoreHeight uint64) {
 		fatal(err)
 	}
 	fmt.Printf("Generated new wallet: %s\nYour first address: %s\n\n", path, addr)
-	printSeed(mnemonic)
+	printSeed(mnemonic, passphrase != "")
 }
 
-func printSeed(mnemonic string) {
+// newPassphrase asks for the BIP39 passphrase twice. A typo is not an error the wallet can catch: it is
+// a different wallet, so it is asked twice on a restore too.
+func newPassphrase(restore bool) (string, error) {
+	if !restore {
+		fmt.Println("The seed passphrase is added to the 24 words: the same words with another passphrase are")
+		fmt.Println("another wallet. Write it down next to the words — without it they restore an empty wallet.")
+	}
+	for {
+		p1, err := walletcmd.ReadPassword("Enter the seed passphrase: ")
+		if err != nil {
+			return "", err
+		}
+		if p1 == "" {
+			fmt.Println("The passphrase is empty. Run without --seed-passphrase for a wallet without one.")
+			continue
+		}
+		if err := wallet.CheckPassphrase(p1); err != nil {
+			fmt.Println(err)
+			continue
+		}
+		p2, err := walletcmd.ReadPassword("Confirm the seed passphrase: ")
+		if err != nil {
+			return "", err
+		}
+		if p1 != p2 {
+			fmt.Println("Passphrases do not match, try again.")
+			continue
+		}
+		return p1, nil
+	}
+}
+
+func printSeed(mnemonic string, passphrase bool) {
 	fmt.Println("NOTE: the following 24 words can be used to recover access to your wallet.")
 	fmt.Println("Write them down and store them somewhere safe and secure. Anyone who has them")
 	fmt.Println("can spend your coins. Imported private keys are NOT covered by these words.")
@@ -206,6 +263,12 @@ func printSeed(mnemonic string) {
 		}
 	}
 	fmt.Println()
+	if passphrase {
+		fmt.Println("This wallet also has a SEED PASSPHRASE. The words alone restore a different, empty")
+		fmt.Println("wallet: keep the passphrase written down too (it is not shown here). To restore:")
+		fmt.Println("  powmachina-wallet-cli --generate-new-wallet <file> --restore-from-seed --seed-passphrase")
+		fmt.Println()
+	}
 }
 
 // ------------------------------------------------------------------ the loop
@@ -305,7 +368,7 @@ func (c *cli) run(line string) bool {
 			fmt.Printf("Refreshed %d/%d, node %s\n", st.Height, tip, c.params.Name)
 		}
 	case "seed":
-		err = c.withPassword(func() { printSeed(c.w.Mnemonic()) })
+		err = c.withPassword(func() { printSeed(c.w.Mnemonic(), c.w.HasPassphrase()) })
 	case "export_key":
 		if len(args) != 1 {
 			err = errors.New("usage: export_key <address>")
@@ -325,9 +388,21 @@ func (c *cli) run(line string) bool {
 		c.out.Lock()
 	case "rescan":
 		from := uint64(0)
-		if len(args) == 1 {
-			from, err = strconv.ParseUint(args[0], 10, 64)
-			if err != nil {
+		if len(args) > 2 {
+			err = errors.New("usage: rescan [height] [lookahead]")
+			break
+		}
+		if len(args) > 0 {
+			if from, err = strconv.ParseUint(args[0], 10, 64); err != nil {
+				break
+			}
+		}
+		if len(args) == 2 {
+			var n uint64
+			if n, err = strconv.ParseUint(args[1], 10, 32); err != nil {
+				break
+			}
+			if err = c.w.SetLookahead(uint32(n)); err != nil {
 				break
 			}
 		}
@@ -370,7 +445,9 @@ func (c *cli) help() {
   seed                          show the 24 recovery words (asks for password)
   export_key <address>          show the private key of an address (asks for password)
   import_key <key> [label]      import a private key (powmsec1…) and rescan
-  rescan [height]               rescan the chain from a height (default: wallet birth)
+  rescan [height] [lookahead]   rescan the chain from a height (default: the whole chain);
+                                a wider lookahead (default 1000 unused addresses) finds coins
+                                a restored wallet does not show
   set_label <address> <label>   name an address
   password                      change the wallet password
   save                          save the wallet now

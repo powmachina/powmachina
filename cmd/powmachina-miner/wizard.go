@@ -119,10 +119,11 @@ func runWizard(in io.Reader, out io.Writer, env wizardEnv) (wizardResult, error)
 	// Pool or solo.
 	p("")
 	p("2) How do you want to mine?")
-	p("     1  pool — you mine together with others and are paid for your share of the work.")
-	p("               You need the pool's address.")
-	p("     2  solo — against your own node (powmachinad). A block you find is all yours,")
-	p("               but on your own they come rarely.")
+	p("     1  pool — somebody else runs the node; you need its address. It can be the project's")
+	p("               own stratum, or somebody's pool with a fee of its own.")
+	p("     2  solo — against your own full node (powmachinad). The chain credits your shares to")
+	p("               your address: no pool operator, no pool fee, no bonus for finding a block.")
+	p("               A node running light takes no shares.")
 	mode, err := a.choice("   Mode", 2, 1)
 	if err != nil {
 		return res, err
@@ -442,7 +443,7 @@ func probe() wizardEnv {
 		return env
 	}
 	for _, d := range pl.Devices() {
-		env.GPUs = append(env.GPUs, fmt.Sprintf("%s, %.0f GB", d.Name, float64(d.Memory)/1e9))
+		env.GPUs = append(env.GPUs, fmt.Sprintf("%s, %.0f GB", d.Name, d.GiB()))
 	}
 	if len(env.GPUs) == 0 {
 		env.GPUNote = "no supported GPU was found (NVIDIA, or AMD RDNA)"

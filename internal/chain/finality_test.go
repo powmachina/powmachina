@@ -358,7 +358,10 @@ func TestACaughtKeyStopsCounting(t *testing.T) {
 	// Its signature at another height counts for nothing now.
 	ids := map[uint64][32]byte{60: blockID(0x60)}
 	w.mined(51, 60, a)
-	signAll(t, f, quorumsOf(w)(60), 60, ids[60], a, b)
+	if _, err := f.Add(Sign(a, [32]byte{}, 60, ids[60]), quorumsOf(w)(60)); !errors.Is(err, ErrDuplicateAttestation) {
+		t.Fatalf("a caught key's signature: %v", err)
+	}
+	signAll(t, f, quorumsOf(w)(60), 60, ids[60], b)
 	f.Update(60+FinalityDepth, chainOf(ids), quorumsOf(w))
 	if _, _, ok := f.Finalized(); ok {
 		t.Fatal("a caught key still finalized")

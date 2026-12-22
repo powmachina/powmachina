@@ -37,6 +37,18 @@ const (
 // SigHash computes what input `index` signs. `coins` are the outputs the transaction spends, in the
 // same order as the inputs, `rules` the network and the height of the block the transaction is for.
 func SigHash(tx *Tx, index int, coins []Coin, rules Rules) [32]byte {
+	return newSigHasher(tx, coins, rules).hash(index)
+}
+
+// sigHasher holds the part of the sighash every input of a transaction shares. It covers all the
+// inputs, so hashing it again for each of them would cost the square of their number.
+type sigHasher struct {
+	rules Rules
+	tag   string
+	msg   []byte
+}
+
+func newSigHasher(tx *Tx, coins []Coin, rules Rules) *sigHasher {
 	var b [8]byte
 
 	prevouts := make([]byte, 0, len(tx.Inputs)*36)
@@ -97,10 +109,12 @@ func SigHash(tx *Tx, index int, coins []Coin, rules Rules) [32]byte {
 	msg = append(msg, hScripts[:]...)
 	msg = append(msg, hSequences[:]...)
 	msg = append(msg, hOutputs[:]...)
-	binary.LittleEndian.PutUint32(b[:4], uint32(index))
-	msg = append(msg, b[:4]...)
+	return &sigHasher{rules: rules, tag: tag, msg: msg}
+}
 
-	return mh.TaggedHash(tag, msg)
+// hash is the sighash of one input.
+func (s *sigHasher) hash(index int) [32]byte {
+	return mh.TaggedHash(s.tag, binary.LittleEndian.AppendUint32(s.msg[:len(s.msg):len(s.msg)], uint32(index)))
 }
 
 // signedNetwork returns the genesis id a signature is bound to under these rules.

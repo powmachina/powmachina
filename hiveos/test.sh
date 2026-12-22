@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Checks a package the way a rig uses it, in a clean Ubuntu 22.04 without a card: it unpacks, takes
 # the settings from HiveOS, moves an old kit's finality key with its record, mines on the CPU and
-# reports to HiveOS. Mining on a card has to be tried on a rig.
+# reports to HiveOS. Before that, test_hive.py checks the launcher with a stub miner. Mining on a card has to be tried on a rig.
 #
 #   hiveos/test.sh <package.tar.gz> <address> [pool]
 set -euo pipefail
+python3 "$(dirname -- "$0")/test_hive.py"
 PKG=$(realpath "$1") ADDR=$2 POOL=${3:-stratum+tcp://stratum-2.powmachina.com:7699}
 docker run --rm --cpus 4 -v "$PKG:/p.tar.gz:ro" -e ADDR="$ADDR" -e POOL="$POOL" ubuntu:22.04 bash -euc '
 apt-get -qq update >/dev/null; apt-get -qq install -y python3 ca-certificates >/dev/null 2>&1

@@ -93,6 +93,12 @@ type LiveTop struct {
 	NeedCogs   int64  `json:"need_cogs"`
 	// PaidAt is the height of the miner's last payout, 0 = never paid.
 	PaidAt uint64 `json:"paid_at"`
+	// HashrateC and HashrateG are the node's estimates in H/s from the shares of the last few
+	// blocks (getsharerates), one per lane; 0 = no share on that lane there, or not known.
+	HashrateC float64 `json:"hashrate_c"`
+	HashrateG float64 `json:"hashrate_g"`
+	// Pool is the name of the mining pool the address belongs to, when its operator agreed to it.
+	Pool string `json:"pool,omitempty"`
 }
 
 // LiveGeo is where the shares the node took first came from, by country (getsharegeo): the
@@ -182,17 +188,11 @@ type Credits struct {
 	} `json:"credits"`
 }
 
-type liveCache struct {
-	mu   sync.Mutex
-	at   time.Time
-	body []byte
-	// paid is each block's settlement as the node told it, by block id.
-	paid map[string]ShareTally
-	// window is the miners of the last build, for the miners answer.
-	window       []MinerShare
-	windowHeight uint64
-	minersAt     time.Time
-	minersBody   []byte
+// liveAnswer is one build of the live answer, and the miners of its window for the miners answer.
+type liveAnswer struct {
+	body   []byte
+	window []MinerShare
+	height uint64
 }
 
 func liveIcon(addr string) LiveIcon {
@@ -231,12 +231,7 @@ func withOwnShare(t ShareTally, payout string, weight uint8) ShareTally {
 		miners = append(miners, MinerShare{Address: payout, Shares: 1, Units: units})
 		t.MinerCount++
 	}
-	sort.Slice(miners, func(i, j int) bool {
-		if miners[i].Units != miners[j].Units {
-			return miners[i].Units > miners[j].Units
-		}
-		return miners[i].Address < miners[j].Address
-	})
+	sortMiners(miners)
 	t.Miners = miners
 	t.Shares++
 	t.Units += units
@@ -256,88 +251,72 @@ func liveTally(t ShareTally) LiveTally {
 
 // handleLiveMiners answers GET <base>/api/sharepool/miners from the window of the last live build.
 func (s *Server) handleLiveMiners(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
-	if _, err := s.live.get(func() ([]byte, error) { return s.buildLive(r.Context()) }); err != nil {
-		log.Printf("api/sharepool/miners: %v", err)
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"error":"the node is not responding"}`))
-		return
-	}
-	c := &s.live
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.minersBody == nil || time.Since(c.minersAt) >= liveMinersTTL {
-		out := LiveMiners{Height: c.windowHeight, Count: len(c.window), Miners: []LiveMiner{}}
-		for i, m := range c.window {
-			if i == liveMinersMax {
-				break
-			}
+	body, err := s.liveMiners.get(r.Context(), liveMinersTTL, s.cfg.Timeout, func(ctx context.Context) ([]byte, error) {
+		a, err := s.liveNow(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := LiveMiners{Height: a.height, Count: len(a.window), Miners: []LiveMiner{}}
+		for _, m := range a.window[:min(len(a.window), liveMinersMax)] {
 			out.Miners = append(out.Miners, LiveMiner{Address: m.Address, Shares: m.Shares, Units: m.Units, Icon: liveIcon(m.Address)})
 		}
-		body, err := json.Marshal(out)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		c.minersBody, c.minersAt = body, time.Now()
-	}
-	_, _ = w.Write(c.minersBody)
+		return json.Marshal(out)
+	})
+	writeLive(w, r, body, err)
 }
 
 // handleLive answers GET <base>/api/sharepool.
 func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
-	body, err := s.live.get(func() ([]byte, error) { return s.buildLive(r.Context()) })
+	a, err := s.liveNow(r.Context())
+	writeLive(w, r, a.body, err)
+}
+
+func (s *Server) liveNow(ctx context.Context) (liveAnswer, error) {
+	return s.live.get(ctx, liveTTL, s.cfg.Timeout, s.buildLive)
+}
+
+func writeLive(w http.ResponseWriter, r *http.Request, body []byte, err error) {
 	w.Header().Set("Cache-Control", "no-store")
-	if err != nil {
-		log.Printf("api/sharepool: %v", err)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte(`{"error":"the node is not responding"}`))
-		return
-	}
 	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		if r.Context().Err() == nil {
+			log.Printf("%s: %v", r.URL.Path, err)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		body = []byte(`{"error":"the node is not responding"}`)
+	}
 	_, _ = w.Write(body)
 }
 
-// get returns the cached answer while it is fresh, building a new one otherwise. Concurrent
-// visitors wait for the one build instead of each asking the node.
-func (c *liveCache) get(build func() ([]byte, error)) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.body != nil && time.Since(c.at) < liveTTL {
-		return c.body, nil
-	}
-	body, err := build()
-	if err != nil {
-		return nil, err
-	}
-	c.body, c.at = body, time.Now()
-	return body, nil
-}
-
-// buildLive is called under the cache's lock, so it may use the payee cache freely.
-func (s *Server) buildLive(parent context.Context) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(parent, s.cfg.Timeout)
-	defer cancel()
-
+// buildLive runs once at a time (shared), so it may use the payee cache freely.
+func (s *Server) buildLive(ctx context.Context) (liveAnswer, error) {
+	var none liveAnswer
 	var info Info
 	if err := s.cli.Call(ctx, "getinfo", nil, &info); err != nil {
-		return nil, err
+		return none, err
 	}
 	var pool SharePool
 	if err := s.cli.Call(ctx, "getsharepool", nil, &pool); err != nil {
-		return nil, err
+		return none, err
 	}
 	var list BlockList
 	if err := s.cli.Call(ctx, "getblocks", map[string]any{"count": liveWindow}, &list); err != nil {
-		return nil, err
+		return none, err
 	}
 	// The credits are for the leaderboard only: a node that does not have getcredits yet still
 	// gives the rest of the answer.
 	var credits Credits
 	if err := s.cli.Call(ctx, "getcredits", nil, &credits); err != nil {
 		log.Printf("api/sharepool: getcredits: %v", err)
+	}
+
+	// The hashrates of the leaderboard, the same way.
+	type laneRates struct{ c, g float64 }
+	rates := map[string]laneRates{}
+	if sr := s.shareRates(ctx); sr != nil {
+		for _, m := range sr.Miners {
+			rates[m.Address] = laneRates{m.HashrateC, m.HashrateG}
+		}
 	}
 
 	// The map, the same way: an older node without getsharegeo leaves it off.
@@ -364,9 +343,8 @@ func (s *Server) buildLive(parent context.Context) ([]byte, error) {
 		geo = mergeGeo(geo, m)
 	}
 
-	c := &s.live
-	if c.paid == nil || len(c.paid) > livePaidMax {
-		c.paid = map[string]ShareTally{}
+	if s.livePaid == nil || len(s.livePaid) > livePaidMax {
+		s.livePaid = map[string]ShareTally{}
 	}
 	out := Live{Network: info.Network, Height: info.Height, TipTime: info.TipTime, TakesShares: pool.TakesShares,
 		Pool: liveTally(pool.ShareTally), Blocks: []LiveBlock{}, Top: []LiveTop{}, Geo: geo, Now: time.Now().Unix(),
@@ -395,18 +373,15 @@ func (s *Server) buildLive(parent context.Context) ([]byte, error) {
 	var oldestHeight uint64
 	for i, b := range list.Blocks {
 		var paid ShareTally
-		if t, ok := c.paid[b.ID]; ok {
+		if t, ok := s.livePaid[b.ID]; ok {
 			paid = t
 		} else if !b.Pending() {
 			// Every block with a body is read once: besides its settlement it credits its closer's
 			// own share, and only getblock knows that share's weight.
 			var blk Block
 			if err := s.cli.Call(ctx, "getblock", map[string]any{"id": b.ID}, &blk); err == nil {
-				if blk.Settlement != nil {
-					paid = *blk.Settlement
-				}
-				paid = withOwnShare(paid, blk.Payout, blk.ShareWeight)
-				c.paid[b.ID] = paid
+				paid = credited(blk)
+				s.livePaid[b.ID] = paid
 			}
 		}
 		add(paid)
@@ -427,14 +402,8 @@ func (s *Server) buildLive(parent context.Context) ([]byte, error) {
 	for _, m := range sum {
 		window = append(window, *m)
 	}
-	sort.Slice(window, func(i, j int) bool {
-		if window[i].Units != window[j].Units {
-			return window[i].Units > window[j].Units
-		}
-		return window[i].Address < window[j].Address
-	})
+	sortMiners(window)
 	out.Window.Miners = len(window)
-	c.window, c.windowHeight = window, info.Height
 
 	byAddr := map[string]int{}
 	for i, cr := range credits.Credits {
@@ -455,7 +424,13 @@ func (s *Server) buildLive(parent context.Context) ([]byte, error) {
 			cr := credits.Credits[j]
 			row.CreditCogs, row.NeedCogs, row.PaidAt = cr.AmountCogs, cr.NeedCogs, cr.PaidAt
 		}
+		hr := rates[m.Address]
+		row.HashrateC, row.HashrateG = hr.c, hr.g
+		if p := s.pool(m.Address); p != nil {
+			row.Pool = p.Name
+		}
 		out.Top = append(out.Top, row)
 	}
-	return json.Marshal(out)
+	body, err := json.Marshal(out)
+	return liveAnswer{body: body, window: window, height: info.Height}, err
 }

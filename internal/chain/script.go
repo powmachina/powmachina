@@ -30,8 +30,23 @@ var (
 	ErrBadTxSignature  = errors.New("chain: invalid transaction signature")
 )
 
+// VerifyInputs verifies that every input may spend its coin.
+func VerifyInputs(tx *Tx, coins []Coin, rules Rules) error {
+	h := newSigHasher(tx, coins, rules)
+	for i := range tx.Inputs {
+		if err := verifyInput(tx, i, coins, h); err != nil {
+			return fmt.Errorf("input %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // VerifyInput verifies that input `index` may spend `coin`.
 func VerifyInput(tx *Tx, index int, coins []Coin, rules Rules) error {
+	return verifyInput(tx, index, coins, newSigHasher(tx, coins, rules))
+}
+
+func verifyInput(tx *Tx, index int, coins []Coin, h *sigHasher) error {
 	coin := coins[index]
 
 	switch {
@@ -52,7 +67,7 @@ func VerifyInput(tx *Tx, index int, coins []Coin, rules Rules) error {
 		copy(pubkey[:], coin.Script)
 		copy(sig[:], sigBytes)
 
-		msg := SigHash(tx, index, coins, rules)
+		msg := h.hash(index)
 		if !mh.SchnorrVerify(&msg, &pubkey, &sig) {
 			return ErrBadTxSignature
 		}
@@ -61,7 +76,7 @@ func VerifyInput(tx *Tx, index int, coins []Coin, rules Rules) error {
 	case coin.ScriptVersion <= ScriptVersionMaxReserved:
 		// A reserved version. Before ForkStrictOutputs such an output could be spent by anybody;
 		// from it on it cannot be spent at all until a fork says how.
-		if rules.Active(ForkStrictOutputs) {
+		if h.rules.Active(ForkStrictOutputs) {
 			return fmt.Errorf("%w: version %d has no spending rule", ErrTxBadVersion, coin.ScriptVersion)
 		}
 		return nil

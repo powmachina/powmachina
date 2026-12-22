@@ -46,6 +46,9 @@ func TestHashrateSeries(t *testing.T) {
 			if p.Hashrate.Cmp(want) != 0 {
 				t.Fatalf("lane %s: hashrate %s, expected %s", lane, p.Hashrate, want)
 			}
+			if p.Difficulty.Cmp(work) != 0 {
+				t.Fatalf("lane %s: difficulty %s, expected %s", lane, p.Difficulty, work)
+			}
 		}
 		if pts[len(pts)-1].Time <= pts[0].Time {
 			t.Fatalf("lane %s: the points are not ordered in time", lane)

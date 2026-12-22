@@ -188,6 +188,10 @@ func TestBlockWithTransactionsReachesPeer(t *testing.T) {
 	if err := blocksync.VerifyBody(blk, blk.Header.ID()); err != nil {
 		t.Fatalf("the merkle root of a block with three transactions does not verify: %v", err)
 	}
+	// The driver above would validate the block and drop its body, sometimes before the checks
+	// below get to read it: bodies are applied under applyMu, so it waits.
+	node.applyMu.Lock()
+	defer node.applyMu.Unlock()
 	if err := node.storeBody(peer, blk); err != nil {
 		t.Fatalf("the body of the block with transactions: %v", err)
 	}

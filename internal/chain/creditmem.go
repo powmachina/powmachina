@@ -23,6 +23,8 @@ func newMemCredits() *memCredits {
 func (m *memCredits) Pot() int64            { return m.pot }
 func (m *memCredits) CreditsRoot() [32]byte { return m.root }
 
+func (m *memCredits) PotState() (int64, [32]byte, error) { return m.pot, m.root, nil }
+
 func (m *memCredits) Credit(p [32]byte) (Credit, bool, error) {
 	c, ok := m.credits[p]
 	return c, ok, nil

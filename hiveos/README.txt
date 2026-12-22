@@ -43,6 +43,10 @@ On the rig
   ./benchmark.sh all 60            the speed, with mining stopped
   tail -n 40 /var/log/miner/powmachina/miner.log
 
+There is one miner process per GPU plugin and one for the CPU. When one of them stops while others
+run, it is started again after 5 seconds, and after twice as long each further time, up to 5
+minutes; its cards show 0 until then. When none runs, HiveOS restarts the miner as a whole.
+
 Finality keys
 -------------
 

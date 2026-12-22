@@ -218,8 +218,8 @@ const (
 // does not send further nonces — it would refuse them as duplicates, or for the reason it refused
 // the first.
 //
-// A block is the whole reward, so one that did not get through is not let go at the first error. An
-// answer from the node settles the job either way. No answer at all (a timeout, a connection reset,
+// A block pays the shares it settles, everybody's, so one that did not get through is not let go at the
+// first error. An answer from the node settles the job either way. No answer at all (a timeout, a connection reset,
 // the node restarting) settles nothing: the block is sent again, and if it still does not get
 // through, the job stays open and the next nonce found for it is sent as well.
 //

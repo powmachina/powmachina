@@ -79,6 +79,35 @@ func FormatHashrate(s string) string {
 	return fmt.Sprintf("%s.%d %s", n, rem.Int64()/100, units[idx])
 }
 
+// FormatDifficulty shortens a difficulty — the average hashes a block takes — to one decimal place:
+// "262.5M", "16.1G". It rounds; like the hashrate it arrives as a string, because it can overflow
+// an int64.
+func FormatDifficulty(s string) string {
+	n, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return s
+	}
+	if n.Sign() <= 0 {
+		return "—"
+	}
+	if n.Cmp(big.NewInt(1000)) < 0 {
+		return n.String()
+	}
+	units := []string{"k", "M", "G", "T", "P", "E"}
+	unit := big.NewInt(1000)
+	for i := 0; ; i++ {
+		// Tenths of the unit, rounded to the nearest.
+		t := new(big.Int).Mul(n, big.NewInt(10))
+		t.Add(t, new(big.Int).Rsh(unit, 1)).Quo(t, unit)
+		// 999.95k and up rounds to 1000.0k: that is 1.0M.
+		if t.Cmp(big.NewInt(10_000)) < 0 || i == len(units)-1 {
+			whole, tenth := new(big.Int).QuoRem(t, big.NewInt(10), new(big.Int))
+			return fmt.Sprintf("%s.%d%s", whole, tenth.Int64(), units[i])
+		}
+		unit = new(big.Int).Mul(unit, big.NewInt(1000))
+	}
+}
+
 // FormatBytes for block and mempool sizes.
 func FormatBytes(n int) string {
 	switch {

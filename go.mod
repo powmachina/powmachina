@@ -2,6 +2,8 @@ module powmachina
 
 go 1.27.0
 
+toolchain go1.27.5
+
 require (
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/cockroachdb/pebble/v2 v2.1.7

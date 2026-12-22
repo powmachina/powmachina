@@ -120,12 +120,49 @@ func (m *Mempool) Accept(tx *Tx, utxo CoinView, height uint64) (*MempoolEntry, e
 		return nil, fmt.Errorf("%w (%d B, room %d B)", ErrTxTooBig, size, MaxBlockBytes-MaxCoinbaseBytes)
 	}
 
+	// The signatures are the expensive part, so they come last and without the lock: templates and
+	// applied blocks wait for it. What they sign does not change meanwhile — an outpoint names the
+	// one output it can ever be — and everything else is looked at again before the transaction is
+	// filed.
+	m.mu.RLock()
+	c, err := m.checkLocked(tx, utxo, height)
+	m.mu.RUnlock()
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyInputs(tx, c.coins, m.params.At(height)); err != nil {
+		return nil, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.acceptLocked(tx, utxo, height)
+	if c, err = m.checkLocked(tx, utxo, height); err != nil {
+		return nil, err
+	}
+	return m.fileLocked(c)
 }
 
+// acceptLocked is Accept for a caller that holds the lock throughout (Revalidate).
 func (m *Mempool) acceptLocked(tx *Tx, utxo CoinView, height uint64) (*MempoolEntry, error) {
+	c, err := m.checkLocked(tx, utxo, height)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifyInputs(tx, c.coins, m.params.At(height)); err != nil {
+		return nil, err
+	}
+	return m.fileLocked(c)
+}
+
+// mempoolCandidate is a transaction that passed everything but the signatures.
+type mempoolCandidate struct {
+	entry     *MempoolEntry
+	coins     []Coin
+	ancestors map[[32]byte]bool
+}
+
+// checkLocked is every check except the signatures. It changes nothing.
+func (m *Mempool) checkLocked(tx *Tx, utxo CoinView, height uint64) (*mempoolCandidate, error) {
 	txid := tx.TxID()
 	if _, dup := m.entries[txid]; dup {
 		return nil, ErrMempoolDuplicate
@@ -188,13 +225,6 @@ func (m *Mempool) acceptLocked(tx *Tx, utxo CoinView, height uint64) (*MempoolEn
 		return nil, ErrInputsBelowOutput
 	}
 
-	// The signatures last — they are the most expensive.
-	for i := range tx.Inputs {
-		if err := VerifyInput(tx, i, coins, rules); err != nil {
-			return nil, fmt.Errorf("input %d: %w", i, err)
-		}
-	}
-
 	size := len(tx.Serialize())
 	fee := inSum - outSum
 	values := make([]int64, len(coins))
@@ -229,18 +259,23 @@ func (m *Mempool) acceptLocked(tx *Tx, utxo CoinView, height uint64) (*MempoolEn
 		}
 	}
 
-	if m.bytes+size > MaxMempoolBytes || len(m.entries) >= MaxMempoolTxs {
-		if !m.evictForLocked(feeRate, size, ancestors) {
+	return &mempoolCandidate{coins: coins, ancestors: ancestors,
+		entry: &MempoolEntry{Tx: tx, TxID: txid, Fee: fee, Size: size, Added: time.Now(), FeeRate: feeRate,
+			Mass: mass, Weight: weight}}, nil
+}
+
+// fileLocked puts a checked transaction into the pool, making room for it when the pool is full.
+func (m *Mempool) fileLocked(c *mempoolCandidate) (*MempoolEntry, error) {
+	e := c.entry
+	if m.bytes+e.Size > MaxMempoolBytes || len(m.entries) >= MaxMempoolTxs {
+		if !m.evictForLocked(e.FeeRate, e.Size, c.ancestors) {
 			return nil, ErrMempoolFull
 		}
 	}
-
-	e := &MempoolEntry{Tx: tx, TxID: txid, Fee: fee, Size: size, Added: time.Now(), FeeRate: feeRate,
-		Mass: mass, Weight: weight}
-	m.entries[txid] = e
-	m.bytes += size
-	for _, in := range tx.Inputs {
-		m.spent[Outpoint{TxID: in.PrevTxID, Index: in.PrevIndex}] = txid
+	m.entries[e.TxID] = e
+	m.bytes += e.Size
+	for _, in := range e.Tx.Inputs {
+		m.spent[Outpoint{TxID: in.PrevTxID, Index: in.PrevIndex}] = e.TxID
 	}
 	return e, nil
 }

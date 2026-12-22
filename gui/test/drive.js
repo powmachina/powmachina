@@ -52,7 +52,9 @@
     type("send-to", "tpowm1q9x4f8t2mzk7ha2c0m3d9kq5wj8r6n4ptl0vyx3ceu7hgs2dacfk4e22acb"); ok(/can't contain/.test(hint()) && off(), "bad character");
     const GOOD = "tpowm1q9x4f8t2mzk7ha2c0m3d9kq5wj8r6n4ptl0vyx3ceu7hgs2dacfk4e22acd";
     type("send-to", GOOD); ok(/Looks right/.test(hint()) && off(), "good address, still off without an amount");
-    for (const bad of ["abc", "1e5", "0", "-3", "1.123456789", "99999999"]) { type("send-amt", bad); ok(off() && $("m-amt").classList.contains("bad"), "amount refused: " + bad); }
+    for (const bad of ["abc", "1e5", "0", "-3", "1.123456789", "99999999", "1,000", "1,000.5"]) { type("send-amt", bad); ok(off() && $("m-amt").classList.contains("bad"), "amount refused: " + bad); }
+    type("send-amt", "1,000"); ok(/1000 or 1\.000/.test($("m-amt").textContent), "1,000 is asked about: " + $("m-amt").textContent);
+    type("send-amt", "0,125"); ok(!off(), "0,125 is accepted: it can only be a decimal comma");
     type("send-amt", "25,5"); ok(!off(), "25,5 is accepted (comma as decimal)");
     // --- a typo the wallet catches on the next step
     type("send-to", GOOD.slice(0, 20) + "zzzz" + GOOD.slice(24)); submit("send-1"); await wait(150);
@@ -76,7 +78,7 @@
     document.querySelector("#act-list .row").click(); await wait(50);
     const openBtn = [...document.querySelectorAll("#act-list .det button")].find((b) => /explorer/.test(b.textContent));
     ok(!!openBtn, "a confirmed payment offers the block explorer");
-    if (openBtn) { openBtn.click(); await wait(50); ok(/^https:\/\/powmachina\.com\/explorer\/tx\/[0-9a-f]{64}$/.test(M.opened.at(-1) || ""), "it opens the explorer at that transaction: " + M.opened.at(-1)); }
+    if (openBtn) { openBtn.click(); await wait(50); ok(/^https:\/\/powmachina\.com\/testnet\/explorer\/tx\/[0-9a-f]{64}$/.test(M.opened.at(-1) || ""), "it opens the testnet explorer at that transaction: " + M.opened.at(-1)); }
     // --- send everything: the wallet says what that is before the password
     tab("send"); await wait(100);
     type("send-to", GOOD); $("send-all").click(); await wait(30);
@@ -166,8 +168,16 @@
     ok(/at least 8/.test($("create-msg").textContent), "a short password is refused");
     type("create-pass", "longenough"); type("create-pass2", "different1"); submit("g-create"); await wait(100);
     ok(/not the same/.test($("create-msg").textContent), "mismatched passwords are refused");
-    type("create-pass2", "longenough"); submit("g-create"); await until(() => visible("g-seed"), "seed");
+    type("create-pass2", "longenough");
+    type("create-pp", "my phrase"); type("create-pp2", "my phrasE"); submit("g-create"); await wait(100);
+    ok(/seed passphrases are not the same/.test($("create-msg").textContent) && $("create-adv").open, "mismatched seed passphrases are refused");
+    type("create-pp", "fráza"); type("create-pp2", "fráza"); submit("g-create"); await wait(100);
+    ok(/no accents/.test($("create-msg").textContent), "a non-ASCII seed passphrase is refused");
+    type("create-pp", "my phrase"); type("create-pp2", "my phrase");
+    submit("g-create"); await until(() => visible("g-seed"), "seed");
     ok(document.querySelectorAll("#seed-words li").length === 24, "24 words are shown");
+    ok(!$("seed-pp-note").classList.contains("hidden"), "the seed screen says the wallet has a passphrase");
+    ok($("create-pp").value === "" && $("create-pp2").value === "", "the passphrase fields are cleared");
     $("seed-next").click(); await wait(50);
     ok(!document.querySelector("#seed-words li"), "the words leave the page for the check");
     const inputs = [...document.querySelectorAll("#confirm-fields input")];
@@ -177,6 +187,30 @@
     const W = "cabin velvet orbit ladder museum quiet harbor signal copper lantern fabric meadow rocket pencil window forest anchor marble silver tunnel garden bridge planet candle".split(" ");
     inputs.forEach((i) => (i.value = " " + W[+i.dataset.i].toUpperCase() + " ")); submit("g-confirm"); await until(() => visible("tabs"), "main");
     ok(visible("tab-home"), "the right words open the wallet");
+    done();
+  } else if (flags.has("t-restore")) {
+    const W = "cabin velvet orbit ladder museum quiet harbor signal copper lantern fabric meadow rocket pencil window forest anchor marble silver tunnel garden bridge planet candle";
+    // mock.js: ME is the wallet of the bare words, OTHER the one it gives with a passphrase.
+    const ME = "tpowm1qvlcvh7ekwxyyaxyffgrm0zuvn4cf5xeekzfvergtl6kuevw74r4s9qxtff", OTHER = "tpowm1q9x4f8t2mzk7ha2c0m3d9kq5wj8r6n4ptl0vyx3ceu7hgs2dacfk4e22acd";
+    const text = (id) => $(id).textContent.replace(/\s/g, "");
+    const restore = async (pp) => {
+      type("restore-words", W); type("restore-name", "restored"); type("restore-pass", "longenough"); type("restore-pass2", "longenough");
+      type("restore-pp", pp); type("restore-pp2", pp); submit("g-restore");
+      await until(() => visible("g-restored"), "the first-address check");
+    };
+    await until(() => visible("g-welcome"), "welcome");
+    document.querySelector('[data-go="g-restore"]').click();
+    await restore("");
+    ok(text("restored-addr") === ME, "the check shows the restored wallet's first address");
+    ok(/seed passphrase \(Advanced\)/.test($("restored-note").textContent), "without a passphrase it points at the Advanced field");
+    $("restored-again").click(); await until(() => visible("g-restore"), "back to the form");
+    ok(!M.loaded.length && $("restore-name").value === "restored-2", "restore again closes that wallet and asks for a new name");
+    await restore("my phrase");
+    ok(text("restored-addr") === OTHER, "with a passphrase the check shows that wallet's address");
+    ok(/different, empty wallet/.test($("restored-note").textContent), "and says a wrong passphrase is another, empty wallet");
+    ok($("restore-pp").value === "" && $("restore-pp2").value === "", "the passphrase fields are cleared");
+    $("restored-next").click(); await until(() => visible("tabs"), "main");
+    ok(visible("tab-home"), "It matches opens the wallet");
     done();
   } else {
     // screenshots

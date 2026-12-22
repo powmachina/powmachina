@@ -121,7 +121,7 @@ func TestGateFloodFromOneGroupDoesNotStarveOthers(t *testing.T) {
 }
 
 // Unfinished handshakes have a cap — an attacker that opens a connection and stays silent does not
-// occupy more than 16 places.
+// occupy more than MaxPending places.
 func TestGateLimitsPending(t *testing.T) {
 	g, now := testGate()
 	var ok int
@@ -133,6 +133,35 @@ func TestGateLimitsPending(t *testing.T) {
 	}
 	if ok != DefaultGateConfig().MaxPending {
 		t.Fatalf("%d hanging handshakes passed, the cap is %d", ok, DefaultGateConfig().MaxPending)
+	}
+}
+
+// A few machines of one network that connect and say nothing hold only their network's places.
+func TestGateLimitsPendingOfOneGroup(t *testing.T) {
+	g, now := testGate()
+	limit := DefaultGateConfig().MaxPendingPerGroup
+	var held []*Ticket
+	for i := range 8 {
+		now = now.Add(10 * time.Second)
+		if tk, why := g.Admit(v4(fmt.Sprintf("50.1.0.%d", i+1), 40000), now); tk != nil {
+			held = append(held, tk)
+		} else if why != GatePendingGroup {
+			t.Fatalf("connection %d refused for %q", i, why)
+		}
+	}
+	if len(held) != limit {
+		t.Fatalf("%d silent connections of one network passed, the cap is %d", len(held), limit)
+	}
+	held[0].Established() // finished: its place among the unfinished ones is free
+	held[1].Release()     // hung up: so is this one
+	for i := range 2 {
+		now = now.Add(10 * time.Second)
+		if tk, why := g.Admit(v4(fmt.Sprintf("50.1.1.%d", i+1), 40000), now); tk == nil {
+			t.Fatalf("a freed place was not given out: %s", why)
+		}
+	}
+	if tk, _ := g.Admit(v4("50.1.2.1", 40000), now.Add(10*time.Second)); tk != nil {
+		t.Fatal("more than the cap passed after the release")
 	}
 }
 

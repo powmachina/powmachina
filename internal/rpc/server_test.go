@@ -191,7 +191,10 @@ func (f *fakeBackend) FinalityStatus() FinalityStatus {
 		PendingBlock: [32]byte{8}, Members: 3, Total: 1000, Signed: 700, Own: 250}
 }
 func (f *fakeBackend) StratumInfo() (any, error) { return nil, errors.New("no") }
-func (f *fakeBackend) ChecksEveryShare() bool    { return true }
+func (f *fakeBackend) SaveSnapshot() (string, uint64, [32]byte, error) {
+	return "", 0, [32]byte{}, errors.New("no")
+}
+func (f *fakeBackend) ChecksEveryShare() bool { return true }
 func (f *fakeBackend) HashrateSeries(_, _, _ int) chain.HashrateSeries {
 	return chain.HashrateSeries{WindowBlocks: 12, Lanes: map[mh.Lane][]chain.HashratePoint{
 		mh.LaneC: {{Time: 1_800_000_000, Hashrate: big.NewInt(12_345)}},

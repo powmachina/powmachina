@@ -115,3 +115,16 @@ func TestHostPort(t *testing.T) {
 		}
 	}
 }
+
+// The chain pays for shares, solo and through a pool alike: the setup must not promise the finder a block.
+func TestWizardTellsHowSoloIsPaid(t *testing.T) {
+	_, out := wiz(t, rig, "1", "2", "", "", testAddr(t, "powm"), "3", "", "n")
+	for _, s := range []string{"credits your shares", "no bonus for finding a block", "light takes no shares", "a fee of its own"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("the setup does not say %q", s)
+		}
+	}
+	if strings.Contains(out, "all yours") || strings.Contains(out, "rarely") {
+		t.Error("the setup says a found block belongs to its finder")
+	}
+}

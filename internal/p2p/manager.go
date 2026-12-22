@@ -55,6 +55,10 @@ type Manager struct {
 	now   func() time.Time
 	// OnBan is called after every ban (outside the lock) — the node writes the firewall file from it.
 	OnBan func()
+	// Drop is called for a peer that lost its slot, by a ban or to make room for another (outside
+	// the lock) — the node closes its connection. Without it the peer would leave the count and
+	// go on being served.
+	Drop func(Address)
 }
 
 func NewManager(cfg ManagerConfig, addrs *AddrMan, nonce uint64) *Manager {
@@ -181,6 +185,14 @@ func (m *Manager) outboundGroupsLocked() map[string]bool {
 
 // Add files a new connection into a slot. With full inbound slots it returns a peer to evict.
 func (m *Manager) Add(p *Peer) (evict *Peer, err error) {
+	evict, err = m.add(p)
+	if evict != nil && m.Drop != nil {
+		m.Drop(evict.Addr)
+	}
+	return evict, err
+}
+
+func (m *Manager) add(p *Peer) (evict *Peer, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -274,6 +286,16 @@ func (m *Manager) Ban(addr Address) {
 	if hook != nil {
 		hook()
 	}
+	if m.Drop != nil {
+		m.Drop(addr)
+	}
+}
+
+// Holds says whether a peer still has its slot.
+func (m *Manager) Holds(p *Peer) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.peers[p.Addr.key()] == p
 }
 
 // ActiveBans returns the valid bans as IP addresses and networks — for the firewall.

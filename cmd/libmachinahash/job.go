@@ -207,12 +207,13 @@ func mh_job_reward(jobHandle C.ulonglong, out *C.longlong) C.int {
 		return errNoContext
 	}
 	jb := v.(*job)
-	if len(jb.j.Txs) == 0 {
+	coinbase := jb.j.Coinbase()
+	if coinbase == nil {
 		setErr("the job has no coinbase")
 		return errHashFailed
 	}
 	var total int64
-	for _, o := range jb.j.Txs[0].Outputs {
+	for _, o := range coinbase.Outputs {
 		if bytes.Equal(o.Script, jb.payout) {
 			total += o.Value
 		}

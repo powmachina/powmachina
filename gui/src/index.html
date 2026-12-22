@@ -45,6 +45,11 @@
     <label class="fld"><span>Name</span><div class="in"><input id="create-name" value="wallet" spellcheck="false" maxlength="40"></div><div class="msg">Only used as the file name on this computer.</div></label>
     <label class="fld"><span>Password</span><div class="in"><input id="create-pass" type="password" autocomplete="new-password"></div><div class="msg">At least 8 characters. You type it every time you send.</div></label>
     <label class="fld"><span>Password again</span><div class="in"><input id="create-pass2" type="password" autocomplete="new-password"></div><div class="msg" id="create-msg"></div></label>
+    <details id="create-adv"><summary>Advanced: seed passphrase</summary>
+      <p>An extra secret added to the 24 words. The same words with another passphrase open another wallet, so write it down next to the words: without it they restore an empty wallet, and nobody can recover it for you. Leave it empty if you are not sure.</p>
+      <label class="fld"><span>Seed passphrase</span><div class="in"><input id="create-pp" type="password" autocomplete="off" spellcheck="false"></div></label>
+      <label class="fld"><span>Seed passphrase again</span><div class="in"><input id="create-pp2" type="password" autocomplete="off" spellcheck="false"></div><div class="msg">Letters, digits, punctuation and spaces inside it (no accents, no space at either end).</div></label>
+    </details>
     <div class="btns"><button type="submit" class="btn p" id="create-go">Create wallet</button><button type="button" class="btn" data-go="g-welcome">Back</button></div>
   </form>
 
@@ -52,6 +57,7 @@
     <h2>Write these 24 words down.</h2>
     <p class="sub">On paper, in this order. Not a photo, not a file. Whoever has the words has the coins — and nobody, including us, can bring them back for you.</p>
     <ol class="words" id="seed-words"></ol>
+    <p class="sub hidden" id="seed-pp-note"><b>This wallet also has a seed passphrase.</b> It is not shown here: keep it written down with the words. The words alone restore a different, empty wallet.</p>
     <div class="btns"><button class="btn p" id="seed-next">I wrote them down</button></div>
   </div>
 
@@ -63,12 +69,25 @@
     <div class="btns"><button type="submit" class="btn p">Check</button><button type="button" class="btn" id="confirm-back">Show the words again</button></div>
   </form>
 
+  <div id="g-restored" class="pane wide hidden">
+    <h2>Is this your first address?</h2>
+    <p class="sub">The restored wallet's first address. Compare it with the first address you had before — the highlighted start and end are enough.</p>
+    <div class="bigaddr boxed" id="restored-addr"></div>
+    <p class="sub" id="restored-note">If it is different, the words are not the ones this wallet was created with.</p>
+    <div class="btns"><button class="btn p" id="restored-next">It matches — open the wallet</button><button class="btn" id="restored-again">It is different — restore again</button></div>
+  </div>
+
   <form id="g-restore" class="pane wide hidden" autocomplete="off">
     <h2>Restore from recovery words</h2>
     <label class="fld"><span>Your 24 words</span><div class="in"><textarea id="restore-words" rows="3" spellcheck="false" autocapitalize="off"></textarea></div><div class="msg" id="restore-count">Separated by spaces. Pasting all of them at once works.</div></label>
     <label class="fld"><span>Name</span><div class="in"><input id="restore-name" value="restored" spellcheck="false" maxlength="40"></div></label>
     <label class="fld"><span>New password</span><div class="in"><input id="restore-pass" type="password" autocomplete="new-password"></div><div class="msg">It only protects the file on this computer, so it may differ from the old one.</div></label>
     <label class="fld"><span>Password again</span><div class="in"><input id="restore-pass2" type="password" autocomplete="new-password"></div><div class="msg" id="restore-msg"></div></label>
+    <details id="restore-adv"><summary>Advanced: seed passphrase</summary>
+      <p>Only if the wallet was created with a seed passphrase. A wrong one is not an error: it opens a different, empty wallet — check the first address after restoring.</p>
+      <label class="fld"><span>Seed passphrase</span><div class="in"><input id="restore-pp" type="password" autocomplete="off" spellcheck="false"></div></label>
+      <label class="fld"><span>Seed passphrase again</span><div class="in"><input id="restore-pp2" type="password" autocomplete="off" spellcheck="false"></div><div class="msg">Letters, digits, punctuation and spaces inside it (no accents, no space at either end).</div></label>
+    </details>
     <div class="btns"><button type="submit" class="btn p" id="restore-go">Restore wallet</button><button type="button" class="btn" data-go="g-welcome">Back</button></div>
   </form>
 

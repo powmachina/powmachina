@@ -108,12 +108,13 @@ async fn rpc_call(
         .ok_or_else(|| "the wallet is not running yet".to_string())?;
 
     let path = match wallet.as_deref() {
-        Some(w) if !w.is_empty() => format!("/wallet/{w}"),
+        Some(w) if !w.is_empty() => format!("/wallet/{}", path_segment(w)),
         _ => "/".to_string(),
     };
     let body = serde_json::json!({"jsonrpc":"1.0","id":"ui","method":method,"params":params});
+    let wait = read_timeout(&method);
     let out = tauri::async_runtime::spawn_blocking(move || {
-        post_json(&rpc.url, &path, &rpc.token, &body.to_string())
+        post_json(&rpc.url, &path, &rpc.token, &body.to_string(), wait)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -130,6 +131,28 @@ async fn rpc_call(
         }
     }
     Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
+}
+
+/// path_segment percent-encodes a wallet's name for the request line. The name is a file name: a
+/// space in it would end the path right there, and the server answers such a request with HTTP 400.
+fn path_segment(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// read_timeout is how long the page waits for a reply. Reading the whole chain again or sending
+/// hundreds of coins takes minutes; giving up earlier would show a failure for something that
+/// goes on and succeeds.
+fn read_timeout(method: &str) -> std::time::Duration {
+    let slow = matches!(method, "rescanblockchain" | "importprivkey" | "sweepall");
+    std::time::Duration::from_secs(if slow { 3600 } else { 120 })
 }
 
 /// quote_decimals turns every JSON number with a fraction or an exponent into a string holding
@@ -182,11 +205,17 @@ fn quote_decimals(json: &str) -> String {
 /// Hand-written, with no HTTP crate: this is a connection to `127.0.0.1`, with a body whose
 /// length we know, answered by **our own** server. Pulling in reqwest and a whole TLS stack
 /// for that would cost more than forty lines that do exactly this and nothing else.
-fn post_json(url: &str, path: &str, token: &str, body: &str) -> Result<String, String> {
+fn post_json(
+    url: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+    wait: std::time::Duration,
+) -> Result<String, String> {
     use std::io::{Read, Write};
     let addr = url.trim_start_matches("http://");
     let mut sock = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(120)))
+    sock.set_read_timeout(Some(wait))
         .map_err(|e| e.to_string())?;
 
     // Headers are built line by line and joined with CRLF on purpose: a multi-line string
@@ -448,17 +477,15 @@ fn spawn_node(
             }
             // The node reports its RPC address only once the system assigns it. Starting
             // the wallet earlier would point it at a port that does not exist.
-            if line.contains("RPC listening on ") {
-                if let Some(addr) = listen_addr(&line) {
-                    eprintln!("[gui] node listening on {addr}");
-                    if let Some(state) = h.try_state::<Backend>() {
-                        let first = state.node.lock().unwrap().replace(addr.clone()).is_none();
-                        if first {
-                            let wtoken = new_token();
-                            if let Err(e) = spawn_wallet(&h, &net, &wtoken, &node_token) {
-                                *state.startup_error.lock().unwrap() = Some("The wallet backend could not start. Close the app and try again.".into());
-                                eprintln!("[gui] the wallet failed to start: {e}");
-                            }
+            if let Some(addr) = listen_addr(&line, "RPC listening on ") {
+                if let Some(state) = h.try_state::<Backend>() {
+                    let first = set_once(&mut state.node.lock().unwrap(), addr.clone());
+                    if first {
+                        eprintln!("[gui] node listening on {addr}");
+                        let wtoken = new_token();
+                        if let Err(e) = spawn_wallet(&h, &net, &wtoken, &node_token) {
+                            *state.startup_error.lock().unwrap() = Some("The wallet backend could not start. Close the app and try again.".into());
+                            eprintln!("[gui] the wallet failed to start: {e}");
                         }
                     }
                 }
@@ -513,6 +540,7 @@ fn spawn_wallet(
     let h = handle.clone();
     let net = net.to_string();
     let token = token.to_string();
+    let intro = format!("wallet-rpc ({net}) listening on ");
     tauri::async_runtime::spawn(async move {
         while let Some(ev) = rx.recv().await {
             let line = match &ev {
@@ -527,42 +555,62 @@ fn spawn_wallet(
                 _ => continue,
             };
             eprint!("[wallet-rpc] {line}");
-            if line.contains("wallet-rpc") && line.contains("listening on ") {
-                if let Some(addr) = listen_addr(&line) {
-                    let rpc = Rpc {
-                        url: format!("http://{addr}"),
-                        token: token.clone(),
-                        network: net.clone(),
-                    };
-                    if let Some(state) = h.try_state::<Backend>() {
-                        state.rpc.lock().unwrap().replace(rpc.clone());
+            if let Some(addr) = listen_addr(&line, &intro) {
+                let rpc = Rpc {
+                    url: format!("http://{addr}"),
+                    token: token.clone(),
+                    network: net.clone(),
+                };
+                if let Some(state) = h.try_state::<Backend>() {
+                    if !set_once(&mut state.rpc.lock().unwrap(), rpc) {
+                        continue;
                     }
-                    eprintln!("[gui] wallet listening on http://{addr}");
-                    let _ = h.emit(
-                        "wallet-rpc-ready",
-                        RpcInfo { ready: true, network: rpc.network.clone(), startup: None, startup_error: None },
-                    );
                 }
+                eprintln!("[gui] wallet listening on http://{addr}");
+                let _ = h.emit(
+                    "wallet-rpc-ready",
+                    RpcInfo { ready: true, network: net.clone(), startup: None, startup_error: None },
+                );
             }
         }
     });
     Ok(())
 }
 
-/// listen_addr pulls `host:port` out of the line a sidecar prints when it starts listening.
-fn listen_addr(line: &str) -> Option<String> {
-    let rest = line.split("listening on ").nth(1)?;
-    let addr = rest.split_whitespace().next()?.trim_end_matches(',');
-    if addr.contains(':') {
-        Some(addr.to_string())
-    } else {
-        None
+/// listen_addr reads the address from the line a sidecar prints when it starts listening:
+/// date, time, `intro`, address.
+///
+/// The passwords and the recovery words are sent to this address, and the same log carries text
+/// the node wrote, which may be somebody else's. So the line has to begin with exactly this, and
+/// the address has to be one on this computer.
+fn listen_addr(line: &str, intro: &str) -> Option<String> {
+    let mut parts = line.splitn(3, ' ');
+    let (date, time) = (parts.next()?, parts.next()?);
+    let digits_and = |s: &str, sep: char| {
+        !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == sep)
+    };
+    if !digits_and(date, '/') || !digits_and(time, ':') {
+        return None;
     }
+    let rest = parts.next()?.strip_prefix(intro)?;
+    let addr: std::net::SocketAddr =
+        rest.split_whitespace().next()?.trim_end_matches(',').parse().ok()?;
+    (addr.ip().is_loopback() && addr.port() != 0).then(|| addr.to_string())
+}
+
+/// set_once fills an empty slot and says whether it did. A sidecar starts listening once; a second
+/// address in its output is not from it.
+fn set_once<T>(slot: &mut Option<T>, value: T) -> bool {
+    let empty = slot.is_none();
+    if empty {
+        *slot = Some(value);
+    }
+    empty
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{http_body, listen_addr, quote_decimals};
+    use super::{http_body, listen_addr, path_segment, quote_decimals, set_once};
 
     #[test]
     fn mainnet_starts_the_sidecars_without_a_network_flag() {
@@ -658,7 +706,49 @@ mod tests {
     #[test]
     fn reads_address_from_log_line() {
         let line = "2026/10/04 22:11:02 wallet-rpc (testnet) listening on 127.0.0.1:41234, wallets: , walletpassphrase required: true";
-        assert_eq!(listen_addr(line).as_deref(), Some("127.0.0.1:41234"));
-        assert!(listen_addr("anything else").is_none());
+        let intro = "wallet-rpc (testnet) listening on ";
+        assert_eq!(listen_addr(line, intro).as_deref(), Some("127.0.0.1:41234"));
+        assert!(listen_addr(line, "wallet-rpc (mainnet) listening on ").is_none());
+        assert!(listen_addr("anything else", intro).is_none());
+        let node = "2026/10/04 22:11:02 RPC listening on 127.0.0.1:41233\n";
+        assert_eq!(listen_addr(node, "RPC listening on ").as_deref(), Some("127.0.0.1:41233"));
+        let v6 = "2026/10/04 22:11:02 RPC listening on [::1]:41233";
+        assert_eq!(listen_addr(v6, "RPC listening on ").as_deref(), Some("[::1]:41233"));
+    }
+
+    #[test]
+    fn an_address_in_somebody_elses_text_is_not_taken() {
+        let intro = "wallet-rpc (mainnet) listening on ";
+        for line in [
+            // what a hostile node can get into the log: the text of its error
+            "2026/10/04 22:11:02 main: sync: node: wallet-rpc (mainnet) listening on 203.0.113.9:80",
+            "2026/10/04 22:11:02 main: sync: node: wallet-rpc (mainnet) listening on 127.0.0.1:80",
+            "wallet-rpc (mainnet) listening on 127.0.0.1:80",
+            // the right place in the line, but not this computer
+            "2026/10/04 22:11:02 wallet-rpc (mainnet) listening on 203.0.113.9:80, wallets: ",
+            "2026/10/04 22:11:02 wallet-rpc (mainnet) listening on 0.0.0.0:80, wallets: ",
+            "2026/10/04 22:11:02 wallet-rpc (mainnet) listening on localhost:80, wallets: ",
+            "2026/10/04 22:11:02 wallet-rpc (mainnet) listening on 127.0.0.1:80@203.0.113.9:80",
+            "2026/10/04 22:11:02 wallet-rpc (mainnet) listening on 127.0.0.1:0, wallets: ",
+            "2026/10/04 22:11:02 wallet-rpc (mainnet) listening on ",
+        ] {
+            assert!(listen_addr(line, intro).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_first_address_stays() {
+        let mut slot = None;
+        assert!(set_once(&mut slot, "127.0.0.1:1"));
+        assert!(!set_once(&mut slot, "127.0.0.1:2"));
+        assert_eq!(slot, Some("127.0.0.1:1"));
+    }
+
+    #[test]
+    fn a_wallet_name_is_encoded_for_the_request_line() {
+        assert_eq!(path_segment("wallet-1.dat_~"), "wallet-1.dat_~");
+        assert_eq!(path_segment("my wallet"), "my%20wallet");
+        assert_eq!(path_segment("a/b?c#d%\r\n"), "a%2Fb%3Fc%23d%25%0D%0A");
+        assert_eq!(path_segment("peňaženka"), "pe%C5%88a%C5%BEenka");
     }
 }

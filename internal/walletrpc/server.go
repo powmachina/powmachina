@@ -15,6 +15,7 @@
 package walletrpc
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -61,12 +62,15 @@ type Server struct {
 	// mu protects `wallets` and `order`. Since RPC can change them too (createwallet/loadwallet with
 	// `-allow-manage`), it is no longer enough that they were filled at startup: a write during the
 	// handling of another request would be a race over the map.
-	mu      sync.RWMutex
-	wallets map[string]*loaded
-	order   []string
-	node    wallet.Node
-	fwd     *nodeclient.Client // nil = no forwarding (tests)
-	token   string
+	mu sync.RWMutex
+	// manageMu: createwallet, restorewallet and loadwallet go one at a time, so a name found free is
+	// still free when the wallet is filed under it.
+	manageMu sync.Mutex
+	wallets  map[string]*loaded
+	order    []string
+	node     wallet.Node
+	fwd      *nodeclient.Client // nil = no forwarding (tests)
+	token    string
 	// FeePerKB is the fee rate (0 = the network minimum).
 	FeePerKB int64
 	// RequirePassphrase: signing (withdrawals, signraw, sweep, dumpprivkey) only after walletpassphrase.
@@ -309,6 +313,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(response{Error: &rpcError{codeParse, "parse error"}})
 			return
 		}
+		for _, rq := range reqs {
+			noDeadline(w, rq.Method)
+		}
 		out := make([]response, 0, len(reqs))
 		for _, rq := range reqs {
 			out = append(out, s.handle(r.URL.Path, rq))
@@ -321,7 +328,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(response{Error: &rpcError{codeParse, "parse error"}})
 		return
 	}
+	noDeadline(w, rq.Method)
 	_ = json.NewEncoder(w).Encode(s.handle(r.URL.Path, rq))
+}
+
+// slowMethods read the whole chain or sign for hundreds of coins, so they can outlast WriteTimeout. The
+// work is done all the same, and an answer cut off then reads as a failure.
+var slowMethods = map[string]bool{"rescanblockchain": true, "importprivkey": true, "sweepall": true}
+
+// noDeadline lifts the limit on writing the answer to a slow method.
+func noDeadline(w http.ResponseWriter, method string) {
+	if slowMethods[method] {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	}
 }
 
 func (s *Server) handle(path string, rq request) response {
@@ -373,7 +392,7 @@ var names = map[string][]string{
 	"listsinceblock":               {"blockhash", "target_confirmations", "include_watchonly", "include_removed"},
 	"dumpprivkey":                  {"address"},
 	"importprivkey":                {"privkey", "label", "rescan"},
-	"rescanblockchain":             {"start_height", "stop_height"},
+	"rescanblockchain":             {"start_height", "stop_height", "lookahead"},
 	"setlabel":                     {"address", "label"},
 	"getaddressesbylabel":          {"label"},
 	"getreceivedbyaddress":         {"address", "minconf"},
@@ -432,6 +451,18 @@ func (a args) present(i int) bool {
 	return i < len(a) && len(a[i]) > 0 && string(a[i]) != "null"
 }
 
+// unset: the parameter is missing, or has the value that means the same (null, false, "", [] or {}).
+func (a args) unset(i int) bool {
+	if !a.present(i) {
+		return true
+	}
+	switch strings.Join(strings.Fields(string(a[i])), "") {
+	case "false", `""`, "[]", "{}":
+		return true
+	}
+	return false
+}
+
 func (a args) str(i int, def string) (string, error) {
 	if !a.present(i) {
 		return def, nil
@@ -463,6 +494,18 @@ func (a args) boolean(i int, def bool) (bool, error) {
 		return false, &rpcError{codeInvalidParam, fmt.Sprintf("parameter %d must be a boolean", i+1)}
 	}
 	return v, nil
+}
+
+// setLookahead widens a wallet's lookahead by the parameter `i`.
+func setLookahead(w *wallet.Wallet, a args, i int) error {
+	n, err := a.uint(i, 0)
+	if err != nil {
+		return err
+	}
+	if n > wallet.MaxLookahead {
+		return &rpcError{codeInvalidParam, fmt.Sprintf("lookahead can be at most %d", wallet.MaxLookahead)}
+	}
+	return w.SetLookahead(uint32(n))
 }
 
 // amountOf reads an amount from a number or a string — as text, without a float.
@@ -601,6 +644,12 @@ func (s *walletCtx) dispatch(method string, a args) (any, error) {
 		from, err := a.uint(0, 0)
 		if err != nil {
 			return nil, err
+		}
+		// Not in bitcoind: how many unused addresses in a row the scan looks beyond (0 = the default).
+		if a.present(2) {
+			if err := setLookahead(s.w, a, 2); err != nil {
+				return nil, err
+			}
 		}
 		if err := s.w.Rescan(from); err != nil {
 			return nil, err
@@ -755,7 +804,9 @@ func (s *walletCtx) sendToAddress(a args) (any, error) {
 	if !a.present(1) {
 		return nil, &rpcError{codeInvalidParam, "amount is required"}
 	}
-	if sub, _ := a.boolean(4, false); sub {
+	if sub, err := a.boolean(4, false); err != nil {
+		return nil, err
+	} else if sub {
 		return nil, &rpcError{codeInvalidParam, "subtractfeefromamount is not supported"}
 	}
 	p, err := s.payment(addr, a[1])
@@ -765,13 +816,52 @@ func (s *walletCtx) sendToAddress(a args) (any, error) {
 	return s.send([]wallet.Payment{p})
 }
 
+// amountsOf reads sendmany's {address: amount}. An address that is there twice is refused, as in bitcoind:
+// a JSON map would keep the last amount and quietly pay less than was asked for.
+func amountsOf(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	bad := &rpcError{codeInvalidParam, "amounts must be an object {address: amount}"}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, bad
+	}
+	out := make(map[string]json.RawMessage)
+	for dec.More() {
+		t, err := dec.Token()
+		addr, ok := t.(string)
+		var amount json.RawMessage
+		if err != nil || !ok || dec.Decode(&amount) != nil {
+			return nil, bad
+		}
+		if _, dup := out[addr]; dup {
+			return nil, duplicated(addr)
+		}
+		out[addr] = amount
+	}
+	if len(out) == 0 {
+		return nil, bad
+	}
+	return out, nil
+}
+
+func duplicated(addr string) error {
+	return &rpcError{codeInvalidParam, "Invalid parameter, duplicated address: " + addr}
+}
+
 func (s *walletCtx) sendMany(a args) (any, error) {
 	if !a.present(1) {
 		return nil, &rpcError{codeInvalidParam, "amounts is required"}
 	}
-	var amounts map[string]json.RawMessage
-	if err := json.Unmarshal(a[1], &amounts); err != nil || len(amounts) == 0 {
-		return nil, &rpcError{codeInvalidParam, "amounts must be an object {address: amount}"}
+	// bitcoind has more parameters here (subtractfeefrom, replaceable, conf_target, …). Whoever sets one
+	// means the payment to go out differently than this server would send it.
+	for i := 4; i < len(a); i++ {
+		if !a.unset(i) {
+			return nil, &rpcError{codeInvalidParam, fmt.Sprintf(
+				"sendmany: parameter %d is not supported (dummy, amounts, minconf and comment are)", i+1)}
+		}
+	}
+	amounts, err := amountsOf(a[1])
+	if err != nil {
+		return nil, err
 	}
 	addrs := make([]string, 0, len(amounts))
 	for addr := range amounts {
@@ -779,11 +869,16 @@ func (s *walletCtx) sendMany(a args) (any, error) {
 	}
 	sort.Strings(addrs) // the output order is independent of the order in the JSON map
 	pays := make([]wallet.Payment, 0, len(addrs))
+	paid := make(map[[32]byte]bool, len(addrs))
 	for _, addr := range addrs {
 		p, err := s.payment(addr, amounts[addr])
 		if err != nil {
 			return nil, err
 		}
+		if paid[p.To] { // the same address in upper case, say
+			return nil, duplicated(addr)
+		}
+		paid[p.To] = true
 		pays = append(pays, p)
 	}
 	return s.send(pays)

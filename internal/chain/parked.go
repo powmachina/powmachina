@@ -13,8 +13,8 @@ import "errors"
 //
 // A block whose body does not come is therefore parked: it stays in the chain, its body keeps being
 // asked for, headers that grow out of it keep being accepted, but neither it nor anything above it
-// can be the tip. The tip falls back to the heaviest branch that is not parked, and mining goes on
-// there. When the body arrives, the block is unparked and competes for the tip like any other
+// can be the tip. The tip falls back to the block below it, or to a branch that beats that one under
+// the reorg rules, and mining goes on there. When the body arrives, the block is unparked and competes for the tip like any other
 // branch, under the same reorg rules.
 //
 // Unlike an invalid mark, a parked one is a guess about the network, not a fact about the block. It
@@ -39,15 +39,15 @@ func (hc *HeaderChain) Park(id [32]byte) (newTip [32]byte, changed bool, err err
 	}
 	hc.parked[id] = true
 
-	old := hc.tip
-	hc.tip = hc.bestValidLocked()
-	return hc.tip.id, hc.tip != old, nil
+	changed = hc.reselectLocked()
+	return hc.tip.id, changed, nil
 }
 
 // Unpark lets a block compete for the tip again. It reports whether the tip moved.
 //
-// The branch does not get the tip back for free: it has to win it the way a competing branch does,
-// through maybeReorgLocked — heavier, within the reorg limit, not below finality.
+// The branch does not get the tip back for free: it has to win it the way a competing branch does —
+// heavier, within the reorg limit, not below finality. A heavier branch those rules refuse does not
+// stand in its way.
 func (hc *HeaderChain) Unpark(id [32]byte) (bool, error) {
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
@@ -55,11 +55,51 @@ func (hc *HeaderChain) Unpark(id [32]byte) (bool, error) {
 		return false, nil
 	}
 	delete(hc.parked, id)
-	best := hc.bestValidLocked()
-	if best == hc.tip || best.work.Cmp(hc.tip.work) <= 0 {
-		return false, nil
+	return hc.reselectLocked(), nil
+}
+
+// ForgetLostParked drops the parked blocks whose branch can never be the active one again: it forks
+// below the reorg limit, or leaves the finalized block behind. Nobody needs their bodies, and one old
+// parked block makes every question about the others walk down to it. It returns how many it dropped.
+func (hc *HeaderChain) ForgetLostParked() int {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+	if len(hc.parked) == 0 || !hc.anchoredLocked() {
+		return 0
 	}
-	return hc.maybeReorgLocked(best)
+	dropped := 0
+	for id := range hc.parked {
+		n := hc.byID[id]
+		if n == nil {
+			continue
+		}
+		fork := hc.forkPointBoundedLocked(n, ReorgLimit+1)
+		if fork != nil && !hc.leavesFinalityLocked(n, fork) {
+			continue // it may still win
+		}
+		if hc.belowFinalizedLocked(n) {
+			continue // the way back to the finalized block leads through it
+		}
+		delete(hc.parked, id)
+		dropped++
+	}
+	return dropped
+}
+
+// belowFinalizedLocked says whether a block is the finalized one or an ancestor of it.
+func (hc *HeaderChain) belowFinalizedLocked(n *node) bool {
+	if hc.finality == nil {
+		return false
+	}
+	height, id, ok := hc.finality.Finalized()
+	if !ok || n.height > height {
+		return false
+	}
+	a := hc.byID[id]
+	for a != nil && a.height > n.height {
+		a = hc.byID[a.header.PrevBlock]
+	}
+	return a == n
 }
 
 // IsParked says whether this very block is parked (not whether it grows out of one).

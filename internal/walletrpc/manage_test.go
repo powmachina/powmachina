@@ -179,3 +179,45 @@ func TestOnWalletAddedFiresForRuntimeWallets(t *testing.T) {
 		t.Fatal("OnWalletAdded was not called — the wallet would not scan blocks")
 	}
 }
+
+// A wallet with a BIP39 passphrase: the same words restore it only with the same passphrase, getseed
+// says the words alone are not the backup and never returns the passphrase itself.
+func TestPassphraseWalletOverRPC(t *testing.T) {
+	e, dir := manageEnv(t)
+	var created struct {
+		Address    string `json:"address"`
+		Mnemonic   string `json:"mnemonic"`
+		Passphrase bool   `json:"passphrase"`
+	}
+	if err := json.Unmarshal(e.ok("createwallet", filepath.Join(dir, "a.wallet"), "password", "my phrase"), &created); err != nil {
+		t.Fatal(err)
+	}
+	if !created.Passphrase {
+		t.Error("createwallet did not report the passphrase")
+	}
+	raw := string(e.ok("getseed", "a", "password"))
+	if strings.Contains(raw, "my phrase") || !strings.Contains(raw, `"passphrase":true`) {
+		t.Errorf("getseed = %s", raw)
+	}
+	e.ok("unloadwallet", "a")
+
+	addrOf := func(name string, params ...any) string {
+		var r struct {
+			Address string `json:"address"`
+		}
+		if err := json.Unmarshal(e.ok("restorewallet", params...), &r); err != nil {
+			t.Fatal(err)
+		}
+		e.ok("unloadwallet", name)
+		return r.Address
+	}
+	if a := addrOf("b", filepath.Join(dir, "b.wallet"), "x", created.Mnemonic, 0, "my phrase"); a != created.Address {
+		t.Fatalf("restore with the passphrase gave %s, want %s", a, created.Address)
+	}
+	if a := addrOf("c", filepath.Join(dir, "c.wallet"), "x", created.Mnemonic, 0); a == created.Address {
+		t.Fatal("the words without the passphrase restored the same wallet")
+	}
+	if r := e.call("createwallet", filepath.Join(dir, "d.wallet"), "password", "á"); r.Error == nil || r.Error.Code != codeInvalidParam {
+		t.Errorf("a non-ASCII passphrase: %+v", r.Error)
+	}
+}

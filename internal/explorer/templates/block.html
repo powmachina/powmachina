@@ -27,17 +27,35 @@
   <dt>nonce</dt><dd>{{$b.Nonce}}</dd>
   <dt>merkle root</dt><dd>{{$b.MerkleRoot}}</dd>
   <dt>version</dt><dd>{{$b.Version}}</dd>
-  {{if $b.Payout}}<dt>closed by</dt><dd>{{template "miner" $b.Payout}} <span class="dim">— its own share of weight {{$b.ShareWeight}}</span></dd>{{end}}
+  {{if $b.Payout}}<dt>closed by</dt><dd>{{template "miner" $b.Payout}} <span class="dim">— finding a block pays no bonus, it counts as one more share</span></dd>{{end}}
   {{if $b.PrevBlock}}<dt>previous</dt><dd><a href="{{url "/block/"}}{{$b.PrevBlock}}">{{$b.PrevBlock}}</a></dd>{{end}}
   {{if $b.NextBlock}}<dt>next</dt><dd><a href="{{url "/block/"}}{{$b.NextBlock}}">{{$b.NextBlock}}</a></dd>{{end}}
 </dl>
 
-{{with $b.Settlement}}
+{{with $b.Reward}}
+<h2>Reward</h2>
+<dl class="props">
+  <dt>subsidy</dt><dd>{{cogs .SubsidyCogs}} POWM</dd>
+  {{if .DevFeeCogs}}<dt>dev fee</dt><dd>{{cogs .DevFeeCogs}} POWM <span class="dim">— {{permille .DevFeePermille}} of the subsidy</span>{{if .DevFeeAddress}}, to <a class="mono" href="{{url "/address/"}}{{.DevFeeAddress}}">{{short .DevFeeAddress}}</a> <span class="dim">· dev fee</span>{{end}}</dd>{{end}}
+  {{if .PotCogs}}
+  <dt>transaction fees</dt><dd>{{cogs .FeesCogs}} POWM</dd>
+  {{if .ReturnedCogs}}<dt>returned</dt><dd>{{cogs .ReturnedCogs}} POWM <span class="dim">— dust credits of miners long gone</span></dd>{{end}}
+  <dt>into the pot</dt><dd>{{cogs .ToPotCogs}} POWM</dd>
+  <dt>pot</dt><dd>{{cogs .PotCogs}} POWM</dd>
+  {{if .PriceCogs}}<dt>price per unit</dt><dd>{{cogs .PriceCogs}} POWM <span class="dim">— the pot / {{.PotDivisor}}</span></dd>{{end}}
+  <dt>credited</dt><dd>{{cogs .PaidCogs}} POWM <span class="dim">— {{.Units}} units{{if .PriceCogs}} at that price, the rest stays in the pot{{else}}, the pot split between them{{end}}</span></dd>
+  {{else}}
+  <dt>into the pot</dt><dd>the rest and the transaction fees</dd>
+  {{end}}
+</dl>
+{{end}}
+
+{{with .Data.Credited}}{{if .Units}}
 <h2>Shares credited</h2>
-<p class="meta"><span>{{.Shares}} settled shares, {{.Units}} units, {{.MinerCount}} miners — every share is credited the same price per unit, the block's own share (above) too. The credit is paid out on-chain later, once it reaches the threshold.</span></p>
+<p class="meta"><span>{{.Shares}} shares, {{.Units}} units, {{.MinerCount}} miners — every unit is credited the same, the block's own share too. The credit is paid out on-chain later, once it reaches the threshold.</span></p>
 {{template "mosaic" .}}
 {{template "minertable" .}}
-{{end}}
+{{end}}{{end}}
 
 <h2>Transactions</h2>
 {{if .Data.Txs}}

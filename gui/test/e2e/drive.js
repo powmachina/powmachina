@@ -21,7 +21,7 @@
   const mine = async (n, address) => {
     const height = async () => Number((await window.__node("getinfo", {})).height);
     const target = (await height()) + n;
-    for (let tries = 0; tries < 200; tries++) {
+    for (let tries = 0; tries < 400; tries++) {
       const left = target - (await height());
       if (left <= 0) return;
       try { await window.__node("generatetoaddress", { nblocks: Math.min(4, left), address }); } catch { await wait(1500); }
@@ -46,6 +46,40 @@
     ok($("avail").textContent === "0.00", "a new wallet shows 0.00, not a dash: " + $("avail").textContent);
     ok(visible("home-empty"), "and says that an empty wallet is normal");
 
+    // ---- a wallet with a seed passphrase, restored through the page: a wrong passphrase is not an
+    // error but another wallet, so the page has to show the first address to compare
+    tab("settings"); await wait(200); $("set-close").click(); await until(() => visible("g-welcome"), "closed for the restore");
+    const PP = "e2e seed phrase";
+    const dir = await window.__TAURI__.core.invoke("default_wallet_dir");
+    const ppw = await rpc("createwallet", [dir + "/ppsrc", "pp wallet pass", PP]);
+    ok(ppw.passphrase === true, "createwallet reports the seed passphrase");
+    const ppWords = (await rpc("getseed", ["ppsrc", "pp wallet pass"])).mnemonic;
+    ok(!JSON.stringify(await rpc("getseed", ["ppsrc", "pp wallet pass"])).includes(PP), "getseed never hands out the passphrase");
+    await rpc("unloadwallet", ["ppsrc"]);
+    document.querySelector('[data-go="g-restore"]').click(); await wait(100);
+    const restoreAs = async (name, pp) => {
+      type("restore-words", ppWords); type("restore-name", name); type("restore-pass", PASS); type("restore-pass2", PASS);
+      type("restore-pp", pp); type("restore-pp2", pp); submit("g-restore");
+      await until(() => visible("g-restored") && /^rpowm1/.test(text("restored-addr")), "the first-address check for " + name, 60000);
+      return text("restored-addr");
+    };
+    ok((await restoreAs("ppbare", "")) !== ppw.address, "the words without the passphrase restore another wallet");
+    $("restored-again").click(); await until(() => visible("g-restore"), "back to the restore form");
+    ok(!(await rpc("listwallets")).includes("ppbare"), "restore again closes the wrong wallet");
+    ok((await restoreAs("pprest", PP)) === ppw.address, "with the passphrase the page shows the original first address");
+    $("restored-next").click(); await until(() => visible("tabs"), "the restored wallet opens");
+    tab("settings"); await wait(200); $("set-words").click(); await wait(100);
+    const wp2 = $("words-panel"); wp2.querySelector("input").value = PASS; submit(wp2.querySelector("form"));
+    await until(() => wp2.querySelectorAll(".words li").length === 24, "the restored wallet's words");
+    ok([...wp2.querySelectorAll(".words li")].map((l) => l.textContent).join(" ") === ppWords && /seed passphrase/.test(wp2.textContent),
+      "Settings shows the same words and says the passphrase is part of the backup");
+    // back to the e2e wallet for the rest of the run
+    tab("settings"); await wait(200); $("set-close").click(); await until(() => visible("g-welcome"), "closed after the restore");
+    document.querySelector('[data-go="g-open"]').click(); await wait(100);
+    type("open-path", dir + "/e2e"); type("open-pass", PASS); submit("g-open");
+    await until(() => visible("tabs") && text("side-addr") === addr, "the e2e wallet again");
+    ok(text("side-addr") === addr, "the first wallet opens again after the restores");
+
     // ---- the QR code, read back by a decoder that shares no code with the generator
     tab("receive"); await until(() => document.querySelector("#recv-qr svg path"), "QR code");
     if (window.jsQR) {
@@ -57,7 +91,9 @@
       ok(cells === dark, "what is drawn is that same code, module for module");
     }
 
-    // ---- mine to it: 104 blocks, so the first four rewards have matured and a hundred have not
+    // ---- mine to it. A block pays a Sharepool credit, not an output: the coinbase pays a key once its
+    // credit reaches 0.05 POWM and then not again for 2,880 blocks, and that payout matures after 400.
+    // So 104 blocks give exactly one payout, still on its way.
     await mine(104, addr);
     tab("home");
     // Wait for the wallet to have read every block, then for the page to show the wallet's numbers — the
@@ -68,27 +104,41 @@
     await until(() => same($("avail").textContent, bal.trusted) && visible("onway") && same($("onway-amt").textContent, bal.immature), "the balance arrives by itself", 30000);
     ok(same($("avail").textContent, bal.trusted), `Available is the wallet's own number: ${$("avail").textContent} = ${bal.trusted}`);
     ok(Number(bal.immature) > 0 && same($("onway-amt").textContent, bal.immature), `On the way is the immature balance: ${$("onway-amt").textContent}`);
-    ok(/unlocks in about 2 min/.test($("onway-sub").textContent), "the next reward is one block away: " + $("onway-sub").textContent);
+    const payout = (await rpc("listtransactions", ["*", 400], "e2e")).find((t) => t.category === "immature");
+    ok(payout && same($("onway-amt").textContent, payout.amount), "what is on the way is the one payout: " + (payout?.amount ?? "none"));
+    // the page's own wording (app.js dur) for the blocks the wallet says are left, 30 s a block
+    const durOf = (sec) => { const m = Math.max(1, Math.round(sec / 60)); return m < 60 ? m + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + (m % 60) + " min" : ""); };
+    const unlockText = () => "unlocks in about " + durOf(Number(payout?.blocks_to_maturity) * 30);
+    await until(() => $("onway-sub").textContent.includes(unlockText()), "the unlock time", 15000);
+    ok($("onway-sub").textContent.includes(unlockText()), `it unlocks when the wallet says (${payout?.blocks_to_maturity} blocks): ` + $("onway-sub").textContent);
     tab("activity");
-    await until(() => document.querySelectorAll("#act-list .row").length === 104, "the wallet catches up with all 104 blocks", 60000);
-    ok(document.querySelectorAll("#act-list .row").length === 104, "all 104 rewards are listed: " + document.querySelectorAll("#act-list .row").length);
+    await until(() => document.querySelectorAll("#act-list .row").length === 1, "the payout in the activity", 60000);
+    ok(document.querySelectorAll("#act-list .row").length === 1, "one payout is listed, not one row per block: " + document.querySelectorAll("#act-list .row").length);
     await until(() => document.querySelector("#act-list .tag"), "lane tags from the node", 30000);
     ok(/GPU|CPU/.test(document.querySelector("#act-list .tag")?.textContent || ""), "rewards carry the lane the node reports");
 
+    // ---- let it mature: then it is available, and nothing is on the way
+    await mine(Number(payout.blocks_to_maturity), addr);
+    const tip2 = Number((await window.__node("getinfo", {})).height);
+    await until(async () => Number((await rpc("getwalletinfo", [], "e2e")).height) >= tip2, "the wallet reads the maturing blocks", 90000);
+    tab("home");
+    await until(() => same($("avail").textContent, payout.amount), "the payout becomes available", 30000);
+    ok(same($("avail").textContent, payout.amount) && Number((await rpc("getbalances", [], "e2e")).mine.trusted) === Number(payout.amount),
+      `after ${payout.blocks_to_maturity} more blocks the payout is available: ${$("avail").textContent}`);
+
     // ---- somebody to pay: a second wallet, made directly
-    const dir = await window.__TAURI__.core.invoke("default_wallet_dir");
     const dest = await rpc("createwallet", [dir + "/dest", "another password"]);
     const destBal = async () => Number(await rpc("getbalance", [], "dest"));
 
-    // ---- send 0.5: what the check screen shows is what the chain then records
+    // ---- send 0.01: what the check screen shows is what the chain then records
     tab("send"); await wait(200);
     type("send-to", addr); ok(/your own address/.test($("m-to").textContent), "paying yourself is caught");
-    type("send-to", dest.address.slice(0, -1) + (dest.address.endsWith("q") ? "p" : "q")); type("send-amt", "0.5"); submit("send-1"); await wait(1500);
+    type("send-to", dest.address.slice(0, -1) + (dest.address.endsWith("q") ? "p" : "q")); type("send-amt", "0.01"); submit("send-1"); await wait(1500);
     ok(visible("send-1") && /typo/.test($("m-to").textContent), "one wrong character is caught by the wallet's checksum");
     type("send-to", dest.address); submit("send-1");
     await until(() => visible("send-2"), "the check screen");
     const fee = num($("chk-fee").textContent);
-    ok(Number(fee) > 0 && same($("chk-amt").textContent, "0.5"), `the real fee is shown before the password: ${fee}`);
+    ok(Number(fee) > 0 && same($("chk-amt").textContent, "0.01"), `the real fee is shown before the password: ${fee}`);
     type("send-pass", "not the password"); submit("send-2");
     await until(() => /isn't right/.test($("m-pass").textContent), "the wrong send password is answered");
     ok(visible("send-2") && /isn't right/.test($("m-pass").textContent), "a wrong password sends nothing");
@@ -96,11 +146,11 @@
     await until(() => visible("send-3"), "sent", 30000);
     const txid = $("sent-txid").textContent;
     const tx = await rpc("gettransaction", [txid], "e2e");
-    ok(Number(tx.amount) === -0.5 && same(fee, String(-Number(tx.fee))), `the wallet recorded −0.5 and the fee that was shown (${tx.fee})`);
+    ok(Number(tx.amount) === -0.01 && same(fee, String(-Number(tx.fee))), `the wallet recorded −0.01 and the fee that was shown (${tx.fee})`);
     ok((await rpc("getwalletinfo", [], "e2e")).unlocked_until === 0, "the wallet is locked again after sending");
     await mine(1, dest.address);
-    await until(async () => (await destBal()) === 0.5, "the payment arrives", 30000);
-    ok((await destBal()) === 0.5, "the other wallet received exactly 0.5");
+    await until(async () => (await destBal()) === 0.01, "the payment arrives", 30000);
+    ok((await destBal()) === 0.01, "the other wallet received exactly 0.01");
     ok((await rpc("listtransactions", ["*", 400], "e2e")).filter((t) => t.category === "send").length === 1, "two clicks on Send made one payment");
 
     // ---- send everything: the plan is what happens
@@ -112,8 +162,8 @@
     type("send-pass", PASS); submit("send-2");
     await until(() => visible("send-3"), "everything sent", 30000);
     await mine(1, dest.address);
-    await until(async () => (await destBal()).toFixed(8) === (0.5 + Number(arrives)).toFixed(8), "everything arrives", 30000);
-    ok((await destBal()).toFixed(8) === (0.5 + Number(arrives)).toFixed(8), `the other wallet received exactly what was shown: ${await destBal()}`);
+    await until(async () => (await destBal()).toFixed(8) === (0.01 + Number(arrives)).toFixed(8), "everything arrives", 30000);
+    ok((await destBal()).toFixed(8) === (0.01 + Number(arrives)).toFixed(8), `the other wallet received exactly what was shown: ${await destBal()}`);
 
     // ---- addresses and their names
     tab("receive"); await wait(500);
@@ -151,6 +201,7 @@
     type("open-pass", PASS); submit("g-open");
     await until(() => visible("tabs") && /^rpowm1/.test(text("side-addr")), "reopened");
     ok(text("side-addr") === addr, "the reopened wallet is the same wallet");
+
   } catch (e) {
     log.push("FAIL the run threw: " + (e?.stack || e));
   }

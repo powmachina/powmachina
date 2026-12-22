@@ -486,6 +486,14 @@ dl.props dt:last-of-type, dl.props dd:last-of-type { border-bottom: 0; }
 }
 .share-row .track { white-space: nowrap; }
 .share-row > span:nth-child(3) { text-align: right; }
+/* On a phone the four columns are wider than the card at the full size. */
+@media (max-width: 40rem) {
+  .share-row {
+    grid-template-columns: 1.6rem max-content 2.3rem max-content;
+    gap: 0 0.3rem;
+    font-size: 0.6875rem;
+  }
+}
 
 /* ── paging and the footer ────────────────────────────────── */
 

@@ -166,6 +166,17 @@ func (c *Client) Tip() (uint64, [32]byte, error) {
 	return info.Height, id, err
 }
 
+// Synced says whether the node is caught up with its peers. A node that does not say counts as synced.
+func (c *Client) Synced() (bool, error) {
+	ctx, cancel := c.ctx()
+	defer cancel()
+	info := struct {
+		Synced bool `json:"synced"`
+	}{Synced: true}
+	err := c.Call(ctx, "getinfo", nil, &info)
+	return info.Synced, err
+}
+
 // Blocks implements wallet.Node. Every block is parsed and its ID verified against what the node
 // claims — a body that does not match the header is not used.
 func (c *Client) Blocks(from uint64, count int) ([]*chain.Block, error) {

@@ -74,8 +74,10 @@ type HeaderChain struct {
 	invalid map[[32]byte]bool
 	// parked are the blocks whose body does not come. Neither they nor what grows out of them
 	// can be the tip — see parked.go.
-	parked   map[[32]byte]bool
-	tip      *node
+	parked map[[32]byte]bool
+	tip    *node
+	// active is the active branch by height, the genesis first. Only setTipLocked writes it and tip.
+	active   []*node
 	genesis  [32]byte
 	finality *FinalityState
 	now      func() time.Time
@@ -102,6 +104,7 @@ func NewHeaderChain(params NetParams, genesis *Header, finality *FinalityState) 
 		params:   params,
 		byID:     map[[32]byte]*node{g.id: g},
 		tip:      g,
+		active:   []*node{g},
 		genesis:  g.id,
 		finality: finality,
 		now:      time.Now,
@@ -205,13 +208,8 @@ func (hc *HeaderChain) HoldActive(fn func(ChainLookup)) {
 }
 
 func (hc *HeaderChain) blockIDAtLocked(height uint64) ([32]byte, bool) {
-	for n := hc.tip; n != nil; n = hc.byID[n.header.PrevBlock] {
-		if n.height == height {
-			return n.id, true
-		}
-		if n.height < height || n.id == hc.genesis {
-			break
-		}
+	if n := hc.activeAtLocked(height); n != nil {
+		return n.id, true
 	}
 	return [32]byte{}, false
 }
@@ -370,7 +368,7 @@ func (hc *HeaderChain) AddHeader(h *Header, pow PoWChecker) (bool, error) {
 
 	// Extending the active branch.
 	if h.PrevBlock == hc.tip.id {
-		hc.tip = n
+		hc.setTipLocked(n)
 		return true, nil
 	}
 	// A header above a parked block is filed and waits with it.
@@ -382,7 +380,7 @@ func (hc *HeaderChain) AddHeader(h *Header, pow PoWChecker) (bool, error) {
 		if !hc.prefersSiblingLocked(n, hc.tip) {
 			return false, nil
 		}
-		hc.tip = n
+		hc.setTipLocked(n)
 		return true, nil
 	}
 	return hc.maybeReorgLocked(n)
@@ -390,29 +388,11 @@ func (hc *HeaderChain) AddHeader(h *Header, pow PoWChecker) (bool, error) {
 
 // maybeReorgLocked decides about switching to a competing branch — through MESS and with respect to finality.
 func (hc *HeaderChain) maybeReorgLocked(candidate *node) (bool, error) {
-	if !hc.anchoredLocked() {
-		// A chain that has not reached the checkpoints has no first-seen advantage and no depth
-		// to hide behind: more work wins.
-		if candidate.work.Cmp(hc.tip.work) <= 0 {
-			return false, nil
-		}
-		hc.tip = candidate
-		return true, nil
+	ok, err := hc.beatsTipLocked(candidate)
+	if err != nil || !ok {
+		return false, err
 	}
-	fork := hc.forkPointBoundedLocked(candidate, ReorgLimit+1)
-	if fork == nil {
-		return false, nil
-	}
-	if hc.leavesFinalityLocked(candidate, fork) {
-		return false, ErrFinalityRewrite
-	}
-	age := int64(hc.tip.header.Time) - int64(fork.header.Time)
-	localWork := new(big.Int).Sub(hc.tip.work, fork.work)
-	candWork := new(big.Int).Sub(candidate.work, fork.work)
-	if !AcceptsReorg(localWork, candWork, age) {
-		return false, nil
-	}
-	hc.tip = candidate
+	hc.setTipLocked(candidate)
 	return true, nil
 }
 
@@ -442,44 +422,19 @@ func (hc *HeaderChain) leavesFinalityLocked(cand, fork *node) bool {
 // forkPointBoundedLocked finds the common ancestor of `from` and the active branch if it lies at
 // most `limit` blocks below the tip. Otherwise it returns nil.
 //
-// It takes on the order of `limit` steps at most — unlike forkPointLocked, which walks the whole
-// active branch down to the genesis. With millions of blocks that would be a million steps for
-// every header from a side branch, which is a cheap way to keep a node busy.
+// It takes as many steps as the side branch is long, `limit` at most below the tip. Above the tip
+// each step is a header with valid PoW at the current difficulty, so an attacker cannot inflate it
+// cheaply.
 func (hc *HeaderChain) forkPointBoundedLocked(from *node, limit uint64) *node {
-	tip := hc.tip
-	// 1. Come down to the tip's height. As many steps as the branch is longer than ours — each of
-	//    them is a header with valid PoW at the current difficulty, so an attacker cannot inflate it cheaply.
-	a := from
-	for a != nil && a.height > tip.height {
-		a = hc.byID[a.header.PrevBlock]
-	}
-	if a == nil {
-		return nil
-	}
-	// The fork point is at most at height `a`; if that is already deeper than the limit, stop right away.
-	if tip.height > limit && a.height+limit < tip.height {
-		return nil
-	}
-	// 2. Bring the tip down to the same height — at most `limit` steps, thanks to the check above.
-	b := tip
-	for b != nil && b.height > a.height {
-		b = hc.byID[b.header.PrevBlock]
-	}
-	// 3. Walk down together until they meet — at most `limit` steps.
-	for steps := uint64(0); a != nil && b != nil && a != b; steps++ {
-		if steps >= limit || a.id == hc.genesis || b.id == hc.genesis {
-			return nil
+	for a := from; a != nil && a.height+limit >= hc.tip.height; a = hc.byID[a.header.PrevBlock] {
+		if hc.onActiveLocked(a) {
+			return a
 		}
-		a = hc.byID[a.header.PrevBlock]
-		b = hc.byID[b.header.PrevBlock]
+		if a.id == hc.genesis {
+			break
+		}
 	}
-	if a == nil || b == nil || a != b {
-		return nil
-	}
-	if tip.height > limit && a.height+limit < tip.height {
-		return nil
-	}
-	return a
+	return nil
 }
 
 func (hc *HeaderChain) medianTimePastLocked(from *node) uint32 {
@@ -648,19 +603,16 @@ func (hc *HeaderChain) Locator() [][32]byte {
 	defer hc.mu.RUnlock()
 
 	var out [][32]byte
-	step := uint64(1)
-	n := hc.tip
-	for n != nil {
-		out = append(out, n.id)
-		if n.id == hc.genesis || len(out) >= 32 {
+	base, step := hc.baseLocked(), uint64(1)
+	for h := hc.tip.height; ; h -= step {
+		out = append(out, hc.activeAtLocked(h).id)
+		if len(out) >= 32 || h == base {
 			break
 		}
-		for i := uint64(0); i < step && n != nil && n.id != hc.genesis; i++ {
-			n = hc.byID[n.header.PrevBlock]
-		}
-		if len(out) >= 10 {
+		if len(out) > 10 {
 			step *= 2
 		}
+		step = min(step, h-base)
 	}
 	if len(out) == 0 || out[len(out)-1] != hc.genesis {
 		out = append(out, hc.genesis)
@@ -668,41 +620,23 @@ func (hc *HeaderChain) Locator() [][32]byte {
 	return out
 }
 
-// HeadersFrom returns the active branch's headers after the locator, at most max of them.
-func (hc *HeaderChain) HeadersFrom(locator [][32]byte, max int) []*Header {
+// HeadersFrom returns the active branch's headers after the locator, at most limit of them.
+func (hc *HeaderChain) HeadersFrom(locator [][32]byte, limit int) []*Header {
 	hc.mu.RLock()
 	defer hc.mu.RUnlock()
 
-	// Find the first ID from the locator that we have on the active branch.
-	active := make(map[[32]byte]uint64)
-	for n := hc.tip; n != nil; n = hc.byID[n.header.PrevBlock] {
-		active[n.id] = n.height
-		if n.id == hc.genesis {
-			break
-		}
-	}
-	start := hc.byID[hc.genesis].height
+	// The first ID of the locator that is on the active branch; the genesis when none is.
+	start := hc.baseLocked()
 	for _, id := range locator {
-		if h, ok := active[id]; ok {
-			start = h
+		if n, ok := hc.byID[id]; ok && hc.onActiveLocked(n) {
+			start = n.height
 			break
 		}
 	}
-
-	// Assemble the branch from the tip backwards and return the part above start.
-	var chainUp []*node
-	for n := hc.tip; n != nil; n = hc.byID[n.header.PrevBlock] {
-		if n.height <= start {
-			break
-		}
-		chainUp = append(chainUp, n)
-		if n.id == hc.genesis {
-			break
-		}
-	}
-	out := make([]*Header, 0, len(chainUp))
-	for i := len(chainUp) - 1; i >= 0 && len(out) < max; i-- {
-		out = append(out, chainUp[i].header)
+	above := hc.active[start-hc.baseLocked()+1:]
+	out := make([]*Header, 0, max(0, min(limit, len(above))))
+	for _, n := range above[:cap(out)] {
+		out = append(out, n.header)
 	}
 	return out
 }
@@ -752,10 +686,10 @@ func (hc *HeaderChain) LoadHeader(h *Header) error {
 	// A restart has seen no votes, so of two siblings the lower ID is the tip again.
 	if isSiblingLocked(n, hc.tip) {
 		if hc.prefersSiblingLocked(n, hc.tip) {
-			hc.tip = n
+			hc.setTipLocked(n)
 		}
 	} else if n.work.Cmp(hc.tip.work) > 0 {
-		hc.tip = n
+		hc.setTipLocked(n)
 	}
 	return nil
 }
@@ -819,6 +753,8 @@ type HashratePoint struct {
 	Hashrate *big.Int
 	// Height is the block the window ends at — the point in the graph refers to it.
 	Height uint64
+	// Difficulty is the work of that one block — the hashes its target takes on average.
+	Difficulty *big.Int
 }
 
 // HashrateSeries is the hashrate over time per lane (for the graph in the explorer).
@@ -886,7 +822,7 @@ func (hc *HeaderChain) HashrateSeries(blocks, window, points int) HashrateSeries
 				if secs <= 0 {
 					continue // time does not go backwards, but headers are not trusted (the MTP only bounds them)
 				}
-				series = append(series, HashratePoint{Time: times[i], Height: heights[i],
+				series = append(series, HashratePoint{Time: times[i], Height: heights[i], Difficulty: works[i],
 					Hashrate: new(big.Int).Div(sum, big.NewInt(secs))})
 			}
 		}

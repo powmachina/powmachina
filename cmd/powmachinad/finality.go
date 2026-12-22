@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"powmachina/internal/chain"
 	"powmachina/internal/finkey"
@@ -85,7 +86,6 @@ func (n *Node) seatAt(height uint64) (chain.Seat, bool) {
 	// A few windows' worth is plenty; a reorg or a long run just starts the cache over.
 	if len(n.seats) > 4*int(n.params.FinalityWindow)+64 {
 		clear(n.seats)
-		clear(n.quorums)
 	}
 	n.seats[id] = s
 	n.seatMu.Unlock()
@@ -114,8 +114,33 @@ func (n *Node) quorumAt(height uint64) *chain.Quorum {
 	}
 	n.seatMu.Lock()
 	n.quorums[id] = q
+	if len(n.quorums) > quorumCacheMin {
+		floor := n.quorumFloor()
+		for k, old := range n.quorums {
+			if old.Height < floor {
+				delete(n.quorums, k)
+			}
+		}
+	}
 	n.seatMu.Unlock()
 	return q
+}
+
+// quorumCacheMin is the number of cached quorums below which none is dropped.
+const quorumCacheMin = 256
+
+// quorumFloor is the lowest height somebody may still ask the quorum of (addAttestation,
+// acceptEquivocation). A quorum takes tens of kilobytes with hundreds of keys, so those below it go.
+func (n *Node) quorumFloor() uint64 {
+	_, tip, _ := n.chain.Tip()
+	floor := uint64(0)
+	if span := n.params.FinalityWindow + chain.FinalityDepth; tip > span {
+		floor = tip - span
+	}
+	if fin, _, ok := n.finality.Finalized(); ok && fin > chain.FinalityDepth {
+		floor = max(floor, fin-chain.FinalityDepth)
+	}
+	return floor
 }
 
 // acceptAttestation verifies a finality attestation, files it and relays it on.
@@ -168,7 +193,7 @@ func (n *Node) addAttestation(att chain.Attestation, from string) error {
 	if err != nil {
 		return err
 	}
-	n.updateFinality()
+	n.updateFinality(att.Height)
 	if payload, err := p2p.EncodeAttestation(att); err == nil {
 		n.announceRaw(p2p.CmdAttestation, payload, from)
 	}
@@ -211,23 +236,52 @@ func (n *Node) SubmitAttestation(a chain.Attestation) error {
 	return nil
 }
 
-// acceptEquivocation files a proof of double signing from the network and passes it on once.
-func (n *Node) acceptEquivocation(ev *chain.Equivocation, from string) {
-	if n.finality == nil || !n.finality.AddEquivocation(ev, n.quorumAt(ev.Height)) {
-		return
+// acceptEquivocation files a proof of double signing from the network and passes it on once. The
+// error is a proof that proves nothing: no honest node relays one.
+//
+// The same cheap gates as for an attestation go before the quorum: a key already known, a height
+// above the tip or one nobody asks the quorum of any more, a signature that does not hold.
+func (n *Node) acceptEquivocation(ev *chain.Equivocation, from string) error {
+	if n.finality == nil || n.finality.IsCaught(ev.Key) {
+		return nil
+	}
+	if _, tip, _ := n.chain.Tip(); ev.Height > tip || ev.Height < n.quorumFloor() {
+		return nil
+	}
+	if err := ev.Verify(n.chain.GenesisID()); err != nil {
+		return err
+	}
+	if !n.finality.AddEquivocation(ev, n.quorumAt(ev.Height)) {
+		return nil
 	}
 	log.Printf("PROOF OF DOUBLE SIGNING from the network: %v", ev)
 	n.saveFinality()
 	if payload, err := p2p.EncodeEquivocation(ev); err == nil {
 		n.announceRaw(p2p.CmdEquivocation, payload, from)
 	}
+	return nil
 }
 
-// updateFinality recomputes the finalized height and records it when it moved.
-func (n *Node) updateFinality() {
+// How many of the newest attested heights an attestation makes the node look at, and how many it
+// goes through once per finalitySweepEvery: a height can reach its depth, or come back in a reorg,
+// after its signatures arrived.
+const (
+	finalityNewest     = 4
+	finalitySweep      = 128
+	finalitySweepEvery = 30 * time.Second
+)
+
+// updateFinality recomputes the finalized height after an attestation for the height `at` and
+// records it when it moved.
+func (n *Node) updateFinality(at uint64) {
+	newest := finalityNewest
+	last, now := n.finalitySwept.Load(), time.Now().UnixNano()
+	if now-last >= int64(finalitySweepEvery) && n.finalitySwept.CompareAndSwap(last, now) {
+		newest = finalitySweep
+	}
 	before, _, hadFinal := n.finality.Finalized()
 	_, height, _ := n.chain.Tip()
-	n.finality.UpdateOn(height, n.chain.BlockIDAt, n.quorumAt, n.chain.HoldActive)
+	n.finality.UpdateNewest(height, at, newest, n.chain.BlockIDAt, n.quorumAt, n.chain.HoldActive)
 	if after, id, ok := n.finality.Finalized(); ok && (!hadFinal || after > before) {
 		log.Printf("finality advanced to height %d (%x)", after, id[:6])
 		n.saveFinality()

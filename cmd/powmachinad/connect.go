@@ -350,44 +350,13 @@ func (n *Node) ConnectAnchors(path string) {
 		if addr.IP == nil {
 			continue
 		}
-		conn, peer, err := n.connectTo(addr, p2p.PeerAnchor)
-		if err != nil {
+		switch err := n.connectOutbound(addr, p2p.PeerAnchor); {
+		case errors.Is(err, errNodeClosing):
+			return
+		case err != nil:
 			log.Printf("anchor %s unreachable: %v", line, err)
-			continue
-		}
-		n.addConn(addr, conn, peer)
-		if !n.addLive(conn) {
-			n.removeConn(addr)
-			n.peers.Remove(addr)
-			conn.Close()
-			return
-		}
-		log.Printf("connection to anchor peer %s restored", line)
-		if err := n.RequestHeaders(conn); err != nil {
-			log.Printf("the headers request failed: %v", err)
-		}
-		c, pr, a := conn, peer, addr
-		if !n.goTracked(func() {
-			defer func() {
-				n.removeConn(a)
-				n.removeLive(c)
-				n.peers.Remove(a)
-				c.Close()
-			}()
-			for {
-				msg, err := c.Recv()
-				if err != nil {
-					return
-				}
-				if err := n.handle(c, pr, msg); err != nil {
-					return
-				}
-			}
-		}) {
-			n.removeConn(a)
-			n.peers.Remove(a)
-			c.Close()
-			return
+		default:
+			log.Printf("connection to anchor peer %s restored", line)
 		}
 	}
 }

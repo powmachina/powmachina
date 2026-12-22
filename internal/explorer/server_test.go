@@ -58,14 +58,14 @@ func fakeNode(t *testing.T, overrides map[string]any) *httptest.Server {
 			"window_blocks": 12,
 			"lanes": []any{
 				map[string]any{"lane": "C", "points": []any{
-					map[string]any{"t": 1_800_000_000, "hs": "12000", "h": 900},
-					map[string]any{"t": 1_800_003_600, "hs": "15000", "h": 930},
-					map[string]any{"t": 1_800_007_200, "hs": "14000", "h": 961},
+					map[string]any{"t": 1_800_000_000, "hs": "12000", "h": 900, "d": "2000000"},
+					map[string]any{"t": 1_800_003_600, "hs": "15000", "h": 930, "d": "2500000"},
+					map[string]any{"t": 1_800_007_200, "hs": "14000", "h": 961, "d": "2400000"},
 				}},
 				map[string]any{"lane": "G", "points": []any{
-					map[string]any{"t": 1_800_000_000, "hs": "900000000", "h": 901},
-					map[string]any{"t": 1_800_003_600, "hs": "1100000000", "h": 931},
-					map[string]any{"t": 1_800_007_200, "hs": "1050000000", "h": 962},
+					map[string]any{"t": 1_800_000_000, "hs": "900000000", "h": 901, "d": "15000000000"},
+					map[string]any{"t": 1_800_003_600, "hs": "1100000000", "h": 931, "d": "17000000000"},
+					map[string]any{"t": 1_800_007_200, "hs": "1050000000", "h": 962, "d": "16119224962"},
 				}},
 			},
 		},
@@ -456,7 +456,7 @@ func TestSharedHeaderAndTabs(t *testing.T) {
 		body := get(t, h, path).Body.String()
 		for _, want := range []string{
 			`href="/site-header.css"`, `class="site-header"`,
-			`>How it works</a>`, `>Explorer</a>`, `href="/sharepool/">Share Pool</a>`, `>Wallet</a>`, `Whitepaper<i>soon</i>`, `href="/download/">Download</a>`,
+			`>How it works</a>`, `>Explorer</a>`, `href="/sharepool/">Share Pool</a>`, `>Wallet</a>`, `href="/whitepaper/">Whitepaper</a>`, `href="/download/">Download</a>`,
 			`data-set-theme="dark"`,
 		} {
 			if !strings.Contains(body, want) {
@@ -593,6 +593,32 @@ func TestHomeChartRangeSwitch(t *testing.T) {
 	}
 }
 
+// The Algorithms page: the difficulty as a readable number with the raw bits next to it, and its chart
+// with the range switcher. A node that does not send the difficulties yet leaves the chart out.
+func TestAlgorithmsDifficulty(t *testing.T) {
+	node := fakeNode(t, nil)
+	defer node.Close()
+	body := get(t, newTestServer(t, node), "/explorer/algorithms?range=24h").Body.String()
+	for _, want := range []string{"<h2>Difficulty</h2>", `class="band lane-C"`, `class="band lane-G"`,
+		"<b>2.4M</b>", "<b>16.1G</b>", `href="?range=24h" class="on"`, `256 <span class="dim">2000ffff</span>`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(body, "block window") {
+		t.Error("a difficulty has no window")
+	}
+	old := fakeNode(t, map[string]any{"gethashrate": map[string]any{"window_blocks": 12, "lanes": []any{
+		map[string]any{"lane": "C", "points": []any{
+			map[string]any{"t": 1_800_000_000, "hs": "12000", "h": 900},
+			map[string]any{"t": 1_800_003_600, "hs": "15000", "h": 930}}}}}})
+	defer old.Close()
+	rec := get(t, newTestServer(t, old), "/explorer/algorithms")
+	if b := rec.Body.String(); rec.Code != 200 || strings.Contains(b, "<h2>Difficulty</h2>") || !strings.Contains(b, "work per block") {
+		t.Errorf("without difficulties: status %d", rec.Code)
+	}
+}
+
 // A node without the chart (a young chain or an older version) — the page renders without it.
 func TestHomeWithoutChart(t *testing.T) {
 	node := fakeNode(t, map[string]any{"gethashrate": map[string]any{"window_blocks": 12, "lanes": []any{}}})
@@ -672,7 +698,7 @@ func TestSharesAndMinerIcons(t *testing.T) {
 		}
 	}
 	page := get(t, h, "/explorer/block/24").Body.String()
-	for _, want := range []string{"closed by", iconA, "weight 11", "Shares credited", `class="mosaic"`} {
+	for _, want := range []string{"closed by", iconA, "pays no bonus", "found this block", "Shares credited", `class="mosaic"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the block page is missing %q", want)
 		}
@@ -723,7 +749,10 @@ func TestLiveSharepoolAPI(t *testing.T) {
 	geo := map[string]any{"enabled": true, "minutes": 30, "unknown": 2, "countries": []any{
 		map[string]any{"country": "FI", "shares": 4, "seen": 9},
 	}}
-	node := fakeNode(t, map[string]any{"getsharepool": pool, "getblocks": blocks, "getblock": block, "getcredits": credits, "getsharegeo": geo})
+	rates := map[string]any{"takes_shares": true, "miners": []any{
+		map[string]any{"address": a, "shares": 3, "hashrate_c": 8000.0, "hashrate_g": 650_000.0},
+	}}
+	node := fakeNode(t, map[string]any{"getsharepool": pool, "getblocks": blocks, "getblock": block, "getcredits": credits, "getsharegeo": geo, "getsharerates": rates})
 	defer node.Close()
 	h := newTestServer(t, node)
 
@@ -749,6 +778,9 @@ func TestLiveSharepoolAPI(t *testing.T) {
 	}
 	if len(live.Top) != 1 || live.Top[0].Permille != 1000 || live.Top[0].CreditCogs != 1_000_000 || live.Top[0].NeedCogs != 5_000_000 || live.Top[0].Icon != want {
 		t.Fatalf("the leaderboard: %+v", live.Top)
+	}
+	if live.Top[0].HashrateC != 8000 || live.Top[0].HashrateG != 650_000 {
+		t.Fatalf("the leaderboard's hashrates: %+v", live.Top[0])
 	}
 	if g := live.Geo; !g.Enabled || g.Unknown != 2 || len(g.Countries) != 1 || g.Countries[0].Country != "FI" || g.Countries[0].Seen != 9 {
 		t.Fatalf("the map: %+v", g)

@@ -5,12 +5,14 @@
   <span>at most <b>{{$d.Run.MaxSameLaneRun}}</b> blocks of one algorithm in a row</span>
 </p>
 
+{{template "chart" $d.Chart}}
+
 <section class="lanes">
 {{range $d.Lanes}}
   <div class="lane-card">
     <h3>{{template "lanetag" .Lane}}</h3>
     <dl class="props">
-      <dt>difficulty</dt><dd>{{.Bits}}</dd>
+      <dt>difficulty</dt><dd>{{diff .WorkPerBlock}} <span class="dim">{{.Bits}}</span></dd>
       <dt>work per block</dt><dd>{{.WorkPerBlock}}</dd>
       <dt>hashrate</dt><dd>{{hashrate .HashrateEst}}</dd>
       <dt>spacing</dt><dd>{{if .AvgSpacingS}}{{.AvgSpacingS}} s <span class="dim">/ target {{.TargetSpacingS}} s</span>{{else}}—{{end}}</dd>

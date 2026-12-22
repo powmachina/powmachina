@@ -204,8 +204,11 @@ func creditQueue(r creditReader, space byte, height uint64, max int) ([]chain.Qu
 	return out, true, it.Error()
 }
 
-// Pot is the pot of the applied tip's credit state. A read error answers 0; CreditsRoot then
-// answers a root no block carries, so a block is refused for it rather than accepted.
+// PotState is the pot and the credit root of the applied tip — what validation reads.
+func (s *Store) PotState() (int64, [32]byte, error) { return readPot(s.db) }
+
+// Pot is the pot of the applied tip's credit state, for display. A read error answers 0; validation
+// uses PotState, which tells the two apart.
 func (s *Store) Pot() int64 {
 	pot, _, _ := readPot(s.db)
 	return pot
@@ -309,6 +312,14 @@ func (p *pebbleBatch) Pot() int64 {
 		p.err = err
 	}
 	return pot
+}
+
+func (p *pebbleBatch) PotState() (int64, [32]byte, error) {
+	pot, root, err := readPot(p.b)
+	if err != nil {
+		p.fail(err)
+	}
+	return pot, root, err
 }
 
 func (p *pebbleBatch) CreditsRoot() [32]byte {

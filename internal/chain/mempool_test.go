@@ -99,6 +99,25 @@ func TestMempoolPolicy(t *testing.T) {
 	}
 }
 
+// What a transaction can be refused for without its signatures comes before them: they are the
+// expensive part, and a sender that pays nothing must not get them checked.
+func TestMempoolChecksTheFeeBeforeTheSignatures(t *testing.T) {
+	m, u, sk, pk, op, coin := poolSetup(t)
+	for name, outs := range map[string][]TxOut{
+		"no fee":      {{Value: coin.Value, Script: pk}},
+		"tiny output": {{Value: DustLimit, Script: pk}, {Value: 900_000, Script: pk}},
+	} {
+		tx := signedSpend(t, sk, op, coin, outs)
+		tx.Witness[0].Items[0][5] ^= 0xff
+		if _, err := m.Accept(tx, u, 10); errors.Is(err, ErrBadTxSignature) || err == nil {
+			t.Fatalf("%s: the signature was checked first (%v)", name, err)
+		}
+	}
+	if m.Len() != 0 {
+		t.Fatal("a refused transaction is in the pool")
+	}
+}
+
 // An immature coinbase cannot be spent through the mempool either.
 func TestMempoolRespectsCoinbaseMaturity(t *testing.T) {
 	m, u, sk, pk, _, _ := poolSetup(t)

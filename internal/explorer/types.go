@@ -70,6 +70,8 @@ type Block struct {
 	ShareWeight uint8  `json:"share_weight"`
 	// Settlement is who the shares the block settles belong to; nil = it settles none.
 	Settlement *ShareTally `json:"settlement"`
+	// Reward is where the block's reward went; nil from a node before v1.0.5.
+	Reward *BlockReward `json:"reward"`
 }
 
 // ShareTally is shares summed by miner (getblock's settlement, getsharepool).
@@ -84,6 +86,10 @@ type MinerShare struct {
 	Address string `json:"address"`
 	Shares  int    `json:"shares"`
 	Units   uint64 `json:"units"`
+	// CreditCogs is everything the block credited to the miner, nil when the node does not say.
+	CreditCogs *int64 `json:"credit_cogs"`
+	// Closer marks the miner who found the block (credited).
+	Closer bool `json:"-"`
 }
 
 // SharePool is getsharepool: the shares the node holds for the next blocks.
@@ -106,6 +112,7 @@ type VOut struct {
 	ScriptVersion uint8  `json:"script_version"`
 	Script        string `json:"script"`
 	Address       string `json:"address"`
+	DevFee        bool   `json:"dev_fee"` // the address is the network's dev fee
 }
 
 type Tx struct {
@@ -141,6 +148,10 @@ type Address struct {
 	SentCogs     int64    `json:"sent_cogs"`
 	TxCount      uint64   `json:"tx_count"`
 	Txs          []AddrTx `json:"txs"`
+	DevFee       bool     `json:"dev_fee"`
+	// NextBefore is where the next page continues, 0 = this one is the last; nil from a node before
+	// v1.0.5, which does not say.
+	NextBefore *uint64 `json:"next_before"`
 }
 
 type RichEntry struct {

@@ -84,8 +84,6 @@ type Job struct {
 	// Only when the job was produced by whoever assembles the block:
 	Header      chain.Header
 	Share       chain.ShareCommit
-	Settlement  chain.Settlement
-	Txs         []*chain.Tx
 	BlockTarget [32]byte
 	// BodyRoot is what the header's merkle root commits to besides the share commitment.
 	BodyRoot [32]byte
@@ -98,6 +96,28 @@ type Job struct {
 	Shares bool
 	// NoBlock: the lane may not have the next block (Template.NoBlock); every hit is a share.
 	NoBlock bool
+
+	// The block's body: what the template carries, shared with every other job of it, and this
+	// job's extranonce, from which its coinbase is built again when a block is found. A stratum
+	// server holds thousands of jobs of a few templates.
+	base  *Prepared
+	extra [32]byte
+}
+
+// Prepared is a template decoded once, for any number of jobs: a stratum server gives every device
+// a job of its own on the same template. Nothing in it changes after Prepare, so jobs share it
+// between goroutines.
+type Prepared struct {
+	// Template is the template without the parts decoded below (Txs, Settlement, Payouts).
+	Template   Template
+	PrevBlock  [32]byte
+	Bits       uint32
+	Target     [32]byte // the block's target
+	params     chain.NetParams
+	payouts    []chain.TxOut
+	creditRoot [32]byte
+	txs        []*chain.Tx // without the coinbase
+	settlement chain.Settlement
 }
 
 // ErrChainAhead: the chain's time is ahead of the clock by more than the node allows — it would refuse the block.
@@ -118,79 +138,31 @@ var ErrTipNotApplied = errors.New("the state is not at the tip yet — no work u
 // takes a new template; the stratum server tells the two apart, because this one is no failure.
 var ErrBlockBeside = errors.New("valid and stored beside the tip; it becomes the tip only if the tip's body does not come")
 
-// Build assembles a job from a template: the coinbase to `payout` with a random extranonce (two jobs with
-// the same address never hash the same thing), the transactions from the template, the share
-// commitment, the merkle root, the header. The job looks for a block, the share of the heaviest
-// weight.
-func Build(t *Template, payout []byte, params chain.NetParams) (*Job, error) {
-	if t.NoBlock {
-		return nil, fmt.Errorf("work: lane %s may not have the next block (a template for shares only)", t.Lane)
-	}
-	return build(t, payout, chain.MaxShareWeight, params)
-}
-
-// BuildShares is Build for a miner that publishes its shares (the Sharepool spec §2.2): the share
-// commitment carries `weight`, and the job's Target is the share target of that weight. A node that
-// takes no shares (Template.TakesShares) gets a job that looks for the block alone.
-func BuildShares(t *Template, payout []byte, weight uint8, params chain.NetParams) (*Job, error) {
-	if !t.TakesShares {
-		if t.NoBlock {
-			return nil, fmt.Errorf("work: lane %s may not have the next block and the node takes no shares", t.Lane)
-		}
-		return Build(t, payout, params)
-	}
-	if weight > chain.MaxShareWeight {
-		return nil, fmt.Errorf("work: share weight %d is above %d", weight, chain.MaxShareWeight)
-	}
-	j, err := build(t, payout, weight, params)
-	if err != nil {
-		return nil, err
-	}
-	if j.ShareTarget, err = chain.ShareTarget(j.Header.Bits, weight); err != nil {
-		return nil, err
-	}
-	j.Target, j.Shares, j.NoBlock = j.ShareTarget, true, t.NoBlock
-	return j, nil
-}
-
-func build(t *Template, payout []byte, weight uint8, params chain.NetParams) (*Job, error) {
-	// The payout is under the PoW (the share commitment), and a commitment carries the program of a
-	// version 0 address: 32 B.
-	if len(payout) != 32 {
-		return nil, fmt.Errorf("work: the payout program is %d B, a version 0 address has 32", len(payout))
-	}
-	// A block with a time past the bound is refused by the node ("the time is too far in the future"). It
-	// only happens when blocks come faster than the clock (regtest, a sharp rise in hashrate before a
-	// retarget); 10 s of margin for a clock difference.
-	if limit := time.Now().Add(params.FutureDrift(t.Height) - 10*time.Second).Unix(); int64(t.MinTime) > limit {
-		return nil, ErrChainAhead
-	}
+// Prepare decodes a template and checks everything about it that does not depend on the job.
+func Prepare(t *Template, params chain.NetParams) (*Prepared, error) {
 	// A header carries its height in 32 bits. A template past that cannot become a block, and its
 	// epoch is not one anything can be built for.
 	if t.Height > math.MaxUint32 {
 		return nil, fmt.Errorf("work: template height %d does not fit a header", t.Height)
 	}
-	bits, err := ParseBits(t.Bits)
-	if err != nil {
+	p := &Prepared{Template: *t, params: params}
+	p.Template.Txs, p.Template.Settlement, p.Template.Payouts = nil, "", nil
+	var err error
+	if p.Bits, err = ParseBits(t.Bits); err != nil {
 		return nil, err
 	}
-	target, err := chain.CompactToTarget(bits)
-	if err != nil {
+	if p.Target, err = chain.CompactToTarget(p.Bits); err != nil {
 		return nil, err
 	}
 	prev, err := hex.DecodeString(t.PrevBlock)
 	if err != nil || len(prev) != 32 {
 		return nil, errors.New("work: template has an invalid prev_block")
 	}
-	payouts, creditRoot, err := coinbasePayouts(t)
-	if err != nil {
+	copy(p.PrevBlock[:], prev)
+	if p.payouts, p.creditRoot, err = coinbasePayouts(t); err != nil {
 		return nil, err
 	}
-	var extra [32]byte
-	if _, err := rand.Read(extra[:]); err != nil {
-		return nil, err
-	}
-	txs := []*chain.Tx{chain.BuildCoinbase(t.Height, payouts, extra, params)}
+	p.txs = make([]*chain.Tx, 0, len(t.Txs))
 	for i, h := range t.Txs {
 		raw, err := hex.DecodeString(h)
 		if err != nil {
@@ -200,20 +172,8 @@ func build(t *Template, payout []byte, weight uint8, params chain.NetParams) (*J
 		if err != nil || used != len(raw) {
 			return nil, fmt.Errorf("work: template transaction %d cannot be decoded", i)
 		}
-		txs = append(txs, tx)
+		p.txs = append(p.txs, tx)
 	}
-	var commit chain.ShareCommit
-	copy(commit.Payout[:], payout)
-	commit.Weight = weight
-	if t.FinalityKey != "" {
-		raw, err := hex.DecodeString(t.FinalityKey)
-		if err != nil || len(raw) != 32 {
-			return nil, errors.New("work: template has an invalid finality_key")
-		}
-		copy(commit.FinalityKey[:], raw)
-	}
-	chain.SealCoinbase(txs, creditRoot)
-	var settlement chain.Settlement
 	if t.Settlement != "" {
 		raw, err := hex.DecodeString(t.Settlement)
 		if err != nil {
@@ -223,22 +183,109 @@ func build(t *Template, payout []byte, weight uint8, params chain.NetParams) (*J
 		if err != nil || used != len(raw) {
 			return nil, fmt.Errorf("work: template settlement cannot be decoded: %v", err)
 		}
-		settlement = *s
+		p.settlement = *s
+	}
+	return p, nil
+}
+
+// blockTxs is the block's transaction list with the coinbase of the given extranonce. The coinbase
+// is new at every call, the rest is the template's.
+func (p *Prepared) blockTxs(extra [32]byte) []*chain.Tx {
+	txs := make([]*chain.Tx, 0, 1+len(p.txs))
+	txs = append(txs, chain.BuildCoinbase(p.Template.Height, p.payouts, extra, p.params))
+	txs = append(txs, p.txs...)
+	chain.SealCoinbase(txs, p.creditRoot)
+	return txs
+}
+
+// Build assembles a job from a template: the coinbase to `payout` with a random extranonce (two jobs with
+// the same address never hash the same thing), the transactions from the template, the share
+// commitment, the merkle root, the header. The job looks for a block, the share of the heaviest
+// weight.
+func Build(t *Template, payout []byte, params chain.NetParams) (*Job, error) {
+	if t.NoBlock {
+		return nil, fmt.Errorf("work: lane %s may not have the next block (a template for shares only)", t.Lane)
+	}
+	p, err := Prepare(t, params)
+	if err != nil {
+		return nil, err
+	}
+	return p.build(payout, chain.MaxShareWeight, t.FinalityKey)
+}
+
+// BuildShares is Build for a miner that publishes its shares (the Sharepool spec §2.2): the share
+// commitment carries `weight`, and the job's Target is the share target of that weight. A node that
+// takes no shares (Template.TakesShares) gets a job that looks for the block alone.
+func BuildShares(t *Template, payout []byte, weight uint8, params chain.NetParams) (*Job, error) {
+	p, err := Prepare(t, params)
+	if err != nil {
+		return nil, err
+	}
+	return p.BuildShares(payout, weight, t.FinalityKey)
+}
+
+// BuildShares is BuildShares on a template already decoded; finalityKey (hex, empty = none) is the
+// key the share commitment carries.
+func (p *Prepared) BuildShares(payout []byte, weight uint8, finalityKey string) (*Job, error) {
+	if !p.Template.TakesShares {
+		if p.Template.NoBlock {
+			return nil, fmt.Errorf("work: lane %s may not have the next block and the node takes no shares", p.Template.Lane)
+		}
+		return p.build(payout, chain.MaxShareWeight, finalityKey)
+	}
+	if weight > chain.MaxShareWeight {
+		return nil, fmt.Errorf("work: share weight %d is above %d", weight, chain.MaxShareWeight)
+	}
+	j, err := p.build(payout, weight, finalityKey)
+	if err != nil {
+		return nil, err
+	}
+	if j.ShareTarget, err = chain.ShareTarget(j.Header.Bits, weight); err != nil {
+		return nil, err
+	}
+	j.Target, j.Shares, j.NoBlock = j.ShareTarget, true, p.Template.NoBlock
+	return j, nil
+}
+
+func (p *Prepared) build(payout []byte, weight uint8, finalityKey string) (*Job, error) {
+	t := &p.Template
+	// The payout is under the PoW (the share commitment), and a commitment carries the program of a
+	// version 0 address: 32 B.
+	if len(payout) != 32 {
+		return nil, fmt.Errorf("work: the payout program is %d B, a version 0 address has 32", len(payout))
+	}
+	// A block with a time past the bound is refused by the node ("the time is too far in the future"). It
+	// only happens when blocks come faster than the clock (regtest, a sharp rise in hashrate before a
+	// retarget); 10 s of margin for a clock difference.
+	if limit := time.Now().Add(p.params.FutureDrift(t.Height) - 10*time.Second).Unix(); int64(t.MinTime) > limit {
+		return nil, ErrChainAhead
+	}
+	var commit chain.ShareCommit
+	copy(commit.Payout[:], payout)
+	commit.Weight = weight
+	if finalityKey != "" {
+		raw, err := hex.DecodeString(finalityKey)
+		if err != nil || len(raw) != 32 {
+			return nil, errors.New("work: template has an invalid finality_key")
+		}
+		copy(commit.FinalityKey[:], raw)
 	}
 	lane := mh.LaneC
 	if t.Lane == "G" {
 		lane = mh.LaneG
 	}
-	j := &Job{Lane: lane, Height: t.Height, Epoch: chain.EpochForHeight(t.Height), Target: target,
-		BlockTarget: target, Share: commit, Settlement: settlement, Txs: txs}
+	j := &Job{Lane: lane, Height: t.Height, Epoch: chain.EpochForHeight(t.Height), Target: p.Target,
+		BlockTarget: p.Target, Share: commit, base: p}
+	if _, err := rand.Read(j.extra[:]); err != nil {
+		return nil, err
+	}
 	version := t.Version
 	if version == 0 {
 		version = chain.VersionBase
 	}
-	j.BodyRoot = chain.BodyRoot(txs, &settlement)
-	j.Header = chain.Header{Version: version, Bits: bits, Height: uint32(t.Height), Lane: lane,
-		MerkleRoot: chain.ShareRoot(j.BodyRoot, &commit), Time: max(uint32(time.Now().Unix()), t.MinTime)}
-	copy(j.Header.PrevBlock[:], prev)
+	j.BodyRoot = chain.BodyRoot(p.blockTxs(j.extra), &p.settlement)
+	j.Header = chain.Header{Version: version, Bits: p.Bits, Height: uint32(t.Height), Lane: lane,
+		PrevBlock: p.PrevBlock, MerkleRoot: chain.ShareRoot(j.BodyRoot, &commit), Time: max(uint32(time.Now().Unix()), t.MinTime)}
 	j.PoW = j.Header.PoWInput()
 	return j, nil
 }
@@ -247,7 +294,15 @@ func build(t *Template, payout []byte, weight uint8, params chain.NetParams) (*J
 func (j *Job) Block(nonce uint64) *chain.Block {
 	h := j.Header
 	h.Nonce = nonce
-	return &chain.Block{Header: &h, Share: j.Share, Settlement: j.Settlement, Txs: j.Txs}
+	return &chain.Block{Header: &h, Share: j.Share, Settlement: j.base.settlement, Txs: j.base.blockTxs(j.extra)}
+}
+
+// Coinbase is the coinbase of the job's block, nil for a job somebody else assembled.
+func (j *Job) Coinbase() *chain.Tx {
+	if j.base == nil {
+		return nil
+	}
+	return j.base.blockTxs(j.extra)[0]
 }
 
 // ShareAt is the share the nonce found (only for a job with its own coinbase).

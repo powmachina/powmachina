@@ -41,11 +41,12 @@
   {{range $t.VOut}}
     <tr>
       <td class="num dim">{{.N}}</td>
-      <td class="mono">{{if .Address}}<a href="{{url "/address/"}}{{.Address}}">{{.Address}}</a>{{else}}<span class="dim">script v{{.ScriptVersion}} — {{short .Script}}</span>{{end}}</td>
+      <td class="mono">{{if .Address}}<a href="{{url "/address/"}}{{.Address}}">{{.Address}}</a>{{if .DevFee}} <span class="dim">· dev fee</span>{{end}}{{else}}<span class="dim">script v{{.ScriptVersion}} — {{short .Script}}</span>{{end}}</td>
       <td class="num">{{cogsShort .ValueCogs}}</td>
     </tr>
   {{end}}
   </tbody>
 </table>
 </div>
+{{if $t.Coinbase}}<p class="meta"><span>A coinbase pays the dev fee and the Sharepool credits that came due — not the miner who found the block.</span></p>{{end}}
 {{template "bottom" .}}{{end}}

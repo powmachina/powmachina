@@ -22,10 +22,10 @@ docker run --rm -v "$ROOT":/src -w /src/gui/src-tauri \
 			libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev \
 			librsvg2-dev patchelf file desktop-file-utils >/dev/null
 		if [ "'"$MODE"'" = "bundle" ]; then
-			cargo install tauri-cli --version "^2" --locked --quiet 2>/dev/null || true
-			cargo tauri build
+			cargo install tauri-cli --version 2.13.1 --locked --quiet 2>/dev/null || true
+			cargo tauri build -- --locked
 		else
-			cargo build --release
+			cargo build --release --locked
 		fi
 	'
 # target lives in a docker volume (otherwise the whole of Tauri would be rebuilt on every run),

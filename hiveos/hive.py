@@ -23,6 +23,9 @@ VERSION = (BASE/'VERSION').read_text().strip()
 # HiveOS deletes the package directory when it installs another version, so the finality keys live
 # outside it. Losing one costs its seat in the finality quorum.
 KEYS = Path(os.environ.get('POWM_KEY_DIR') or '/var/lib/powmachina')
+# A miner process that exits while others run is started again after this many seconds, twice as many
+# after every further exit, up to the maximum. One that has run for WELL counts as healthy again.
+RESTART_FIRST, RESTART_MAX, RESTART_WELL = 5, 300, 600
 PLUGINS = {'amd':'libpowm-hip.so', 'cuda':'libpowm-cuda.so', 'volta':'libpowm-cuda-pascal.so'}
 
 
@@ -305,6 +308,9 @@ def supervise(cfg, cards, groups, seconds):
     mining = cfg is not None
     events = queue.Queue()
     children, samples, results = {}, {}, {}
+    # commands: how each group is started; begun: when it was last; due: when it is started again;
+    # exits: how many times in a row it went down; past: what its earlier processes had accepted.
+    commands, begun, due, exits, past = {}, {}, {}, {}, {}
     failed = stopping = False
     state = dict(start=time.time(), sample=0, rates={}, ar=[0,0], blocks=0, cards={})
     # Hive indexes are global to this launch. Backend-local GPU0 can occur
@@ -316,23 +322,31 @@ def supervise(cfg, cards, groups, seconds):
             slots[group,local] = slot
             state['cards'][slot] = dict(cards[name],device=name)
 
+    def total(group):
+        """What a group had accepted and rejected and the blocks it found, over all its processes."""
+        ar, found = past.get(group, ([0,0],0))
+        now = samples.get(group)
+        return ([x+y for x,y in zip(ar,now['ar'])], found+now['blocks']) if now else (ar, found)
+
     def publish():
         if not mining:
             return
         now = time.time()
         rates, counts, blocks = {}, [0,0], 0
-        for group, sample in samples.items():
-            counts = [x+y for x,y in zip(counts,sample['ar'])]
-            blocks += sample['blocks']
-            if group in children:
-                for local,rate in sample['rates'].items():
+        for group in groups:
+            ar, found = total(group)
+            counts = [x+y for x,y in zip(counts,ar)]
+            blocks += found
+            if group in children and group in samples:
+                for local,rate in samples[group]['rates'].items():
                     if (group,local) in slots:
                         rates[slots[group,local]] = rate
         if 'cpu' in groups:
             cpu = samples.get('cpu', {})
+            ar, found = total('cpu')
             state['cpu'] = dict(rate=cpu.get('rates',{}).get('cpu',0) if 'cpu' in children else 0,
-                                sample=cpu.get('sample',0), ar=cpu.get('ar',[0,0]),
-                                blocks=cpu.get('blocks',0), threads=cfg['threads'])
+                                sample=cpu.get('sample',0), ar=ar,
+                                blocks=found, threads=cfg['threads'])
         state.update(sample=now if rates else 0, rates=rates, ar=counts, blocks=blocks,
             stamps={slots[g,i]:samples[g]['sample'] for g,i in slots if g in samples},
             pids={g:p.pid for g,p in children.items()})
@@ -360,6 +374,34 @@ def supervise(cfg, cards, groups, seconds):
                 print(line,file=log)
             print(line,flush=True)
 
+        def launch(group):
+            nonlocal failed
+            args, env = commands[group]
+            begun[group] = time.monotonic()
+            try:
+                child=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',bufsize=1)
+            except OSError as e:
+                output(group,'Failed to start: '+str(e))
+                failed=True
+                down(group)
+                return
+            children[group]=child
+            threading.Thread(target=pump,args=(group,child,events),daemon=True).start()
+
+        def down(group):
+            """Plans the restart of a group that is not running. When none is, the launcher ends
+            instead and HiveOS starts everything again."""
+            if not mining:
+                return
+            past[group] = total(group)
+            samples.pop(group,None)
+            if time.monotonic()-begun[group] >= RESTART_WELL:
+                exits[group] = 0
+            exits[group] = exits.get(group,0)+1
+            wait = min(RESTART_FIRST*2**min(exits[group]-1,20), RESTART_MAX)
+            due[group] = time.monotonic()+wait
+
         try:
             for group, members in groups.items():
                 if stopping:
@@ -380,27 +422,32 @@ def supervise(cfg, cards, groups, seconds):
                     output(group,'Starting '+worker+' · '+network(cfg)+' · '+desc)
                 else:
                     args=gpu_args(ids,group)+['--benchmark=%ds'%seconds]
-                try:
-                    child=subprocess.Popen(args,env=child_env(uuids),stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',bufsize=1)
-                except OSError as e:
-                    output(group,'Failed to start: '+str(e))
-                    failed=True
-                    continue
-                children[group]=child
-                threading.Thread(target=pump,args=(group,child,events),daemon=True).start()
+                commands[group]=(args,child_env(uuids))
+                launch(group)
             publish()
             while children and not stopping:
+                for group in [g for g,at in due.items() if at <= time.monotonic()]:
+                    del due[group]
+                    output(group,'Starting again')
+                    launch(group)
+                    publish()
                 try:
                     group,line=events.get(timeout=.25)
                 except queue.Empty:
                     continue
                 if line is None:
-                    code=children[group].wait(timeout=10)
-                    del children[group]
+                    child=children.pop(group)
+                    try:
+                        code=child.wait(timeout=10)
+                    except subprocess.TimeoutExpired: # it closed its output and hangs
+                        child.kill()
+                        code=child.wait()
                     if mining or code:
                         output(group,'Miner exited (%d)'%code)
                         failed=True
+                    down(group)
+                    if due.get(group) and children:
+                        output(group,'The others mine on; starting it again in %d s'%round(due[group]-time.monotonic()))
                     publish()
                     continue
                 output(group,line)

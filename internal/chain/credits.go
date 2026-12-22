@@ -106,10 +106,9 @@ func PayoutNeed(threshold uint8) int64 {
 // whole state: a block reads the entries it changes, the front of the payout queue and the stored
 // nodes of the tree on the paths it changes (credittree.go, creditqueue.go).
 type CreditView interface {
-	Pot() int64
-	// CreditsRoot is CreditsRoot of this state. A store keeps it next to the state, so a block
-	// is checked against it without walking every entry.
-	CreditsRoot() [32]byte
+	// PotState is the pot and CreditsRoot of this state. A store keeps the root next to the state,
+	// so a block is checked against it without walking every entry.
+	PotState() (pot int64, root [32]byte, err error)
 	// Credit reads one entry.
 	Credit(payout [32]byte) (Credit, bool, error)
 	// CreditsUnder returns, in the order of the programs, at most `max` entries whose program
@@ -396,7 +395,10 @@ func CreditPayouts(height uint64, v CreditView) ([]TxOut, error) {
 // It reads only what it changes, and the root after it from the tree's stored nodes.
 func CreditStep(height uint64, commit *ShareCommit, s *Settlement, fees int64, v CreditView) (*CreditStepResult, error) {
 	r := newCreditReader(v)
-	pot := v.Pot()
+	pot, _, err := v.PotState()
+	if err != nil {
+		return nil, err
+	}
 
 	// 1 + 2.
 	plan, err := planPayouts(height, r)

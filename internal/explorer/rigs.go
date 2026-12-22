@@ -201,24 +201,31 @@ func ownNodeRigs(rigs []Rig, net *shareRates) []Rig {
 	return rigs
 }
 
+// shareRates is a full node's view of the network's shares (RatesNode, else the main node), nil when
+// there is none: a node without the full DAG takes no shares, and an older one does not know the
+// call. It is asked briefly, so a slow node leaves the rates out instead of holding up the page.
+func (s *Server) shareRates(ctx context.Context) *shareRates {
+	node := s.cli
+	if s.cfg.RatesNode != nil {
+		node = s.cfg.RatesNode
+	}
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	var sr shareRates
+	if err := node.Call(ctx, "getsharerates", nil, &sr); err != nil || !sr.TakesShares {
+		return nil
+	}
+	return &sr
+}
+
 // handleRigs shows the devices mining on the public stratum right now, and the addresses mining
 // through a node of their own.
 func (s *Server) handleRigs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
 	rigs := s.gatherRigs(ctx)
-	// A full node's view of the network's shares (RatesNode, else the main node). A node without the
-	// full DAG takes no shares,
-	// and an older one does not know the call: the page is then the public stratum only, as before.
-	var net *shareRates
-	var sr shareRates
-	rates := s.cli
-	if s.cfg.RatesNode != nil {
-		rates = s.cfg.RatesNode
-	}
-	if err := rates.Call(ctx, "getsharerates", nil, &sr); err == nil && sr.TakesShares {
-		net = &sr
-	}
+	// Without the network's rates the page is the public stratum only.
+	net := s.shareRates(ctx)
 	rigs = ownNodeRigs(rigs, net)
 	d := rigsData{Rigs: rigs}
 	for _, rg := range rigs {

@@ -29,7 +29,7 @@ func (f *fakeChain) add(t *testing.T, parent [32]byte, tag byte, work int64) [32
 		height: p.height + 1}
 	f.hc.byID[id] = n
 	if n.work.Cmp(f.hc.tip.work) > 0 {
-		f.hc.tip = n
+		f.hc.setTipLocked(n)
 	}
 	return id
 }

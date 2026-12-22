@@ -2,6 +2,12 @@
 {{$a := .Data.Addr}}{{$d := .Data}}
 <dl class="props">
   <dt>address</dt><dd class="addr-with-icon">{{icon $a.Address 40}}<span>{{$a.Address}}</span></dd>
+{{- with pool $a.Address}}
+  <dt>mining pool</dt><dd><a href="{{.URL}}" rel="noopener nofollow">{{.Name}}</a></dd>
+{{- end}}
+{{- if $a.DevFee}}
+  <dt>used for</dt><dd>the network's dev fee</dd>
+{{- end}}
   <dt>balance</dt><dd>{{cogs $a.BalanceCogs}} POWM</dd>
   <dt>received</dt><dd>{{cogs $a.ReceivedCogs}} POWM</dd>
   <dt>sent</dt><dd>{{cogs $a.SentCogs}} POWM</dd>

@@ -508,8 +508,34 @@ func (w *Wallet) recordLocked(tx *chain.Tx) (fresh bool, err error) {
 	fresh, err = w.commitLocked(tx)
 	if err != nil && fresh {
 		w.abandonLocked(txid)
+		w.releaseChangeLocked()
 	}
 	return fresh, err
+}
+
+// releaseChangeLocked takes the change counter back over the addresses no transaction pays to. Without
+// it every refused payment used one up, and enough of them in a row (a payout repeated every minute
+// while the node is down) put the next change beyond the addresses a restore from the words looks at.
+//
+// Not while the wallet has not read its history: it does not know then which addresses are in use.
+func (w *Wallet) releaseChangeLocked() {
+	if !w.synced {
+		return
+	}
+	next := uint32(0)
+	for _, t := range w.txs {
+		for _, o := range t.Outputs {
+			if !o.Mine {
+				continue
+			}
+			if pub, err := w.DecodeAddressLocked(o.Address); err == nil {
+				if ref := w.keys.derived[pub]; ref.kind == branchChange && ref.index >= next {
+					next = ref.index + 1
+				}
+			}
+		}
+	}
+	w.nextChange = min(w.nextChange, next)
 }
 
 // announce hands a recorded transaction to the node and settles the record by the answer:
@@ -530,6 +556,7 @@ func (w *Wallet) announce(node Node, tx *chain.Tx, fresh bool) error {
 	if fresh {
 		w.mu.Lock()
 		w.abandonLocked(tx.TxID())
+		w.releaseChangeLocked()
 		// A failed save is not worth hiding the node's answer behind: the stale record on disk is only
 		// an unconfirmed transaction the node refuses again after the next start.
 		_ = w.saveLocked()

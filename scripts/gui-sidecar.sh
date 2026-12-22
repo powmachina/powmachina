@@ -24,19 +24,20 @@ esac
 # Two sidecars: the wallet and the node. The node is there so the app does not need a foreign server —
 # the wallet does not verify the PoW of blocks from a node, so running its own node is the only way
 # not to rely on somebody not lying to us about received payments.
-LD="-s -w"
+# The flags of scripts/release-build.sh, with whatever git calls this commit for a version.
+V=$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)
+LD="-s -w -buildid= -X main.version=$V"
 case "$TRIPLE" in
 	*windows*)
 		LD="$LD -extldflags=-static"
 		# A version block and a manifest, as on the release binaries.
-		"$ROOT/scripts/winres.sh" "$(git -C "$ROOT" describe --tags --always --dirty 2>/dev/null || echo dev)" \
-			powmachina-wallet-rpc powmachinad
+		"$ROOT/scripts/winres.sh" "$V" powmachina-wallet-rpc powmachinad
 		;;
 esac
 
 for cmd in powmachina-wallet-rpc powmachinad; do
 	CGO_ENABLED=1 GOOS=$GOOS GOARCH=amd64 CC=$CC CXX=$CXX \
-		go build -trimpath -ldflags="$LD" \
+		go build -trimpath -buildvcs=false -ldflags="$LD" \
 		-o "$OUT/$cmd-$TRIPLE$EXT" "$ROOT/cmd/$cmd"
 	echo "sidecar: $OUT/$cmd-$TRIPLE$EXT"
 done

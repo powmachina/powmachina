@@ -25,7 +25,9 @@ cd "$DIR"
 if command -v minisign >/dev/null; then
 	msign() { minisign "$@"; }
 elif command -v docker >/dev/null; then
-	msign() { docker run --rm -v "$PWD":/d:ro jedisct1/minisign "$@"; }
+	# By digest: the tag moves. The same one as in minisign.sh.
+	MINISIGN=jedisct1/minisign@sha256:7e50f6eed1996662c553b68f550aa4a45ecc519f40fabd8ff2d5eab4b871b3d3
+	msign() { docker run --rm --network=none -v "$PWD":/d:ro "$MINISIGN" "$@"; }
 	echo "minisign is not on this machine — using the jedisct1/minisign docker image"
 else
 	echo "minisign (apt install minisign / brew install minisign) and docker are both missing" >&2

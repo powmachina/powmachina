@@ -53,15 +53,18 @@ func (p *Plugin) AMD() bool {
 	return strings.Contains(strings.ToLower(filepath.Base(p.Path)), "hip")
 }
 
+// GiB is a card's memory the way it is sold: an "8 GB" card has 8 × 2^30 bytes.
+func (d DeviceInfo) GiB() float64 { return float64(d.Memory) / (1 << 30) }
+
 // Describe is one line about a card for the miner's log, in the vendor's own terms.
 func (p *Plugin) Describe(d DeviceInfo) string {
-	var s string
 	if p.AMD() {
-		s = fmt.Sprintf("%s, %.0f GB, gfx%s, %d CU", d.Name, float64(d.Memory)/1e9, d.SM, d.SMCount)
-	} else {
-		s = fmt.Sprintf("%s, %.0f GB, sm_%s, %d SM", d.Name, float64(d.Memory)/1e9, strings.ReplaceAll(d.SM, ".", ""), d.SMCount)
+		// The AMD runtime counts WGPs, pairs of compute units: 14 on an RX 6600 with 28 CU. Its memory
+		// clock is left out: worked out the NVIDIA way it gives an eighth of the real bandwidth.
+		return fmt.Sprintf("%s, %.0f GB, gfx%s, %d WGP", d.Name, d.GiB(), d.SM, d.SMCount)
 	}
-	if d.PeakGBps > 0 { // the AMD runtime on Windows reports no memory clock
+	s := fmt.Sprintf("%s, %.0f GB, sm_%s, %d SM", d.Name, d.GiB(), strings.ReplaceAll(d.SM, ".", ""), d.SMCount)
+	if d.PeakGBps > 0 {
 		s += fmt.Sprintf(", memory %.0f GB/s", d.PeakGBps)
 	}
 	return s

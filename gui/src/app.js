@@ -95,8 +95,11 @@ const wrongPass = (e) => /passphrase|password/i.test(errText(e));
 // ---------- amounts and time ----------
 
 // Server text ("12.50000000") or what a person typed ("12,5") to cogs. No parseFloat anywhere
-// near money.
+// near money. "1,000" is refused: the wallet itself prints a thousand that way, and read as a decimal
+// comma it would be one.
+const thousandsOrDecimals = (text) => /^\s*-?[1-9]\d{0,2},\d{3}\s*$/.test(String(text));
 function toCogs(text) {
+  if (thousandsOrDecimals(text)) throw new Error(`"${text}" can be read two ways`);
   const s = String(text).trim().replace(",", ".");
   if (!/^-?\d{1,12}(\.\d{1,8})?$/.test(s)) throw new Error(`"${s}" is not a valid amount`);
   const neg = s.startsWith("-");
@@ -231,6 +234,14 @@ function passProblem(p1, p2) {
   if (p1 !== p2) return "The two passwords are not the same.";
   return "";
 }
+// The BIP39 passphrase: the same rules as the wallet (internal/wallet CheckPassphrase), checked here
+// first so a person gets the message next to the field.
+function ppProblem(p1, p2) {
+  if (p1 !== p2) return "The two seed passphrases are not the same.";
+  if (p1.trim() !== p1) return "The seed passphrase must not begin or end with a space.";
+  if (/[^\x20-\x7e]/.test(p1)) return "The seed passphrase may use only letters a–z and A–Z, digits, punctuation and spaces — no accents.";
+  return "";
+}
 function opened(name, path) {
   wallet = name;
   walletPath = path;
@@ -238,20 +249,23 @@ function opened(name, path) {
 }
 
 // Create. The words are held only until the person has shown they wrote them down.
-let seed = null;
+let seed = null, seedPP = false;
 $("g-create").addEventListener("submit", async (e) => {
   e.preventDefault();
   const p1 = $("create-pass").value, bad = passProblem(p1, $("create-pass2").value);
   if (bad) return setMsg("create-msg", bad, true);
+  const pp = $("create-pp").value, ppBad = ppProblem(pp, $("create-pp2").value);
+  if (ppBad) { $("create-adv").open = true; return setMsg("create-msg", ppBad, true); }
   const btn = $("create-go");
   btn.disabled = true;
   setMsg("create-msg", "Creating…");
   try {
     const path = await newPath($("create-name").value);
-    const r = await call("createwallet", [path, p1], null);
+    const r = await call("createwallet", [path, p1, pp], null);
     opened(r.name, path);
     seed = String(r.mnemonic).trim().split(/\s+/);
-    $("create-pass").value = $("create-pass2").value = "";
+    seedPP = Boolean(r.passphrase);
+    $("create-pass").value = $("create-pass2").value = $("create-pp").value = $("create-pp2").value = "";
     setMsg("create-msg", "");
     showSeed();
   } catch (err) {
@@ -262,9 +276,21 @@ $("g-create").addEventListener("submit", async (e) => {
     btn.disabled = false;
   }
 });
+$("restored-next").addEventListener("click", () => enterMain());
+// Restore again: the wallet just made is closed (its file stays, under the name it was given), so the
+// form needs another name.
+$("restored-again").addEventListener("click", async () => {
+  await call("unloadwallet", [wallet], null).catch(() => {});
+  wallet = null;
+  localStorage.removeItem("powm.lastWallet");
+  $("restore-name").value = "restored-2";
+  setMsg("restore-msg", "Type the words and the seed passphrase again, under a new name.");
+  gate("g-restore");
+});
 function showSeed() {
   const ol = clear($("seed-words"));
   for (const w of seed) ol.append(el("li", null, w));
+  $("seed-pp-note").classList.toggle("hidden", !seedPP);
   gate("g-seed");
 }
 let asked = [];
@@ -294,6 +320,7 @@ $("g-confirm").addEventListener("submit", (e) => {
     }
   }
   seed = null;
+  seedPP = false;
   clear($("confirm-fields"));
   enterMain();
 });
@@ -310,16 +337,25 @@ $("g-restore").addEventListener("submit", async (e) => {
   if (words.length !== 24) return setMsg("restore-msg", `24 words are needed — you entered ${words.length}.`, true);
   const p1 = $("restore-pass").value, bad = passProblem(p1, $("restore-pass2").value);
   if (bad) return setMsg("restore-msg", bad, true);
+  const pp = $("restore-pp").value, ppBad = ppProblem(pp, $("restore-pp2").value);
+  if (ppBad) { $("restore-adv").open = true; return setMsg("restore-msg", ppBad, true); }
   const btn = $("restore-go");
   btn.disabled = true;
   setMsg("restore-msg", "Restoring — reading the chain from the start takes a while…");
   try {
     const path = await newPath($("restore-name").value || "restored");
-    const r = await call("restorewallet", [path, p1, words.join(" "), 0], null);
+    const r = await call("restorewallet", [path, p1, words.join(" "), 0, pp], null);
     opened(r.name, path);
     $("restore-words").value = $("restore-pass").value = $("restore-pass2").value = "";
+    $("restore-pp").value = $("restore-pp2").value = "";
     setMsg("restore-msg", "");
-    await enterMain();
+    // A wrong seed passphrase (or a different set of words that happens to be valid) is not an error:
+    // it is another, empty wallet. The first address is the one thing a person can compare.
+    clear($("restored-addr")).append(...group(String(r.address ?? ""), true));
+    $("restored-note").textContent = r.passphrase
+      ? "If it is different, the seed passphrase (or the words) is not the one this wallet was created with: a different passphrase opens a different, empty wallet."
+      : "If it is different, the words are not the ones this wallet was created with — or the wallet also had a seed passphrase (Advanced).";
+    gate("g-restored");
   } catch (err) {
     setMsg("restore-msg", /already exists/.test(errText(err))
       ? "A wallet with this name already exists. Pick another name."
@@ -654,9 +690,9 @@ function explain(t) {
   if (t.conf === 0) return "The network has it. It becomes final when the next block includes it — usually within a few minutes.";
   if (t.cat === "immature") {
     const n = blocksLeft(t), at = t.matAt != null ? ` at block ${n0(t.matAt)}` : "";
-    return `You found block ${n0(t.height)}. Freshly mined coins can be spent${at} — ${n0(n)} more block${n === 1 ? "" : "s"}, about ${dur(n * BLOCK_SECONDS)} to go.`;
+    return `The chain paid you for your mining in block ${n0(t.height)}. Freshly mined coins can be spent${at} — ${n0(n)} more block${n === 1 ? "" : "s"}, about ${dur(n * BLOCK_SECONDS)} to go.`;
   }
-  if (t.kind === "mined") return `You found block ${n0(t.height)}. This reward is yours to spend.`;
+  if (t.kind === "mined") return `The chain paid you for your mining in block ${n0(t.height)}. This reward is yours to spend.`;
   return t.kind === "sent" ? "This payment is confirmed and cannot be reversed." : "This payment is confirmed and yours to spend.";
 }
 function row(t) {
@@ -917,6 +953,7 @@ function checkAmt(v) {
       : [false, `There is nothing available to send yet${ow > 0n ? ` — ${fmt(ow)} is still on the way` : ""}.`, true];
   }
   if (!v) return [false, `You have ${fmt(st.bal.avail)} POWM available.`, false];
+  if (thousandsOrDecimals(v)) return [false, `Did you mean ${v.replace(",", "")} or ${v.replace(",", ".")}? Type it without the comma.`, true];
   let cogs;
   try { cogs = toCogs(v); } catch { return [false, "Type a number, for example 25 or 0.5 — at most 8 decimals.", true]; }
   if (cogs <= 0n) return [false, "The amount has to be more than zero.", true];
@@ -1119,7 +1156,7 @@ $("set-words").addEventListener("click", () => {
     if (!p) { msg.textContent = "Type the wallet's password."; msg.classList.add("bad"); return; }
     try {
       const r = await call("getseed", [wallet, p], null);
-      revealWords(String(r.mnemonic).trim().split(/\s+/), String(r.address ?? ""), String(r.network ?? rpc.network));
+      revealWords(String(r.mnemonic).trim().split(/\s+/), String(r.address ?? ""), String(r.network ?? rpc.network), Boolean(r.passphrase));
     } catch (err) {
       msg.textContent = wrongPass(err) ? "That password isn't right." : "The words could not be read: " + errText(err);
       msg.classList.add("bad");
@@ -1135,19 +1172,21 @@ $("set-words").addEventListener("click", () => {
   $("body").scrollTop = 0;
   pass.focus();
 });
-function revealWords(words, address, network) {
+const PP_NOTE = "This wallet also has a seed passphrase. It is not shown here: keep it written down with the words. The words alone restore a different, empty wallet.";
+function revealWords(words, address, network, hasPP) {
   const ol = el("ol", { class: "words" });
   for (const w of words) ol.append(el("li", null, w));
   clear($("words-panel")).append(
     el("b", null, "Your 24 recovery words"),
     el("p", null, "Write them on paper, in this order. Not a photo, not a file. They disappear from the screen in two minutes."),
     ol,
+    ...(hasPP ? [el("p", null, el("b", null, PP_NOTE))] : []),
     el("div", { class: "btns" }, el("button", { class: "btn p", on: { click: hideWords } }, "Hide them"),
-      el("button", { class: "btn", on: { click: () => printPaper(words, address, network) } }, "Print a paper backup")));
+      el("button", { class: "btn", on: { click: () => printPaper(words, address, network, hasPP) } }, "Print a paper backup")));
   clearTimeout(wordsTimer);
   wordsTimer = setTimeout(hideWords, 120000);
 }
-function printPaper(words, address, network) {
+function printPaper(words, address, network, hasPP) {
   const ol = el("ol");
   for (const w of words) ol.append(el("li", null, w));
   clear($("paper")).append(
@@ -1155,6 +1194,7 @@ function printPaper(words, address, network) {
     el("div", { class: "box" }, el("b", null, "Address: "), address),
     el("div", { class: "box" }, el("b", null, "24 words:"), ol),
     el("p", null, "Whoever holds these 24 words holds the coins. Keep this sheet where you would keep cash — never photograph it and never type it into a website."),
+    ...(hasPP ? [el("p", null, el("b", null, "Seed passphrase (write it here by hand, or keep it apart): ____________________")), el("p", null, PP_NOTE)] : []),
     el("p", null, "To restore: PowMachina Wallet → Restore from recovery words."));
   window.print();
   clear($("paper"));

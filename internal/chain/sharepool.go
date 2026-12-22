@@ -19,8 +19,8 @@ type SharePool struct {
 	mu     sync.Mutex
 	max    int
 	shares map[[32]byte]*pooledShare
-	// votes are the share units built on each block — what the fork choice between two siblings
-	// counts (the Sharepool spec §4).
+	// votes are the share units built on each block, at most MaxVoteUnits a share — what the fork
+	// choice between two siblings counts (the Sharepool spec §4).
 	votes map[[32]byte]uint64
 }
 
@@ -57,7 +57,7 @@ func (p *SharePool) Add(s *Share, hash [32]byte) bool {
 		return false
 	}
 	p.shares[id] = &pooledShare{share: s, hash: hash}
-	p.votes[s.Header.PrevBlock] += uint64(1) << s.Commit.Weight
+	p.votes[s.Header.PrevBlock] += voteUnits(s)
 	return true
 }
 
@@ -133,7 +133,7 @@ func (p *SharePool) WorkWhere(keep func(prev [32]byte) bool) map[[32]byte]ShareW
 	return out
 }
 
-// Votes are the share units in the pool built on block `id`.
+// Votes are the share units in the pool built on block `id`, at most MaxVoteUnits a share.
 func (p *SharePool) Votes(id [32]byte) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -157,7 +157,7 @@ func (p *SharePool) Expire(tipHeight uint64) int {
 		if uint64(ps.share.Header.Height)+ShareExpiry <= tipHeight+1 {
 			delete(p.shares, id)
 			prev := ps.share.Header.PrevBlock
-			if p.votes[prev] -= uint64(1) << ps.share.Commit.Weight; p.votes[prev] == 0 {
+			if p.votes[prev] -= voteUnits(ps.share); p.votes[prev] == 0 {
 				delete(p.votes, prev)
 			}
 			dropped++

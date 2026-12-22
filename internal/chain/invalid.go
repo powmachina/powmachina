@@ -23,7 +23,8 @@ import (
 //
 //  1. marks the id invalid (and with it everything that grows out of it — a child of an invalid
 //     block is invalid, no matter how heavy it is),
-//  2. picks a new tip: **the heaviest node with no invalid ancestor**,
+//  2. picks a new tip: the nearest ancestor that is still good, or a branch that beats it under the
+//     ordinary reorg rules (reselectLocked),
 //  3. the node stores the mark, so after a restart or after another peer sends it the same header,
 //     it refuses it right away — without downloading the body and without stalling again.
 
@@ -50,9 +51,8 @@ func (hc *HeaderChain) Invalidate(id [32]byte) (newTip [32]byte, changed bool, e
 	hc.invalid[id] = true
 	hc.retaintLocked()
 
-	old := hc.tip
-	hc.tip = hc.bestValidLocked()
-	return hc.tip.id, hc.tip != old, nil
+	changed = hc.reselectLocked()
+	return hc.tip.id, changed, nil
 }
 
 // MarkInvalidLoaded inserts a mark read from storage. It does not compute a new tip — at startup
@@ -86,29 +86,6 @@ func (hc *HeaderChain) InvalidIDs() [][32]byte {
 		out = append(out, id)
 	}
 	return out
-}
-
-// bestValidLocked picks the heaviest node that does not grow out of an invalid block or out of a
-// parked one.
-//
-// It walks every known node — this only happens on an invalidation, not in ordinary operation.
-// With equal work the lower id decides, so the result is the same on every node.
-func (hc *HeaderChain) bestValidLocked() *node {
-	best := hc.byID[hc.genesis]
-	for _, n := range hc.byID {
-		if n.tainted || hc.hasParkedAncestorLocked(n) {
-			continue
-		}
-		switch n.work.Cmp(best.work) {
-		case 1:
-			best = n
-		case 0:
-			if lessID(n.id, best.id) {
-				best = n
-			}
-		}
-	}
-	return best
 }
 
 // retaintLocked recomputes `tainted` on every node after a mark was added. It walks each node at

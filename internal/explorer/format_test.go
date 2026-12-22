@@ -33,3 +33,15 @@ func TestFormatsAreEnglish(t *testing.T) {
 		}
 	}
 }
+
+// The difficulty: one decimal, rounded, and a value that rounds past the unit moves to the next one.
+func TestFormatDifficulty(t *testing.T) {
+	for in, want := range map[string]string{
+		"262483997": "262.5M", "16119224962": "16.1G", "256": "256", "1000": "1.0k", "999949": "999.9k",
+		"999950": "1.0M", "1234567890123456789012345": "1234567.9E", "0": "—", "x": "x",
+	} {
+		if got := FormatDifficulty(in); got != want {
+			t.Errorf("%s: %q, want %q", in, got, want)
+		}
+	}
+}

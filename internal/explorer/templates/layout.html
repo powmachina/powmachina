@@ -82,7 +82,7 @@
       <a href="{{url "/"}}" aria-current="page">Explorer</a>
       <a href="/sharepool/">Share Pool</a>
       <a href="/download/#wallet">Wallet</a>
-      <span class="soon">Whitepaper<i>soon</i></span>
+      <a href="/whitepaper/">Whitepaper</a>
       <a href="/download/">Download</a>
     </nav>
     <div class="site-theme" role="group" aria-label="Theme">
@@ -137,21 +137,22 @@
 </svg>{{end}}{{end}}
 
 {{/* A miner: its icon and its address, linked. */}}
-{{define "miner"}}<a class="miner" href="{{url "/address/"}}{{.}}">{{icon . 16}}<span class="mono">{{short .}}</span></a>{{end}}
+{{define "miner"}}<a class="miner" href="{{url "/address/"}}{{.}}">{{icon . 16}}<span class="mono">{{short .}}</span></a>{{with pool .}} <span class="dim">· {{.Name}}</span>{{end}}{{end}}
 
 {{/* The table of miners of a share summary. */}}
 {{define "minertable"}}
 <div class="scroll">
 <table>
-  <thead><tr><th>Miner</th><th class="num">Shares</th><th class="num">Units</th><th class="num">Part</th></tr></thead>
-  <tbody>
   {{$t := .}}
+  <thead><tr><th>Miner</th><th class="num">Shares</th><th class="num">Units</th><th class="num">Part</th>{{if $t.HasCredits}}<th class="num">Credit</th>{{end}}</tr></thead>
+  <tbody>
   {{range .Miners}}
     <tr>
-      <td>{{template "miner" .Address}}</td>
+      <td>{{template "miner" .Address}}{{if .Closer}} <span class="dim">· found this block</span>{{end}}</td>
       <td class="num">{{.Shares}}</td>
       <td class="num">{{.Units}}</td>
       <td class="num dim">{{permille (unitshare .Units $t.Units)}}</td>
+      {{if $t.HasCredits}}<td class="num">{{cogs .CreditCogs}}</td>{{end}}
     </tr>
   {{end}}
   </tbody>

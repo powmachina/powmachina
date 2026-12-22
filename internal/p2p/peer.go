@@ -20,7 +20,7 @@ const (
 	// MaxUserAgentBytes keeps the user agent short — it is information only, not room for data.
 	MaxUserAgentBytes = 64
 	// HandshakeTimeout is the time the handshake has to be finished within.
-	HandshakeTimeout = 20 * time.Second
+	HandshakeTimeout = 10 * time.Second
 	// FeelerInterval is how often the node tries one address from the new table.
 	// The same value as in Bitcoin Core — often enough to maintain the tried table, rarely enough
 	// not to look like scanning.
@@ -166,6 +166,9 @@ const (
 	// such header costs us a RandomX computation or a walk through the DAG — otherwise an attacker
 	// would send two per connection and repeat it from further addresses.
 	MisbehaviorBadPoW = 100
+	// MisbehaviorBadShare is a share whose PoW does not hold. It passed the cheap checks, so it cost
+	// us a hash; an honest node relays only shares it verified.
+	MisbehaviorBadShare = 25
 	// MisbehaviorFlood is a peer sending more than an honest peer ever sends.
 	MisbehaviorFlood = 50
 )

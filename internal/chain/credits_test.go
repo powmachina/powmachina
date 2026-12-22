@@ -24,6 +24,9 @@ func (s *creditState) view() *memCredits {
 
 func (s *creditState) Pot() int64            { return s.pot }
 func (s *creditState) CreditsRoot() [32]byte { return CreditsRoot(s.pot, s.credits) }
+func (s *creditState) PotState() (int64, [32]byte, error) {
+	return s.pot, s.CreditsRoot(), nil
+}
 func (s *creditState) Credit(p [32]byte) (Credit, bool, error) {
 	c, ok := s.credits[p]
 	return c, ok, nil

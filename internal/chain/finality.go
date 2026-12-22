@@ -330,7 +330,9 @@ func (f *FinalityState) Add(a Attestation, q *Quorum) (*Equivocation, error) {
 		f.mu.Unlock()
 		return nil, ErrDuplicateAttestation // finalized heights are never recomputed
 	}
-	if f.seen[key] {
+	// A key caught signing twice counts for nothing, so there is nothing to file and no second proof
+	// to make: one is enough, and each further one would be written to disk and sent to every peer.
+	if f.seen[key] || f.caught[a.Key] != nil {
 		f.mu.Unlock()
 		return nil, ErrDuplicateAttestation
 	}
@@ -349,7 +351,7 @@ func (f *FinalityState) Add(a Attestation, q *Quorum) (*Equivocation, error) {
 	if a.Height <= f.finalized && f.hasFinal {
 		return nil, ErrDuplicateAttestation
 	}
-	if f.seen[key] {
+	if f.seen[key] || f.caught[a.Key] != nil {
 		return nil, ErrDuplicateAttestation
 	}
 	f.seen[key] = true
@@ -364,10 +366,8 @@ func (f *FinalityState) Add(a Attestation, q *Quorum) (*Equivocation, error) {
 		// the key's signatures count for nothing, at any height; its weight stays in the quorum,
 		// so it can only make finality harder, never easier.
 		ev := &Equivocation{Key: a.Key, Height: a.Height, First: prev, Second: a}
-		if _, known := f.caught[a.Key]; !known {
-			f.evictCaughtIfFull()
-			f.caught[a.Key] = ev
-		}
+		f.evictCaughtIfFull()
+		f.caught[a.Key] = ev
 		return ev, ErrSignerConflict
 	}
 	at[a.Key] = a
@@ -424,6 +424,13 @@ func (f *FinalityState) AddEquivocation(e *Equivocation, q *Quorum) bool {
 	f.evictCaughtIfFull()
 	f.caught[e.Key] = e
 	return true
+}
+
+// IsCaught says whether a key is known to have signed twice.
+func (f *FinalityState) IsCaught(key [32]byte) bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.caught[key] != nil
 }
 
 // evictCaughtIfFull drops one proof of double signing when f.caught is at MaxCaughtKeys, to make room
@@ -511,6 +518,14 @@ func (f *FinalityState) Update(tipHeight uint64, lookup ChainLookup, quorum Quor
 // cannot change (HeaderChain.HoldActive), and a block that is no longer on it is not finalized.
 // With nil the decision trusts what step 2 read — for a chain that does not change meanwhile.
 func (f *FinalityState) UpdateOn(tipHeight uint64, lookup ChainLookup, quorum QuorumLookup, hold func(func(ChainLookup))) {
+	f.UpdateNewest(tipHeight, 0, 0, lookup, quorum, hold)
+}
+
+// UpdateNewest is UpdateOn that looks only at the height `at` and at the `newest` highest ones with a
+// signature; 0 looks at all of them. An attestation changes one height, and while finality stands
+// still the heights with signatures pile up: looking through every one of them for each attestation
+// would cost the more the longer it stands.
+func (f *FinalityState) UpdateNewest(tipHeight, at uint64, newest int, lookup ChainLookup, quorum QuorumLookup, hold func(func(ChainLookup))) {
 	if tipHeight < FinalityDepth {
 		return
 	}
@@ -529,6 +544,13 @@ func (f *FinalityState) UpdateOn(tipHeight uint64, lookup ChainLookup, quorum Qu
 		return
 	}
 	sort.Slice(heights, func(i, j int) bool { return heights[i] > heights[j] })
+	if newest > 0 && len(heights) > newest {
+		rest := heights[newest:]
+		heights = heights[:newest]
+		if slices.Contains(rest, at) {
+			heights = append(heights, at)
+		}
+	}
 
 	// 2. the questions to the chain **without our lock** — the lookups take the header chain's
 	//    lock, and the reorg guard reads our state while holding that same lock. Holding both here

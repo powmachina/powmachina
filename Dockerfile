@@ -20,7 +20,13 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/ \
+# The release version, stamped into the node and the miner (-X main.version). The node's stratum
+# server reads it to tell a miner on an older version that an update is available; the miner prints
+# it and sends it as its user agent. No default and a guard on purpose: a bump that never reaches
+# the build is the trap this avoids — the build fails loudly instead of shipping an unversioned image.
+ARG VERSION
+RUN CGO_ENABLED=1 go build -trimpath \
+        -ldflags="-s -w -X main.version=${VERSION:?set --build-arg VERSION (see versions.env)}" -o /out/ \
         ./cmd/powmachinad ./cmd/powmachina-wallet-cli ./cmd/powmachina-wallet-rpc \
         ./cmd/powmachina-miner
 

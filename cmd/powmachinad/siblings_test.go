@@ -69,25 +69,30 @@ func TestNodeSwitchesToTheSiblingTheSharesVoteFor(t *testing.T) {
 		t.Fatalf("with no votes the tip is %x, want the lower ID %x", tip[:4], low[:4])
 	}
 
-	// A share on the higher sibling worth 1,024 units: more than the margin.
+	// Heavy shares on the higher sibling. Each counts for at most chain.MaxVoteUnits, so one is not
+	// enough and it takes more than the margin's worth of them.
+	const need = chain.SiblingVoteMargin/chain.MaxVoteUnits + 1
 	parent, _ := a.chain.HeaderByID(high)
 	bits := bitsOn[high]
-	var voted bool
-	for nonce := uint64(0); nonce < 1_000_000 && !voted; nonce++ {
+	voted := 0
+	for nonce := uint64(0); nonce < 1_000_000 && voted < need; nonce++ {
 		s := &chain.Share{Header: chain.Header{Version: 1, PrevBlock: high, Bits: bits, Height: parent.Height + 1,
 			Time: parent.Time + 1, Nonce: nonce, Lane: mh.LaneG}}
 		s.Commit.Payout = [32]byte{9}
-		s.Commit.Weight = 10
+		s.Commit.Weight = 8
 		s.Header.MerkleRoot = chain.ShareRoot(s.BodyRoot, &s.Commit)
 		switch _, err := a.SubmitShare(s); {
 		case err == nil:
-			voted = true
+			voted++
+			if _, _, tip := a.chain.Tip(); voted < need && tip != low {
+				t.Fatalf("%d shares moved the tip, the margin takes %d", voted, need)
+			}
 		case !errors.Is(err, chain.ErrSharePoW):
 			t.Fatalf("the share: %v", err)
 		}
 	}
-	if !voted {
-		t.Fatal("no nonce met a weight-10 share")
+	if voted < need {
+		t.Fatalf("%d of %d shares found", voted, need)
 	}
 	if _, _, tip := a.chain.Tip(); tip != high {
 		t.Fatalf("after the votes the tip is %x, want the voted sibling %x", tip[:4], high[:4])

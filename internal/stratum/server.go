@@ -15,11 +15,31 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"powmachina/internal/address"
 	"powmachina/internal/chain"
 	"powmachina/internal/mh"
+	"powmachina/internal/safetext"
 	"powmachina/internal/work"
+)
+
+const (
+	// loginTimeout is how long a connection may stay without a login, whatever else it sends.
+	loginTimeout = 30 * time.Second
+	// idleTimeout is how long a device that has logged in may stay silent.
+	idleTimeout = 10 * time.Minute
+	// refreshEvery is how often the devices get new jobs without a new tip (new transactions and
+	// shares).
+	refreshEvery = 30 * time.Second
+	// pushWorkers is how many connections get their new jobs at the same time.
+	pushWorkers = 4
+	// messageRate and messageBurst are the pace a connection's messages are read at. A device sends
+	// a few a minute and a proxy for a whole farm a few a second; one that sends more is not cut
+	// off, its messages just wait in its own connection. The burst is below maxQueued: the replies to
+	// it always fit into the queue.
+	messageRate  = 50.0
+	messageBurst = 200.0
 )
 
 // Backend is the node the stratum server serves.
@@ -46,7 +66,7 @@ type ServerOptions struct {
 	// farm). Otherwise the address from the login is paid — whoever finds a block gets it.
 	Payout      []byte
 	MaxConns    int           // 0 = 1024
-	MaxPerIP    int           // 0 = 64
+	MaxPerIP    int           // connections from one IPv4 address or IPv6 /64; 0 = 64
 	ShareTarget time.Duration // the target interval of shares per connection and lane; 0 = 15 s
 	// MinerVersion is the version of the release this node is part of. When a miner logs in with
 	// an older version, the login reply carries a notice it prints. Empty or an unstamped "dev"
@@ -68,15 +88,21 @@ type Server struct {
 	opt ServerOptions
 
 	// ln is under mu: Serve sets it, Close closes it, and those are two goroutines.
-	mu       sync.Mutex
-	ln       net.Listener
-	conns    map[*sconn]bool
-	perIP    map[string]int
-	tip      [32]byte
-	seq      atomic.Uint64
-	closed   chan struct{}
-	closeOne sync.Once
-	kick     chan struct{}
+	mu    sync.Mutex
+	ln    net.Listener
+	conns map[*sconn]bool
+	// perSource counts the connections by source, records is what the closed ones left (sources.go).
+	perSource map[string]int
+	records   map[string]record
+	fullLogAt time.Time
+	templates templates
+	// loginTimeout is the constant, shorter in tests.
+	loginTimeout time.Duration
+	tip          [32]byte
+	seq          atomic.Uint64
+	closed       chan struct{}
+	closeOne     sync.Once
+	kick         chan struct{}
 	// running is the watch loop and the connection goroutines; Close waits for them, because
 	// they call into the backend (templates read the node's store) and the node closes its
 	// store right after. Add happens under mu, after a check of `closed`, so nothing registers
@@ -98,11 +124,14 @@ func NewServer(b Backend, opt ServerOptions) *Server {
 	if opt.Log == nil {
 		opt.Log = log.Default()
 	}
-	return &Server{b: b, opt: opt, conns: map[*sconn]bool{}, perIP: map[string]int{}, closed: make(chan struct{}),
-		kick: make(chan struct{}, 1)}
+	return &Server{b: b, opt: opt, conns: map[*sconn]bool{}, perSource: map[string]int{}, records: map[string]record{},
+		templates: templates{b: b, lanes: map[mh.Lane]*laneTemplate{}}, loginTimeout: loginTimeout,
+		closed: make(chan struct{}), kick: make(chan struct{}, 1)}
 }
 
-// Serve accepts connections until the listener is closed.
+// Serve accepts connections until the listener is closed. Any other error of the listener — the
+// process out of file descriptors, a connection gone before it was accepted — passes, so it is
+// tried again after a while.
 func (s *Server) Serve(ln net.Listener) error {
 	s.mu.Lock()
 	if s.isClosed() {
@@ -117,35 +146,72 @@ func (s *Server) Serve(ln net.Listener) error {
 		defer s.running.Done()
 		s.watch()
 	}()
+	var retry backoff
+	var loggedAt time.Time
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-s.closed:
+			if s.isClosed() {
 				return nil
-			default:
 			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return err
 			}
-			return err
+			if time.Since(loggedAt) >= time.Minute {
+				loggedAt = time.Now()
+				s.opt.Log.Printf("stratum: accepting a connection: %v — trying again", err)
+			}
+			retry.wait(s.closed)
+			continue
 		}
+		retry.reset()
 		ip, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+		sc := newSconn(s, c, ip)
 		s.mu.Lock()
-		if s.isClosed() || len(s.conns) >= s.opt.MaxConns || s.perIP[ip] >= s.opt.MaxPerIP {
+		if s.isClosed() || !s.admit(sc) {
 			s.mu.Unlock()
 			c.Close()
 			continue
 		}
-		sc := newSconn(s, c, ip)
+		s.inherit(sc)
 		s.conns[sc] = true
-		s.perIP[ip]++
+		s.perSource[sc.source]++
 		s.running.Add(1)
 		s.mu.Unlock()
 		go func() {
 			defer s.running.Done()
 			sc.serve()
 		}()
+	}
+}
+
+// admit says whether there is room for a new connection, making some when the server is full.
+// Called under s.mu.
+func (s *Server) admit(c *sconn) bool {
+	if s.perSource[c.source] >= s.opt.MaxPerIP {
+		return false
+	}
+	if len(s.conns) < s.opt.MaxConns {
+		return true
+	}
+	if time.Since(s.fullLogAt) >= time.Minute {
+		s.fullLogAt = time.Now()
+		s.opt.Log.Printf("stratum: all %d connections are taken", s.opt.MaxConns)
+	}
+	return s.makeRoom(c.source)
+}
+
+// backoff is the pause between failed accepts: 5 ms, doubling up to a second.
+type backoff struct{ d time.Duration }
+
+func (b *backoff) reset() { b.d = 0 }
+
+// wait sleeps the next pause, or less when done closes.
+func (b *backoff) wait(done <-chan struct{}) {
+	b.d = min(max(2*b.d, 5*time.Millisecond), time.Second)
+	select {
+	case <-time.After(b.d):
+	case <-done:
 	}
 }
 
@@ -178,14 +244,42 @@ func (s *Server) Close() {
 }
 
 func (s *Server) drop(c *sconn) {
+	s.remember(c)
 	s.mu.Lock()
-	if s.conns[c] {
-		delete(s.conns, c)
-		if s.perIP[c.ip]--; s.perIP[c.ip] <= 0 {
-			delete(s.perIP, c.ip)
-		}
-	}
+	s.remove(c)
 	s.mu.Unlock()
+}
+
+// remove takes a connection out of the count; it does nothing for one already out. Called under s.mu.
+func (s *Server) remove(c *sconn) {
+	if !s.conns[c] {
+		return
+	}
+	delete(s.conns, c)
+	if s.perSource[c.source]--; s.perSource[c.source] <= 0 {
+		delete(s.perSource, c.source)
+	}
+}
+
+// each calls fn for every connection, a few at a time, and returns when all are done. The devices
+// whose work has been accepted come first: they are the ones hashing on the old tip meanwhile.
+func (s *Server) each(fn func(*sconn)) {
+	conns := s.all()
+	sort.SliceStable(conns, func(i, j int) bool { return conns[i].proven.Load() && !conns[j].proven.Load() })
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(pushWorkers, len(conns)) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(conns) || s.isClosed() {
+					return // all done, or the node is going down: no more templates
+				}
+				fn(conns[i])
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func (s *Server) all() []*sconn {
@@ -225,22 +319,13 @@ func (s *Server) watch() {
 		changed := tip != s.tip
 		s.tip = tip
 		s.mu.Unlock()
-		if changed || time.Since(last) > 30*time.Second {
+		if changed || time.Since(last) > refreshEvery {
 			last = time.Now()
-			for _, c := range s.all() {
-				if s.isClosed() {
-					return // the node is going down: no more templates
-				}
-				c.pushJobs()
-			}
+			s.each(func(c *sconn) { c.pushJobsSince(last) })
+			s.forget()
 		}
 		if changed {
-			for _, c := range s.all() {
-				if s.isClosed() {
-					return
-				}
-				c.askAttest()
-			}
+			s.each((*sconn).askAttest)
 		}
 	}
 }
@@ -276,14 +361,56 @@ func (s *Server) Stats() []WorkerStat {
 
 var two256 = new(big.Int).Lsh(big.NewInt(1), 256)
 
+// maxTarget is the largest target there is: every hash meets it, and it still fits 32 bytes.
+var maxTarget = new(big.Int).Sub(two256, big.NewInt(1))
+
 type laneState struct {
 	target *big.Int // the share target (larger = easier)
 	jobs   []*issued
 	shares int
 	since  time.Time
-	work   *big.Int // the sum of the expected hashes from the accepted shares (a hashrate estimate)
-	workAt time.Time
 	paused bool
+	work   workWindow // the expected hashes of the recent shares (a hashrate estimate)
+}
+
+// workWindow is the work of the shares of the last ten minutes, in slots of half a minute. The
+// hashrate shown is of a device as it runs now: one that stopped falls to zero within the window,
+// instead of fading for as long as it had been running. For display only, hence the floats.
+type workWindow struct {
+	since time.Time // when the device started on the lane
+	slots [20]struct {
+		at   int64 // the slot's number since the epoch
+		work float64
+	}
+}
+
+const (
+	workSlot = 30 // seconds
+	// workLeast is the shortest time the work is divided by: a lucky first share a second after
+	// the login is not a farm.
+	workLeast = 60
+)
+
+func (w *workWindow) add(now time.Time, work float64) {
+	n := now.Unix() / workSlot
+	s := &w.slots[n%int64(len(w.slots))]
+	if s.at != n {
+		s.at, s.work = n, 0
+	}
+	s.work += work
+}
+
+// rate is the hashes per second over the window, or since the start when that is shorter.
+func (w *workWindow) rate(now time.Time) float64 {
+	first := now.Unix()/workSlot - int64(len(w.slots)) + 1
+	var sum float64
+	for _, s := range w.slots {
+		if s.at >= first {
+			sum += s.work
+		}
+	}
+	secs := min(now.Sub(w.since).Seconds(), now.Sub(time.Unix(first*workSlot, 0)).Seconds())
+	return sum / max(secs, workLeast)
 }
 
 // issued is a job a connection was given, with the nonces the connection has sent for it.
@@ -302,7 +429,19 @@ type sconn struct {
 	s    *Server
 	conn net.Conn
 	ip   string
-	enc  *json.Encoder
+	// source is what the limits count the connection under (sourceKey); since is when it came.
+	source string
+	since  time.Time
+	enc    *json.Encoder
+	// proven: a share of the connection has been accepted (makeRoom).
+	proven atomic.Bool
+	// msgs and msgsAt pace the messages read; only the read loop touches them.
+	msgs   float64
+	msgsAt time.Time
+
+	// pushMu is held from taking a template to queueing the job made of it, so of two pushes at
+	// once — a round and the connection's own pusher — the job on the older template goes first.
+	pushMu sync.Mutex
 
 	// The outgoing messages, written in order by one goroutine at a time (drain), so neither
 	// the read loop nor the watch loop waits on a slow device's TCP window. A job still waiting
@@ -331,14 +470,17 @@ type sconn struct {
 	addr     string
 	worker   string
 	agent    string
-	since    time.Time
 	lanes    map[mh.Lane]*laneState
 	accepted uint64
 	rejected uint64
 	blocks   uint64
-	invalid  int
-	tokens   float64
-	tokensAt time.Time
+	// invalid counts the connection's own invalid messages, inherited those its source left behind
+	// (sources.go).
+	invalid     int
+	inherited   int
+	tokens      float64
+	startTokens float64
+	tokensAt    time.Time
 	// finKey is the miner's own finality key from the login (nil = the node's key);
 	// asked is the last height the miner was asked to sign.
 	finKey *[32]byte
@@ -346,8 +488,10 @@ type sconn struct {
 }
 
 func newSconn(s *Server, c net.Conn, ip string) *sconn {
-	return &sconn{s: s, conn: c, ip: ip, enc: json.NewEncoder(c), since: time.Now(),
-		lanes: map[mh.Lane]*laneState{}, tokens: 40, tokensAt: time.Now(),
+	now := time.Now()
+	return &sconn{s: s, conn: c, ip: ip, source: sourceKey(ip), enc: json.NewEncoder(c), since: now,
+		msgs: messageBurst, msgsAt: now,
+		lanes: map[mh.Lane]*laneState{}, tokens: shareBurst, startTokens: shareBurst, tokensAt: now,
 		jobKick: make(chan struct{}, 1), want: map[mh.Lane]bool{}, retarget: map[mh.Lane]bool{}}
 }
 
@@ -488,7 +632,7 @@ func (c *sconn) pushLoop(done <-chan struct{}) {
 				return
 			default:
 			}
-			c.pushJob(l)
+			c.pushJobSince(l, time.Now().Add(-templateAge))
 		}
 		if attest {
 			c.askAttest()
@@ -529,9 +673,15 @@ func (c *sconn) serve() {
 		c.flush(2 * time.Second)
 	}()
 	r := bufio.NewReaderSize(c.conn, MaxLine)
-	deadline := 30 * time.Second // na login
+	// Until the login the deadline stands: a message does not move it.
+	deadline := c.since.Add(c.s.loginTimeout)
+	loggedIn := false
 	for {
-		_ = c.conn.SetReadDeadline(time.Now().Add(deadline))
+		if loggedIn {
+			deadline = time.Now().Add(idleTimeout)
+		}
+		_ = c.conn.SetReadDeadline(deadline)
+		c.pace()
 		line, err := r.ReadSlice('\n')
 		if err != nil {
 			return // including a line longer than MaxLine (bufio.ErrBufferFull)
@@ -565,7 +715,7 @@ func (c *sconn) serve() {
 			}
 			c.mu.Unlock()
 			c.requestJobs(lanes, true)
-			deadline = 10 * time.Minute
+			loggedIn = true
 		case "submit":
 			began := time.Now()
 			res, e := c.submit(req.Params)
@@ -576,13 +726,6 @@ func (c *sconn) serve() {
 			// The reply first, a retargeted job after it: a new job was built here before the
 			// reply went out, and the template behind it waits for a block being applied.
 			c.flushRetarget()
-			c.mu.Lock()
-			bad := c.invalid > 50
-			c.mu.Unlock()
-			if bad {
-				c.s.opt.Log.Printf("stratum: %s disconnected — too many invalid shares", c.ip)
-				return
-			}
 		case "attestation":
 			e := c.attestation(req.Params)
 			if e != nil {
@@ -600,6 +743,27 @@ func (c *sconn) serve() {
 		default:
 			c.reply(*req.ID, nil, &Error{ErrCodeInvalid, "unknown method " + req.Method})
 		}
+		c.mu.Lock()
+		own, all := c.invalid, c.invalid+c.inherited
+		c.mu.Unlock()
+		if own > 0 && all > maxInvalid {
+			if own > maxInvalid { // one that connects again and again is said once
+				c.s.opt.Log.Printf("stratum: %s disconnected — too many invalid shares", c.ip)
+			}
+			return
+		}
+	}
+}
+
+// pace waits until the connection may have another message read. The wait is a fraction of a
+// second, so a server that is closing does not have to interrupt it.
+func (c *sconn) pace() {
+	now := time.Now()
+	c.msgs = min(messageBurst, c.msgs+now.Sub(c.msgsAt).Seconds()*messageRate)
+	c.msgsAt = now
+	c.msgs--
+	if c.msgs < 0 {
+		time.Sleep(time.Duration(-c.msgs / messageRate * float64(time.Second)))
 	}
 }
 
@@ -610,6 +774,14 @@ func (c *sconn) sessionID() string {
 }
 
 func (c *sconn) login(raw json.RawMessage) *Error {
+	// One login a connection: the pusher and the watch loop work with the lanes of the first one,
+	// and a device that wants others connects again.
+	c.mu.Lock()
+	again := c.loggedIn
+	c.mu.Unlock()
+	if again {
+		return &Error{ErrCodeInvalid, "already logged in: one login a connection"}
+	}
 	var p LoginParams
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return &Error{ErrCodeInvalid, "bad login params"}
@@ -629,9 +801,8 @@ func (c *sconn) login(raw json.RawMessage) *Error {
 		}
 		payout = prog
 	}
-	if len(worker) > 32 {
-		worker = worker[:32]
-	}
+	// Both go into the log, getstratuminfo and the explorer's page: text of the device's choosing.
+	worker = clientText(worker, 32)
 	var finKey *[32]byte
 	if p.FinalityKey != "" {
 		raw, err := hex.DecodeString(p.FinalityKey)
@@ -644,24 +815,36 @@ func (c *sconn) login(raw json.RawMessage) *Error {
 	lanes := map[mh.Lane]*laneState{}
 	for _, l := range p.Lanes {
 		if id, ok := ParseLane(l); ok {
-			lanes[id] = &laneState{since: time.Now(), work: new(big.Int), workAt: time.Now()}
+			lanes[id] = &laneState{since: time.Now(), work: workWindow{since: time.Now()}}
 		}
 	}
 	if len(lanes) == 0 {
 		return &Error{ErrCodeInvalid, `lanes must contain "C" and/or "G"`}
 	}
 	c.mu.Lock()
-	c.loggedIn, c.payout, c.addr, c.worker, c.lanes, c.finKey = true, payout, login, worker, lanes, finKey
-	if len(p.Agent) > 64 {
-		p.Agent = p.Agent[:64]
-	}
-	c.agent = p.Agent
+	c.loggedIn, c.payout, c.worker, c.lanes, c.finKey = true, payout, worker, lanes, finKey
+	// With a fixed payout address the login is free text too.
+	c.addr, c.agent = clientText(login, address.MaxLength), clientText(p.Agent, 64)
 	c.mu.Unlock()
 	return nil
 }
 
-// pushJobs produces and sends a new job for each of the client's lanes.
-func (c *sconn) pushJobs() {
+// clientText is a name a device gave itself: its first max bytes, at a whole character, with
+// everything that is not printable written out.
+func clientText(s string, max int) string {
+	if len(s) > max {
+		for max > 0 && !utf8.RuneStart(s[max]) {
+			max--
+		}
+		s = s[:max]
+	}
+	return safetext.Line(s, 2*len(s)+1)
+}
+
+// pushJobs produces and sends a new job for each of the client's lanes, on a template made now.
+func (c *sconn) pushJobs() { c.pushJobsSince(time.Now()) }
+
+func (c *sconn) pushJobsSince(since time.Time) {
 	c.mu.Lock()
 	if !c.loggedIn {
 		c.mu.Unlock()
@@ -673,37 +856,33 @@ func (c *sconn) pushJobs() {
 	}
 	c.mu.Unlock()
 	for _, id := range ids {
-		c.pushJob(id)
+		c.pushJobSince(id, since)
 	}
 }
 
-func (c *sconn) pushJob(id mh.Lane) {
-	t, err := c.s.b.WorkTemplate(id)
-	var block [32]byte
-	var easiest *big.Int
-	if err == nil {
-		var bits uint32
-		if bits, err = work.ParseBits(t.Bits); err == nil {
-			block, err = chain.CompactToTarget(bits)
-		}
-		if err == nil {
-			easiest = easiestTarget(t, bits, c.s.b.Params())
-		}
-	}
+func (c *sconn) pushJob(id mh.Lane) { c.pushJobSince(id, time.Now()) }
+
+// pushJobSince sends a job for a lane on a template made at `since` or later.
+func (c *sconn) pushJobSince(id mh.Lane, since time.Time) {
+	c.pushMu.Lock()
+	defer c.pushMu.Unlock()
+	t, err := c.s.templates.get(id, since)
 	c.mu.Lock()
 	st := c.lanes[id]
+	if st == nil { // not a lane of this connection
+		c.mu.Unlock()
+		return
+	}
 	payout := c.payout
 	finKey := c.finKey
-	blockN := new(big.Int).SetBytes(block[:])
+	var target [32]byte
 	if err == nil {
+		blockN := new(big.Int).SetBytes(t.Target[:])
 		if st.target == nil {
 			// The start: 256× easier than a block (capped at the easiest target). Vardiff evens it out within minutes.
 			st.target = new(big.Int).Lsh(blockN, 8)
 		}
-		st.target = clampTarget(st.target, blockN, easiest)
-	}
-	var target [32]byte
-	if st.target != nil {
+		st.target = clampTarget(st.target, blockN, easiestTarget(&t.Template, t.Bits, c.s.b.Params()))
 		st.target.FillBytes(target[:])
 	}
 	c.mu.Unlock()
@@ -711,12 +890,11 @@ func (c *sconn) pushJob(id mh.Lane) {
 	if err == nil {
 		// The miner's own key replaces the node's in the share commitment — on a network with
 		// finality only (the node's template carries a key then).
-		if finKey != nil && t.FinalityKey != "" {
-			own := *t
-			own.FinalityKey = hex.EncodeToString(finKey[:])
-			t = &own
+		key := t.Template.FinalityKey
+		if finKey != nil && key != "" {
+			key = hex.EncodeToString(finKey[:])
 		}
-		j, err = work.BuildShares(t, payout, deviceWeight(t, target), c.s.b.Params())
+		j, err = t.BuildShares(payout, deviceWeight(&t.Template, target), key)
 	}
 	c.mu.Lock()
 	if errors.Is(err, work.ErrTipNotApplied) && len(st.jobs) > 0 {
@@ -839,13 +1017,16 @@ func easiestTarget(t *work.Template, bits uint32, p chain.NetParams) *big.Int {
 	if limit, err := chain.CompactToTarget(p.PowLimitBits); err == nil {
 		return new(big.Int).SetBytes(limit[:])
 	}
-	return new(big.Int).Sub(two256, big.NewInt(1))
+	return new(big.Int).Set(maxTarget)
 }
 
 // clampTarget keeps the share target between the block's target (never harder) and the easiest
 // target (easiestTarget).
 func clampTarget(t, block, easiest *big.Int) *big.Int {
 	out := new(big.Int).Set(t)
+	if out.Cmp(maxTarget) > 0 {
+		out.Set(maxTarget)
+	}
 	if easiest != nil && out.Cmp(easiest) > 0 {
 		out.Set(easiest)
 	}
@@ -872,7 +1053,7 @@ func (c *sconn) submit(raw json.RawMessage) (*SubmitResult, *Error) {
 	// The pace: verifying a share costs the node a PoW computation (RandomX light ~20 ms) — at most 4 per
 	// second on average (2 lanes × 2), 40 at once. Vardiff keeps the ordinary pace at ~1 per 15 s per lane.
 	now := time.Now()
-	c.tokens = minF(40, c.tokens+now.Sub(c.tokensAt).Seconds()*4)
+	c.tokens = min(shareBurst, c.tokens+now.Sub(c.tokensAt).Seconds()*shareRate)
 	c.tokensAt = now
 	if c.tokens < 1 {
 		// It is not an invalid share — a fast honest miner at a low network difficulty hits this too.
@@ -955,6 +1136,8 @@ func (c *sconn) submit(raw json.RawMessage) (*SubmitResult, *Error) {
 		c.rejected++
 	} else {
 		c.accepted++
+		c.proven.Store(true)
+		c.inherited = 0 // the device is an honest one, whoever else is behind its address
 	}
 	if isBlock {
 		c.blocks++
@@ -962,7 +1145,8 @@ func (c *sconn) submit(raw json.RawMessage) (*SubmitResult, *Error) {
 	// Vardiff and the hashrate estimate count a refused share too: the device did the work at
 	// its target, and leaving it out would ease the target exactly when the node is slow.
 	st.shares++
-	st.work.Add(st.work, new(big.Int).Div(two256, new(big.Int).Add(new(big.Int).SetBytes(job.Target[:]), big.NewInt(1))))
+	hashes, _ := new(big.Float).SetInt(new(big.Int).Div(two256, new(big.Int).Add(new(big.Int).SetBytes(job.Target[:]), big.NewInt(1)))).Float64()
+	st.work.add(time.Now(), hashes)
 	if c.vardiffLocked(st) {
 		c.retarget[job.Lane] = true // pushed once the reply is out (flushRetarget)
 	}
@@ -984,9 +1168,12 @@ func (c *sconn) vardiffLocked(st *laneState) bool {
 	// the factor = the actual interval / the desired interval (>1 = the shares come slowly → an easier target)
 	actual := el.Seconds() / float64(max(st.shares, 1)) // only for steering the difficulty, not consensus
 	f := actual / want
-	f = maxF(0.25, minF(4, f))
+	f = max(0.25, min(4, f))
 	num := big.NewInt(int64(f * 1000))
 	st.target = new(big.Int).Div(new(big.Int).Mul(st.target, num), big.NewInt(1000))
+	if st.target.Cmp(maxTarget) > 0 {
+		st.target.Set(maxTarget) // the block's own bounds come with the next template (clampTarget)
+	}
 	st.shares, st.since = 0, time.Now()
 	return f < 0.9 || f > 1.1
 }
@@ -1006,30 +1193,12 @@ func (c *sconn) stat() WorkerStat {
 		Accepted: c.accepted, Rejected: c.rejected, Blocks: c.blocks}
 	for id, st := range c.lanes {
 		w.Lanes = append(w.Lanes, id.String())
-		secs := time.Since(st.workAt).Seconds()
-		if secs > 0 {
-			hs, _ := new(big.Float).Quo(new(big.Float).SetInt(st.work), big.NewFloat(secs)).Float64()
-			if id == mh.LaneC {
-				w.HashrateC = hs
-			} else {
-				w.HashrateG = hs
-			}
+		if hs := st.work.rate(time.Now()); id == mh.LaneC {
+			w.HashrateC = hs
+		} else {
+			w.HashrateG = hs
 		}
 	}
 	sort.Strings(w.Lanes)
 	return w
-}
-
-func minF(a, b float64) float64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxF(a, b float64) float64 {
-	if a > b {
-		return a
-	}
-	return b
 }

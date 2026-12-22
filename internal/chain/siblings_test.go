@@ -58,7 +58,7 @@ func TestSiblingVotesNeedMoreThanTheMargin(t *testing.T) {
 	}
 	// The loaded hs[20] is a third sibling; the test starts from `low` as the tip.
 	hc.mu.Lock()
-	hc.tip = hc.byID[low.ID()]
+	hc.setTipLocked(hc.byID[low.ID()])
 	hc.mu.Unlock()
 
 	votes[high.ID()] = SiblingVoteMargin

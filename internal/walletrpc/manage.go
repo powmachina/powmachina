@@ -2,6 +2,7 @@ package walletrpc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,14 +34,51 @@ func walletName(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 }
 
+// freeName says whether a new wallet can be made at a path. It is asked before anything is written: a
+// wallet that is created and then cannot be served leaves a file whose words nobody has seen.
+func (s *Server) freeName(path string) error {
+	// Overwriting an existing wallet would mean deleting keys. Never.
+	if _, err := os.Lstat(path); err == nil {
+		return &rpcError{codeWalletError, "the file already exists: " + path}
+	}
+	name := walletName(path)
+	if name == "" {
+		return &rpcError{codeInvalidParam, "the wallet file needs a name"}
+	}
+	if _, _, dup := s.lookup(name); dup {
+		return nameTaken(name)
+	}
+	return nil
+}
+
+func nameTaken(name string) error {
+	return &rpcError{codeWalletError, fmt.Sprintf("another wallet named %q is open; unload it first or use another file name", name)}
+}
+
+// sameFile says whether two paths lead to one existing file.
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
+}
+
 // manage handles the management methods. `AllowManage` is checked by the caller.
 func (s *Server) manage(method string, a args) (any, error) {
 	switch method {
 	case "createwallet":
+		s.manageMu.Lock()
+		defer s.manageMu.Unlock()
 		return s.createWallet(a)
 	case "restorewallet":
+		s.manageMu.Lock()
+		defer s.manageMu.Unlock()
 		return s.restoreWallet(a)
 	case "loadwallet":
+		s.manageMu.Lock()
+		defer s.manageMu.Unlock()
 		return s.loadWallet(a)
 	case "unloadwallet":
 		return s.unloadWallet(a)
@@ -51,7 +89,8 @@ func (s *Server) manage(method string, a args) (any, error) {
 }
 
 // createWallet creates a new wallet. It returns the **24 words** — the only time the server hands them
-// out on its own. The caller has to show them to a person and store them nowhere.
+// out on its own. The caller has to show them to a person and store them nowhere. The optional third
+// parameter is a BIP39 passphrase; it is not returned — the caller has to have it written down.
 func (s *Server) createWallet(a args) (any, error) {
 	path, err := a.str(0, "")
 	if err != nil {
@@ -61,15 +100,21 @@ func (s *Server) createWallet(a args) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	passphrase, err := a.str(2, "")
+	if err != nil {
+		return nil, err
+	}
 	if path == "" || pass == "" {
 		return nil, &rpcError{codeInvalidParam, "createwallet requires a path and a password"}
 	}
-	// Overwriting an existing wallet would mean deleting keys. Never.
-	if _, err := os.Stat(path); err == nil {
-		return nil, &rpcError{codeWalletError, "the file already exists: " + path}
+	if err := wallet.CheckPassphrase(passphrase); err != nil {
+		return nil, &rpcError{codeInvalidParam, err.Error()}
 	}
-	birth := s.tipHeight()
-	w, mnemonic, err := wallet.Create(path, pass, s.params(), birth)
+	if err := s.freeName(path); err != nil {
+		return nil, err
+	}
+	birth := s.birthHeight()
+	w, mnemonic, err := wallet.CreateWithPassphrase(path, pass, passphrase, s.params(), birth)
 	if err != nil {
 		return nil, &rpcError{codeWalletError, err.Error()}
 	}
@@ -82,11 +127,13 @@ func (s *Server) createWallet(a args) (any, error) {
 		return nil, &rpcError{codeWalletError, err.Error()}
 	}
 	return map[string]any{"name": name, "address": addr, "mnemonic": mnemonic,
-		"birth_height": birth}, nil
+		"passphrase": passphrase != "", "birth_height": birth}, nil
 }
 
 // restoreWallet restores a wallet from 24 words. `birth` is the height to scan from — without it the
-// whole history is scanned, which is right for a restore, it just takes time.
+// whole history is scanned, which is right for a restore, it just takes time. The optional fifth
+// parameter is the BIP39 passphrase the wallet was created with; a wrong one restores another wallet.
+// The optional sixth is the lookahead (wallet.SetLookahead), for a wallet that comes back incomplete.
 func (s *Server) restoreWallet(a args) (any, error) {
 	path, err := a.str(0, "")
 	if err != nil {
@@ -104,15 +151,34 @@ func (s *Server) restoreWallet(a args) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	passphrase, err := a.str(4, "")
+	if err != nil {
+		return nil, err
+	}
+	if n, err := a.uint(5, 0); err != nil {
+		return nil, err
+	} else if n > wallet.MaxLookahead {
+		return nil, &rpcError{codeInvalidParam, fmt.Sprintf("lookahead can be at most %d", wallet.MaxLookahead)}
+	}
 	if path == "" || pass == "" || mnemonic == "" {
 		return nil, &rpcError{codeInvalidParam, "restorewallet requires a path, a password and the words"}
 	}
-	if _, err := os.Stat(path); err == nil {
-		return nil, &rpcError{codeWalletError, "the file already exists: " + path}
+	if err := wallet.CheckPassphrase(passphrase); err != nil {
+		return nil, &rpcError{codeInvalidParam, err.Error()}
 	}
-	w, err := wallet.Restore(path, pass, mnemonic, s.params(), birth)
+	if err := s.freeName(path); err != nil {
+		return nil, err
+	}
+	w, err := wallet.RestoreWithPassphrase(path, pass, mnemonic, passphrase, s.params(), birth)
 	if err != nil {
 		return nil, &rpcError{codeWalletError, err.Error()}
+	}
+	// Before the wallet is filed: from then on its sync loop is scanning.
+	if a.present(5) {
+		if err := setLookahead(w, a, 5); err != nil {
+			w.Close()
+			return nil, err
+		}
 	}
 	name := walletName(path)
 	if err := s.AddWallet(name, w); err != nil {
@@ -124,7 +190,8 @@ func (s *Server) restoreWallet(a args) (any, error) {
 	if err != nil {
 		return nil, &rpcError{codeWalletError, err.Error()}
 	}
-	return map[string]any{"name": name, "address": addr, "birth_height": birth}, nil
+	return map[string]any{"name": name, "address": addr, "passphrase": passphrase != "",
+		"birth_height": birth}, nil
 }
 
 // loadWallet opens an existing file. A wrong password is `codeWrongPassphrase`, not "a file error" —
@@ -142,7 +209,24 @@ func (s *Server) loadWallet(a args) (any, error) {
 		return nil, &rpcError{codeInvalidParam, "loadwallet requires a path"}
 	}
 	name := walletName(path)
-	if _, _, dup := s.lookup(name); dup {
+	if name == "" {
+		return nil, &rpcError{codeInvalidParam, "the wallet file needs a name"}
+	}
+	if l, _, dup := s.lookup(name); dup {
+		if _, err := os.Stat(path); err != nil {
+			return nil, &rpcError{codeWalletError, err.Error()}
+		}
+		if !sameFile(path, l.w.Path()) {
+			return nil, nameTaken(name)
+		}
+		// Open already, but the caller still has to know its password, as for a file opened now.
+		right, err := l.st.tryPassword(func() bool { return l.w.CheckPassword(pass) })
+		if err != nil {
+			return nil, err
+		}
+		if !right {
+			return nil, &rpcError{codeWrongPassphrase, wallet.ErrWrongPassword.Error()}
+		}
 		return map[string]any{"name": name, "already_loaded": true}, nil
 	}
 	w, err := wallet.Open(path, pass, s.params())
@@ -216,8 +300,10 @@ func (s *Server) getSeed(a args) (any, error) {
 	if len(addrs) > 0 {
 		first = addrs[0].Address
 	}
-	return map[string]any{"mnemonic": l.w.Mnemonic(), "address": first,
-		"network": l.w.Params().Name}, nil
+	// "passphrase": true means the words alone are not the backup; the passphrase itself is never
+	// handed out.
+	return map[string]any{"mnemonic": l.w.Mnemonic(), "passphrase": l.w.HasPassphrase(),
+		"address": first, "network": l.w.Params().Name}, nil
 }
 
 // params is the network the server runs on. It is taken from the first loaded wallet — a new wallet has
@@ -243,9 +329,9 @@ func (s *Server) params() chain.NetParams {
 	return s.Params
 }
 
-// tipHeight is the height it makes sense to scan a new wallet from: it does not care about history.
+// birthHeight is the height it makes sense to scan a new wallet from: it does not care about history.
 // When the node is unreachable it returns 0 — better to scan needlessly than to miss a payment.
-func (s *Server) tipHeight() uint64 {
+func (s *Server) birthHeight() uint64 {
 	if s.node == nil {
 		return 0
 	}
@@ -253,5 +339,5 @@ func (s *Server) tipHeight() uint64 {
 	if err != nil {
 		return 0
 	}
-	return h
+	return wallet.NewBirth(h)
 }

@@ -481,6 +481,10 @@ func (n *Node) askForParked(now time.Time) {
 	if !due {
 		return
 	}
+	if lost := n.chain.ForgetLostParked(); lost > 0 {
+		log.Printf("%d parked blocks are on branches that can no longer win — not asking for them any more", lost)
+		ids = n.chain.ParkedIDs()
+	}
 	want := make([][32]byte, 0, len(ids))
 	for _, id := range ids {
 		if n.store.HasBody(id) {
@@ -613,8 +617,12 @@ func (n *Node) pollHeaders(now time.Time) {
 	n.lastHeaderPoll = now
 	n.mu.Unlock()
 
+	payload, err := p2p.EncodeGetHeaders(n.chain.Locator())
+	if err != nil {
+		return
+	}
 	for _, c := range n.connSnapshot() {
-		_ = n.RequestHeaders(c)
+		sendAsync(c, &p2p.Message{Command: p2p.CmdGetHeaders, Payload: payload})
 	}
 }
 
@@ -721,8 +729,10 @@ type checkedCoins struct {
 	err error
 }
 
-func (c *checkedCoins) Pot() int64            { return c.s.Pot() }
-func (c *checkedCoins) CreditsRoot() [32]byte { return c.s.CreditsRoot() }
+func (c *checkedCoins) PotState() (int64, [32]byte, error) {
+	pot, root, err := c.s.PotState()
+	return pot, root, c.note(err)
+}
 
 func (c *checkedCoins) note(err error) error {
 	if err != nil && c.err == nil {

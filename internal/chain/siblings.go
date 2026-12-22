@@ -18,6 +18,14 @@ package chain
 // 1,000 held. A third of a block's shares.
 const SiblingVoteMargin = 1000
 
+// MaxVoteUnits is the most one share counts as a vote. A share may be worth up to 2,048 units, and
+// one that heavy would beat the margin by itself: a single find, by luck, where the margin asks for
+// a lead of the hashrate. Paid work is not affected — a share is credited all its units.
+const MaxVoteUnits = 128
+
+// voteUnits is what a share counts for the block it is built on.
+func voteUnits(s *Share) uint64 { return min(uint64(1)<<s.Commit.Weight, MaxVoteUnits) }
+
 // SetVotes gives the chain what counts the votes for a block: the share units seen built on it.
 // Without it every sibling has none. It is called under the chain's lock, so it must not call
 // back into the chain.
@@ -60,9 +68,10 @@ func (hc *HeaderChain) ReconsiderSibling(id [32]byte) bool {
 	if !ok || !isSiblingLocked(cand, hc.tip) || cand.tainted || hc.hasParkedAncestorLocked(cand) {
 		return false
 	}
-	if !hc.prefersSiblingLocked(cand, hc.tip) {
+	if !hc.prefersSiblingLocked(cand, hc.tip) ||
+		hc.leavesFinalityLocked(cand, hc.byID[cand.header.PrevBlock]) {
 		return false
 	}
-	hc.tip = cand
+	hc.setTipLocked(cand)
 	return true
 }

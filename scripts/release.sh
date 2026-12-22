@@ -14,26 +14,25 @@
 # keyrings and the web of trust to people who only want to run a node.
 #
 #   the key is generated once:  minisign -G -s ~/.powmachina/release.key
+#   (minisign 2 needs -E as well: without it the key is of a kind that older versions cannot verify)
 #   the private key is NOT in the repo or in CI — signing happens on the machine that has it.
 set -euo pipefail
 
 # The pinned builder. Changing it changes what comes out — hence the digest is in the repo
-# and not "whatever is under :1.27 today".
-BUILDER=golang@sha256:972b4110ba0f47539a975c31e52c64765e1ff19f2d74469ae4a595c6676e80a5
-BINARIES=(powmachinad powmachina-wallet-cli powmachina-wallet-rpc powmachina-miner)
-# -X main.version stamps the version into the miner, which prints it and sends it to a pool as its
-# user agent, and into the node, whose stratum server uses it to tell a miner on an older version
-# that an update is available. Without it both say "dev": the person reporting a problem cannot tell
-# us what they are running, a pool's worker list shows "dev" for everybody, and the update-notice is
-# off. The flag is harmless for the binaries that have no such variable — the linker ignores it.
+# and not "whatever is under :1.27 today". This one is golang:1.27.5-bookworm.
+BUILDER=golang@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e
+# Where mingw comes from: the Debian archive as it was at this moment, so the compiler of the Windows
+# binaries does not change with the next Debian update. It is the snapshot the builder was made from
+# (its /etc/apt/sources.list.d names it); move the two together.
+SNAPSHOT=20261218T000000Z
 # Windows: the node, the wallet and the miner. The miner mines both lanes there once `powm-cuda.dll`
 # sits next to it; the DLL is not built here (nvcc drives MSVC on Windows) — it comes from the
 # cuda-windows workflow artifact, after it was verified on a card (BUILDING.md).
-WIN_BINARIES=(powmachinad powmachina-wallet-cli powmachina-wallet-rpc powmachina-miner)
 SIGN_KEY=${SIGN_KEY:-$HOME/.powmachina/release.key}
 
 VERSION=${1:?usage: release.sh <version> [--check]}
 MODE=${2:-sign}
+[[ $VERSION =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { echo "not a version: $VERSION" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$ROOT/dist/$VERSION
 
@@ -44,65 +43,55 @@ if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then
 fi
 COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 
-# build_win_into cross-builds the Windows binaries through mingw. It is the same pinned image, only
-# with mingw installed — so reproducibility holds just the same.
+# The builds themselves run with --network=none: the modules and mingw are fetched up front, below, and
+# the image has the C++ compiler for RandomX already. The command is in scripts/release-build.sh.
+# docker writes as root, hence the chown at the end.
+in_builder() {
+	local image=$1 dest=$2; shift 2
+	docker run --rm --network=none -v "$dest":/out -v powm-release-mod:/go/pkg/mod:ro \
+		-e OWNER="$(id -u):$(id -g)" "$@" "$image" \
+		bash -euc 'if [ -f /in/src.tar ]; then mkdir /src; tar -xf /in/src.tar -C /src; fi
+			/src/scripts/release-build.sh "$TARGET" "$VERSION" /out
+			chmod 0755 /out/*; chown -R "$OWNER" /out'
+}
+
+build_into() {
+	mkdir -p "$1"
+	in_builder "$BUILDER" "$1" -v "$ROOT":/src:ro -e TARGET=linux -e VERSION="$VERSION"
+}
+
+# build_win_into cross-builds the Windows binaries through mingw, in the same pinned image with mingw
+# added.
 #
 # Each binary gets a version block and a manifest (scripts/winres.sh) as rsrc_windows_amd64.syso next
 # to its main package, the only place the Go linker picks them up (-overlay does not cover .syso).
 # The source mount is read-only, so the build runs in a copy of the commit (git archive HEAD; the tree
 # is clean, see above).
 build_win_into() {
-	local dest=$1 src
-	mkdir -p "$dest"
+	local src
+	mkdir -p "$1"
 	src=$(mktemp -d)
 	git -C "$ROOT" archive --format=tar -o "$src/src.tar" HEAD
-	docker run --rm \
-		-v "$src":/in:ro \
-		-v "$dest":/out \
-		-v powm-release-mod:/go/pkg/mod \
-		"$BUILDER" \
-		sh -euc '
-			apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-				build-essential gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 >/dev/null
-			mkdir /src && tar -xf /in/src.tar -C /src && cd /src
-			scripts/winres.sh '"$VERSION ${WIN_BINARIES[*]}"'
-			export CGO_ENABLED=1 GOOS=windows GOARCH=amd64
-			export CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++
-			# -extldflags=-static is mandatory here, not cosmetic: without it the .exe depends on
-			# libgcc_s_seh-1.dll and libstdc++-6.dll, which Windows does not have — the binary does
-			# not even start and it looks like a corrupted file.
-			go build -trimpath -buildvcs=false \
-				-ldflags="-s -w -buildid= -extldflags=-static -X main.version='"$VERSION"'" \
-				-o /out/ '"$(printf './cmd/%s ' "${WIN_BINARIES[@]}")"'
-		'
+	in_builder "$MINGW" "$1" -v "$src":/in:ro -e TARGET=windows -e VERSION="$VERSION"
 	rm -rf "$src"
 }
 
-build_into() {
-	local dest=$1
-	mkdir -p "$dest"
-	# --network=none: the build must not fetch anything from the network, otherwise it is not
-	# reproducible. The modules are fetched in a separate step below.
-	docker run --rm \
-		-v "$ROOT":/src:ro \
-		-v "$dest":/out \
-		-v powm-release-mod:/go/pkg/mod \
-		-w /src \
-		-e CGO_ENABLED=1 \
-		-e GOFLAGS=-mod=readonly \
-		"$BUILDER" \
-		sh -euc '
-			apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential >/dev/null
-			go build -trimpath -buildvcs=false \
-				-ldflags="-s -w -buildid= -X main.version='"$VERSION"'" \
-				-o /out/ '"$(printf './cmd/%s ' "${BINARIES[@]}")"'
-			chmod 0755 /out/*
-		'
-}
-
-# The modules up front, so that the build itself can run without the network.
+# The modules up front, so that the builds can run without the network. The volume outlives a build,
+# so what is in it is checked against go.sum every time.
 docker run --rm -v "$ROOT":/src:ro -v powm-release-mod:/go/pkg/mod -w /src \
-	"$BUILDER" go mod download
+	"$BUILDER" sh -euc 'go mod download; go mod verify'
+
+# The builder with mingw. apt checks Debian's signatures on the snapshot as on any mirror; only the
+# expiry date is ignored, because a snapshot is always old. docker caches the image.
+MINGW=$(docker build -q - <<EOF
+FROM $BUILDER
+RUN sed -i -E 's#^URIs: http://deb.debian.org/(debian|debian-security)\$#URIs: http://snapshot.debian.org/archive/\\1/$SNAPSHOT#' /etc/apt/sources.list.d/*.sources \\
+ && ! grep -r '^URIs: http://deb.debian.org' /etc/apt/sources.list.d \\
+ && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update -qq \\
+ && apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends \\
+    gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 >/dev/null
+EOF
+)
 
 if [ "$MODE" = "--check" ]; then
 	a=$(mktemp -d) b=$(mktemp -d)
@@ -112,7 +101,7 @@ if [ "$MODE" = "--check" ]; then
 	echo "== first build"; build_into "$a/linux"; build_win_into "$a/windows"
 	echo "== second build"; build_into "$b/linux"; build_win_into "$b/windows"
 	echo
-	for f in $(printf 'linux/%s ' "${BINARIES[@]}") $(printf 'windows/%s.exe ' "${WIN_BINARIES[@]}"); do
+	for f in $(cd "$a" && ls -d ./*/* | cut -c3-); do
 		ha=$(sha256sum "$a/$f" | cut -d' ' -f1)
 		hb=$(sha256sum "$b/$f" | cut -d' ' -f1)
 		if [ "$ha" = "$hb" ]; then
@@ -130,8 +119,6 @@ fi
 rm -rf "$OUT"
 build_into "$OUT/linux-amd64"
 build_win_into "$OUT/windows-amd64"
-# docker writes as root
-docker run --rm -v "$OUT":/out alpine chown -R "$(id -u):$(id -g)" /out
 
 # The CUDA plugin is not built here: it needs nvcc and a card to verify against the test vectors
 # (rule 3). A release attaches it from the cuda:verify job's artifact.
@@ -217,20 +204,7 @@ if [ ! -f "$SIGN_KEY" ]; then
 	echo "   generate it: minisign -G -s $SIGN_KEY" >&2
 	exit 1
 fi
-# minisign may not be on the machine — then the official image is used. The key's password goes in on
-# stdin from the environment (POWMACHINA_SIGN_PASSWORD in ~/.bashrc), not as an argument: arguments are
-# visible to anyone who looks at the process list.
-if command -v minisign >/dev/null; then
-	printf '%s\n' "${POWMACHINA_SIGN_PASSWORD:-}" | minisign -S -s "$SIGN_KEY" \
-		-m "$OUT/SHA256SUMS" -t "PowMachina $VERSION ($COMMIT)"
-else
-	printf '%s\n' "${POWMACHINA_SIGN_PASSWORD:-}" | docker run --rm -i \
-		-v "$(dirname "$SIGN_KEY")":/keys -v "$OUT":/out \
-		jedisct1/minisign -S -s "/keys/$(basename "$SIGN_KEY")" \
-		-m /out/SHA256SUMS -t "PowMachina $VERSION ($COMMIT)"
-	# docker writes as root — the signature has to belong to whoever makes the release
-	docker run --rm -v "$OUT":/out alpine chown "$(id -u):$(id -g)" /out/SHA256SUMS.minisig
-fi
+"$ROOT/scripts/minisign.sh" sign "$SIGN_KEY" "$OUT/SHA256SUMS" "PowMachina $VERSION ($COMMIT)"
 
 echo
 echo "done: $OUT"

@@ -179,21 +179,27 @@ func (b *BanList) Active(now time.Time) []string {
 
 // GateConfig are the limits on incoming connections **before the handshake**.
 type GateConfig struct {
-	MaxPerHost  int     // connections from one machine (IPv4 / IPv6 /64)
-	MaxPerGroup int     // connections from one network group (ASN, otherwise /16 or /32)
-	MaxPending  int     // connections that have not finished the handshake yet
-	AcceptRate  float64 // new connections per second in total
-	AcceptBurst float64
-	GroupRate   float64 // new connections per second from one group
-	GroupBurst  float64
-	MaxTracked  int // cap on the groups tracked for the rate limit
+	MaxPerHost  int // connections from one machine (IPv4 / IPv6 /64)
+	MaxPerGroup int // connections from one network group (ASN, otherwise /16 or /32)
+	MaxPending  int // connections that have not finished the handshake yet
+	// MaxPendingPerGroup is MaxPending for one network group: a few machines of one network that
+	// connect and say nothing must not hold every place.
+	MaxPendingPerGroup int
+	AcceptRate         float64 // new connections per second in total
+	AcceptBurst        float64
+	GroupRate          float64 // new connections per second from one group
+	GroupBurst         float64
+	MaxTracked         int // cap on the groups tracked for the rate limit
 }
 
 func DefaultGateConfig() GateConfig {
 	return GateConfig{
 		MaxPerHost:  2,
 		MaxPerGroup: 8,
-		MaxPending:  16,
+		MaxPending:  64,
+
+		MaxPendingPerGroup: 3,
+
 		AcceptRate:  10,
 		AcceptBurst: 40,
 		GroupRate:   0.5,
@@ -214,9 +220,10 @@ type Gate struct {
 }
 
 type groupState struct {
-	bucket *TokenBucket
-	conns  int
-	seen   time.Time
+	bucket  *TokenBucket
+	conns   int
+	pending int
+	seen    time.Time
 }
 
 func NewGate(cfg GateConfig, asn ASNLookup, now time.Time) *Gate {
@@ -235,8 +242,11 @@ const (
 	GateRateGlobal = "too many new connections in total"
 	GateRateGroup  = "too many new connections from one network"
 	GatePending    = "too many unfinished handshakes"
-	GatePerHost    = "too many connections from one machine"
-	GatePerGroup   = "too many connections from one network"
+
+	GatePendingGroup = "too many unfinished handshakes from one network"
+
+	GatePerHost  = "too many connections from one machine"
+	GatePerGroup = "too many connections from one network"
 )
 
 // Ticket holds a place in the gate while the connection lives.
@@ -271,6 +281,9 @@ func (g *Gate) Admit(a Address, now time.Time) (*Ticket, string) {
 	if gs.conns >= g.cfg.MaxPerGroup {
 		return nil, GatePerGroup
 	}
+	if gs.pending >= g.cfg.MaxPendingPerGroup {
+		return nil, GatePendingGroup
+	}
 	// The group first, then the overall limit: an attacker from one network therefore does not
 	// exhaust the global limit and cut everybody else off — they hit their own first.
 	if !gs.bucket.Take(1, now) {
@@ -282,6 +295,7 @@ func (g *Gate) Admit(a Address, now time.Time) (*Ticket, string) {
 	g.pending++
 	g.hosts[host]++
 	gs.conns++
+	gs.pending++
 	gs.seen = now
 	return &Ticket{g: g, host: host, group: group, pending: true}, GateOK
 }
@@ -323,6 +337,9 @@ func (t *Ticket) Established() {
 	if t.pending && !t.released {
 		t.pending = false
 		t.g.pending--
+		if gs, ok := t.g.groups[t.group]; ok {
+			gs.pending--
+		}
 	}
 }
 
@@ -345,6 +362,9 @@ func (t *Ticket) Release() {
 	}
 	if gs, ok := t.g.groups[t.group]; ok {
 		gs.conns--
+		if t.pending {
+			gs.pending--
+		}
 	}
 }
 

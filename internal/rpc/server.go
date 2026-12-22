@@ -96,6 +96,9 @@ type Backend interface {
 	AllowedLanes() []mh.Lane
 	// StratumInfo is the devices connected to the node's stratum port.
 	StratumInfo() (any, error)
+	// SaveSnapshot writes a copy of the running node's chain into its -snapshot-dir (savesnapshot).
+	// The caller does not choose where: the token must not be a way to write anywhere on the disk.
+	SaveSnapshot() (path string, height uint64, id [32]byte, err error)
 	// ChecksEveryShare says whether the node verifies the PoW of every share a block settles (a
 	// full DAG) or a sample of them (light, the Sharepool spec §7).
 	ChecksEveryShare() bool
@@ -167,6 +170,29 @@ type Template struct {
 type Payout struct {
 	Value  int64  `json:"value"`
 	Script string `json:"script"`
+}
+
+// BlockReward is what a block took into the Sharepool's pot and paid its share units
+// (the Sharepool spec §3.2), in cogs.
+type BlockReward struct {
+	Fees int64 // the transactions' fees
+	// Returned is the credit of keys that stopped mining, below the dust limit: back into the pot.
+	Returned int64
+	// Pot is the pot the price was taken of: what the block found in it, its own part added.
+	Pot int64
+	// Price is what one share unit was credited; 0 = the pot did not cover the price, and was split
+	// in proportion to the units.
+	Price int64
+	Units uint64 // of the settled shares and of the block's own
+	Paid  int64
+	// Credits is what each payout program was credited, for its settled shares and the block's own.
+	Credits map[[32]byte]int64
+}
+
+// rewardBackend is a node that can say what a block paid. ok is false for a block it has no exact
+// answer for — one off the active branch, or without its undo data.
+type rewardBackend interface {
+	BlockReward(b *chain.Block) (r *BlockReward, ok bool)
 }
 
 // FinalityStatus is the finality quorum as the node sees it.
@@ -431,6 +457,12 @@ func (s *Server) dispatch(req request) (any, error) {
 		return s.submitShare(req.Params)
 	case "getstratuminfo":
 		return s.backend.StratumInfo()
+	case "savesnapshot":
+		path, height, id, err := s.backend.SaveSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"path": path, "height": height, "id": hex.EncodeToString(id[:])}, nil
 	default:
 		return nil, fmt.Errorf("unknown method %q", req.Method)
 	}
@@ -635,8 +667,13 @@ func (s *Server) getBlock(params json.RawMessage) (any, error) {
 	out["payout_threshold"] = b.Share.Threshold
 	out["share_weight"] = b.Share.Weight
 	// Who the block pays: the shares of its settlement body by miner (the Sharepool spec §3.1).
-	if tally := b.Settlement.Tally(); len(tally) > 0 {
-		out["settlement"] = s.tallyOut(tally)
+	tally := b.Settlement.Tally()
+	reward, credits := s.rewardOut(b, tally)
+	if reward != nil {
+		out["reward"] = reward
+	}
+	if len(tally) > 0 {
+		out["settlement"] = s.tallyOut(tally, credits)
 	}
 	// The block's work — what it contributed to the chainwork. Not "difficulty" as a multiple of
 	// some historical value; with two lanes with their own retarget that says nothing.
@@ -657,6 +694,47 @@ func (s *Server) getBlock(params json.RawMessage) (any, error) {
 		out["stale"] = true
 	}
 	return out, nil
+}
+
+// rewardOut is where a block's reward went: the subsidy, the dev fee and — when the node can say it
+// exactly — the pot, the price of a share unit and what the closer was credited. It also returns the
+// credits of the other miners for the settlement's rows, nil when they are not known.
+//
+// `closer` is the closer's part in all: its shares in the settlement body and the block itself,
+// which is one more share. The settlement's rows carry the body's shares only, but their
+// credit_cogs is everything the block credited to the address.
+func (s *Server) rewardOut(b *chain.Block, tally map[[32]byte]chain.ShareTally) (map[string]any, map[[32]byte]int64) {
+	height := uint64(b.Header.Height)
+	if height == 0 {
+		return nil, nil
+	}
+	params := s.backend.Params()
+	out := map[string]any{"subsidy_cogs": chain.Subsidy(height), "dev_fee_cogs": chain.DevFee(height)}
+	if chain.DevFee(height) > 0 {
+		if a, err := s.backend.AddressOf(chain.ScriptVersionBasic, params.DevFeeScriptAt(height)); err == nil {
+			out["dev_fee_address"] = a
+		}
+	}
+	own := tally[b.Share.Payout]
+	closer := map[string]any{"shares": own.Shares + 1, "units": own.Units + b.Share.Units()}
+	out["closer"] = closer
+	rb, ok := s.backend.(rewardBackend)
+	if !ok {
+		return out, nil
+	}
+	r, ok := rb.BlockReward(b)
+	if !ok {
+		return out, nil
+	}
+	out["fees_cogs"] = r.Fees
+	out["returned_cogs"] = r.Returned
+	out["pot_cogs"] = r.Pot
+	out["pot_divisor"] = chain.PotPriceDivisor
+	out["price_cogs"] = r.Price
+	out["units"] = r.Units
+	out["paid_cogs"] = r.Paid
+	closer["credit_cogs"] = r.Credits[b.Share.Payout]
+	return out, r.Credits
 }
 
 func (s *Server) getRawMempool() (any, error) {
@@ -840,6 +918,7 @@ func (s *Server) getTemplate(params json.RawMessage) (any, error) {
 //
 // The values are **strings** (hashes per second), not numbers — the network hashrate easily grows
 // past 2⁵³ and a JSON number would be rounded in JavaScript. The same reason as for chainwork.
+// `d` is the difficulty of the block the window ends at: the hashes that block takes on average.
 func (s *Server) getHashrate(params json.RawMessage) (any, error) {
 	var p struct {
 		Blocks int `json:"blocks"`
@@ -858,7 +937,11 @@ func (s *Server) getHashrate(params json.RawMessage) (any, error) {
 		pts := series.Lanes[lane]
 		out := make([]map[string]any, 0, len(pts))
 		for _, pt := range pts {
-			out = append(out, map[string]any{"t": pt.Time, "hs": pt.Hashrate.String(), "h": pt.Height})
+			row := map[string]any{"t": pt.Time, "hs": pt.Hashrate.String(), "h": pt.Height}
+			if pt.Difficulty != nil {
+				row["d"] = pt.Difficulty.String()
+			}
+			out = append(out, row)
 		}
 		lanes = append(lanes, map[string]any{"lane": lane.String(), "points": out})
 	}
@@ -930,6 +1013,8 @@ func (s *Server) getRawTransaction(params json.RawMessage) (any, error) {
 		vin = append(vin, e)
 	}
 
+	network := s.backend.Params()
+	devFee := network.DevFeeScriptAt(height)
 	vout := make([]any, 0, len(tx.Outputs))
 	var valueOut int64
 	for i, out := range tx.Outputs {
@@ -942,6 +1027,9 @@ func (s *Server) getRawTransaction(params json.RawMessage) (any, error) {
 		}
 		if a, err := s.backend.AddressOf(out.ScriptVersion, out.Script); err == nil {
 			e["address"] = a
+		}
+		if out.ScriptVersion == chain.ScriptVersionBasic && bytes.Equal(out.Script, devFee) {
+			e["dev_fee"] = true // the address the network's dev fee is paid to
 		}
 		vout = append(vout, e)
 	}
@@ -1031,14 +1119,34 @@ func (s *Server) getAddress(params json.RawMessage) (any, error) {
 		txs = append(txs, *r)
 	}
 
-	return map[string]any{
+	// next_before is the `before` of the next page, 0 when this one ends the history. The number of
+	// rows does not say it: the limit counts movements, and a payment with change is two of them.
+	next := uint64(0)
+	if limit := p.Limit; len(entries) > 0 && (limit <= 0 || len(entries) >= limit) {
+		if low := entries[len(entries)-1].Height; low > 0 {
+			_, older, err := s.backend.Address(p.Address, low, 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(older) > 0 {
+				next = low
+			}
+		}
+	}
+
+	out := map[string]any{
 		"address":       p.Address,
 		"balance_cogs":  sum.Balance(),
 		"received_cogs": sum.Received,
 		"sent_cogs":     sum.Sent,
 		"tx_count":      sum.TxCount,
 		"txs":           txs,
-	}, nil
+		"next_before":   next,
+	}
+	if d, ok := s.backend.(interface{ DevFeeAddress() string }); ok && p.Address != "" && d.DevFeeAddress() == p.Address {
+		out["dev_fee"] = true
+	}
+	return out, nil
 }
 
 // getRichList returns the addresses with the highest balance.
@@ -1193,11 +1301,12 @@ func (s *Server) getBlocks(params json.RawMessage) (any, error) {
 const MaxTallyMiners = 500
 
 // tallyOut is a share summary as the RPC answers it: the totals, and the miners by units, the most
-// first, a tie by address.
-func (s *Server) tallyOut(tally map[[32]byte]chain.ShareTally) map[string]any {
+// first, a tie by address. With credits, each row also has what its miner was credited.
+func (s *Server) tallyOut(tally map[[32]byte]chain.ShareTally, credits map[[32]byte]int64) map[string]any {
 	type row struct {
-		addr string
-		t    chain.ShareTally
+		addr    string
+		program [32]byte
+		t       chain.ShareTally
 	}
 	rows := make([]row, 0, len(tally))
 	var shares int
@@ -1209,7 +1318,7 @@ func (s *Server) tallyOut(tally map[[32]byte]chain.ShareTally) map[string]any {
 		if err != nil {
 			a = hex.EncodeToString(p[:])
 		}
-		rows = append(rows, row{a, t})
+		rows = append(rows, row{a, p, t})
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].t.Units != rows[j].t.Units {
@@ -1219,7 +1328,11 @@ func (s *Server) tallyOut(tally map[[32]byte]chain.ShareTally) map[string]any {
 	})
 	miners := make([]map[string]any, 0, min(len(rows), MaxTallyMiners))
 	for _, r := range rows[:min(len(rows), MaxTallyMiners)] {
-		miners = append(miners, map[string]any{"address": r.addr, "shares": r.t.Shares, "units": r.t.Units})
+		m := map[string]any{"address": r.addr, "shares": r.t.Shares, "units": r.t.Units}
+		if credits != nil {
+			m["credit_cogs"] = credits[r.program]
+		}
+		miners = append(miners, m)
 	}
 	return map[string]any{"shares": shares, "units": units, "miner_count": len(rows), "miners": miners}
 }
@@ -1227,7 +1340,7 @@ func (s *Server) tallyOut(tally map[[32]byte]chain.ShareTally) map[string]any {
 // getSharePool sums the node's share pool by miner: what the next blocks may settle.
 func (s *Server) getSharePool() (any, error) {
 	full, tally := s.backend.SharePool()
-	out := s.tallyOut(tally)
+	out := s.tallyOut(tally, nil)
 	out["takes_shares"] = full
 	return out, nil
 }

@@ -93,6 +93,12 @@ func (u *UTXOSet) Pot() int64 {
 	return u.credits.Pot()
 }
 
+func (u *UTXOSet) PotState() (int64, [32]byte, error) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	return u.credits.PotState()
+}
+
 func (u *UTXOSet) CreditsRoot() [32]byte {
 	u.mu.RLock()
 	defer u.mu.RUnlock()
@@ -208,7 +214,11 @@ func (m mapBatch) Spend(op Outpoint)            { delete(m.u.coins, op) }
 // the point of failure, so whatever was already written can be rolled back.
 func ApplyBlockTo(b *Block, batch StateBatch) (*BlockUndo, error) {
 	height := uint64(b.Header.Height)
-	undo := &BlockUndo{Height: height, Pot: batch.Pot(), CreditsRoot: batch.CreditsRoot()}
+	pot, root, err := batch.PotState()
+	undo := &BlockUndo{Height: height, Pot: pot, CreditsRoot: root}
+	if err != nil {
+		return undo, err
+	}
 	var fees int64
 
 	for _, tx := range b.Txs {
