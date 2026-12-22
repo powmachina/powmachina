@@ -59,6 +59,8 @@ func TestNodeSettlesAShareOnce(t *testing.T) {
 }
 
 // testPeer connects to the node as a bare peer that holds the full DAG and finishes the handshake.
+// It returns once the node relays shares to the peer: the handshake ends on this side a moment
+// before the node registers the connection, and a share announced in between would not reach it.
 func testPeer(t *testing.T, node *Node, addr string, nonce uint64) *p2p.Conn {
 	t.Helper()
 	conn, err := p2p.Dial(addr, node.params.Magic)
@@ -67,8 +69,19 @@ func testPeer(t *testing.T, node *Node, addr string, nonce uint64) *p2p.Conn {
 	}
 	ver := &p2p.VersionMsg{Protocol: p2p.ProtocolVersion, Timestamp: time.Now().Unix(), Nonce: nonce,
 		UserAgent: "/test/", Services: p2p.ServiceFullDag}
+	registered := func() int {
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		return min(len(node.fullDag), len(node.shareLinks))
+	}
+	before := registered()
 	if _, err := conn.Handshake(ver, nonce, true); err != nil {
 		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); registered() <= before; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("the node did not register the peer")
+		}
 	}
 	return conn
 }
