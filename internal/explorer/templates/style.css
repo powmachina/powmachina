@@ -112,7 +112,7 @@ a:focus-visible { outline: 2px solid var(--rule-strong); outline-offset: 2px; }
 
 form.search {
   display: flex;
-  flex: 1 1 22rem;
+  flex: 1 1 17rem;
   max-width: 34rem;
   margin: 0 0 0.6rem auto;
   border: 1px solid var(--rule-strong);
@@ -342,28 +342,96 @@ dl.props dt:last-of-type, dl.props dd:last-of-type { border-bottom: 0; }
   vertical-align: -1px;
 }
 .ribbon-note .swatch.solid { background: var(--ink); }
-.scroll-hint { margin-left: auto; }
-@media (max-width: 40rem) { .scroll-hint { margin-left: 0; } }
 
-/* ── the hashrate chart ───────────────────────────────────── */
+/* ── the front page's sentence and numbers ────────────────── */
 
-/* The chart is the first thing a visitor sees: centred across the full width of the content. It is
- * drawn on the server as SVG (the explorer has no JS) and takes its colours from the page's tokens,
- * so it works in both themes. */
-.chart { margin: 0 0 2rem; }
-/* The chart's header as a section heading: the name on the left, the range switcher on the right, a rule under both. */
-.chart figcaption {
+.intro { margin: 0 0 1.5rem; font-size: 1.125rem; line-height: 1.45; max-width: 46rem; text-wrap: pretty; }
+.figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 3.5rem;
+  margin: 0 0 2.25rem;
+}
+.figures dt { font-size: 0.8125rem; color: var(--ink-3); }
+.figures dd { margin: 0; font-size: 1.5rem; font-weight: 500; letter-spacing: -0.02em; line-height: 1.3; white-space: nowrap; }
+.figures dd a { text-decoration: none; }
+.figures dd a:hover { text-decoration: underline; }
+.figures small { font-size: 0.8125rem; font-weight: 400; letter-spacing: 0; color: var(--ink-3); }
+
+/* ── charts ───────────────────────────────────────────────── */
+
+/* Drawn on the server as SVG (plot.go), in the page's own colours, so both themes work. Each chart
+ * comes in two sizes and one is shown: scaled down to a phone, the wide one is too small to read. */
+.chartgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2.25rem 2.5rem;
+}
+.chart { margin: 0; min-width: 0; }
+.chart figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.75rem; margin-bottom: 0.6rem; }
+.chart h3 { margin: 0; font-size: 1rem; font-weight: 600; letter-spacing: -0.01em; }
+.chart .answer { margin: 0.6rem 0 0; font-size: 0.875rem; color: var(--ink-2); max-width: 60ch; text-wrap: pretty; }
+.plot { display: block; width: 100%; height: auto; overflow: visible; }
+.plot.narrow { display: none; }
+
+.plot .grid { stroke: var(--rule); stroke-width: 1; opacity: 0.6; }
+.plot .axis, .plot .xtick { stroke: var(--ink-3); stroke-width: 1; }
+.plot .tick, .plot .label { fill: var(--ink-3); font-family: var(--mono); font-size: 11px; }
+.plot .label { fill: var(--ink-2); paint-order: stroke fill; stroke: var(--paper); stroke-width: 4; }
+.plot .line { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; }
+.plot .line.raw { stroke: var(--ink-3); stroke-width: 1; opacity: 0.6; }
+.plot .line.expected { stroke-width: 1.5; stroke-dasharray: 4 4; }
+.plot .area { stroke: none; }
+.plot .area.past { fill: var(--rule); }
+.plot .ref { stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.plot .ref-halo { stroke: var(--paper); stroke-width: 4; }
+.plot .mark { stroke: var(--ink-3); stroke-width: 1; stroke-dasharray: 2 3; }
+
+/* The parts of a whole, told apart by lightness. The GPU is the dark one, as on the block tags. */
+.cpu, .waiting { --part: #c9c9c9; }
+.gpu, .paid { --part: #4d4d4d; }
+.devfee { --part: #8a8a8a; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) :is(.cpu, .waiting) { --part: #3c3c3c; }
+  :root:not([data-theme="light"]) :is(.gpu, .paid) { --part: #c4c4c4; }
+  :root:not([data-theme="light"]) .devfee { --part: #7c7c7c; }
+}
+:root[data-theme="dark"] :is(.cpu, .waiting) { --part: #3c3c3c; }
+:root[data-theme="dark"] :is(.gpu, .paid) { --part: #c4c4c4; }
+:root[data-theme="dark"] .devfee { --part: #7c7c7c; }
+.plot :is(.cpu, .gpu, .paid, .waiting, .devfee) { fill: var(--part); }
+
+.keys { list-style: none; display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; margin: 0.6rem 0 0; padding: 0; font-size: 0.8125rem; color: var(--ink-2); }
+.keys b { font-weight: 500; color: var(--ink); }
+.key { display: inline-block; width: 0.75rem; height: 0.75rem; margin-right: 0.4rem; vertical-align: -1px; background: var(--part); }
+.key.avg, .key.expected, .key.ref { width: 1.1rem; height: 0; background: none; vertical-align: middle; border-top: 2px solid var(--ink); }
+.key.expected, .key.ref { border-top-style: dashed; }
+
+/* The label under the mouse: revealed with :hover, no JavaScript. */
+.plot .hit-area { fill: transparent; }
+.plot .guide, .plot .tip { opacity: 0; pointer-events: none; }
+.plot .hit:hover .guide, .plot .hit:hover .tip { opacity: 1; }
+.plot .guide { stroke: var(--ink); stroke-width: 1; }
+.plot .tip-box { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
+.plot .tip-l { fill: var(--ink-2); font-family: var(--mono); font-size: 11px; }
+.plot .tip-l.first { fill: var(--ink); font-weight: 500; }
+
+/* Charts under one range switcher: the name on the left, the switcher on the right, a rule under both. */
+.rangecharts { margin: 2.5rem 0 2rem; }
+.range-head {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.25rem 0.75rem;
+  gap: 0.4rem 0.75rem;
   padding-bottom: 0.4rem;
-  margin-bottom: 0.75rem;
+  margin-bottom: 1rem;
   border-bottom: 1px solid var(--rule);
+  font-size: 0.8125rem;
 }
+.range-head h2 { margin: 0; padding: 0; border: 0; }
 /* The range switcher: ordinary links (?range=…), the page is re-rendered on the server. */
-.chart .ranges { display: flex; gap: 0.25rem; margin-left: auto; }
-.chart .ranges a {
+.ranges { display: flex; gap: 0.25rem; margin-left: auto; }
+.ranges a {
   /* 32 px targets, the same as the menu on a phone (web audit #25). */
   display: inline-flex;
   align-items: center;
@@ -377,76 +445,93 @@ dl.props dt:last-of-type, dl.props dd:last-of-type { border-bottom: 0; }
   color: var(--ink-2);
   text-decoration: none;
 }
-.chart .ranges a:hover { border-color: var(--ink-2); color: var(--ink); }
-.chart .ranges a.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
-.chart figcaption h2 { margin: 0; padding: 0; border: 0; }
-.chart figcaption span { font-size: 0.8125rem; }
-.chart svg { display: block; width: 100%; height: auto; }
-/* The vertical guides at the time labels and the axis — subtle, so the bands stay the strongest thing. */
-.chart .vgrid { stroke: var(--rule); stroke-width: 1; stroke-dasharray: 3 4; }
-.chart .axis { stroke: var(--rule); stroke-width: 1; }
-.chart .tick { fill: var(--ink-3); font-family: var(--mono); font-size: 11px; }
-/* A band = that lane's hashrate. G is solid, C is hatched — the same distinction as on the block tags,
- * readable in black and white and without colour. */
-/* The bands are drawn in the full text colour — black on the light theme, white on the dark one. Grey
- * is not used in the chart: the lanes are told apart by fill (solid vs hatched), not by saturation. */
-.chart .band { stroke: none; }
-.chart .band.lane-G { fill: var(--ink); }
-.chart .band.lane-C { fill: url(#cpu-hatch); stroke: var(--ink); stroke-width: 1; }
-.chart .hatch { stroke: var(--ink); stroke-width: 1; }
-.chart .edge { fill: none; stroke: var(--ink); stroke-width: 1.4; }
-.chart .bandlabel { font-family: var(--mono); font-size: 12px; }
-.chart .bandlabel.lane-G { fill: var(--paper); }
-/* Lane C's label lies on the hatching — an outline in the paper colour makes room around it. */
-.chart .bandlabel.lane-C {
-  fill: var(--ink);
-  stroke: var(--paper);
-  stroke-width: 3;
-  paint-order: stroke fill;
-}
-/* The strips under the cursor. Without JavaScript: the hit area is transparent, the label and the guide
- * are revealed on :hover and on :focus-within (reached with the tab key). */
-.chart .hit-area { fill: transparent; }
-.chart .guide,
-.chart .tip { opacity: 0; }
-.chart .hit:hover .guide,
-.chart .hit:hover .tip,
-.chart .hit:focus-within .guide,
-.chart .hit:focus-within .tip { opacity: 1; }
-.chart .hit:focus { outline: none; }
-.chart .guide { stroke: var(--ink); stroke-width: 1; stroke-dasharray: 2 3; }
-.chart .tip-box { fill: var(--paper); stroke: var(--ink); stroke-width: 1; }
-.chart .tip-t { fill: var(--ink-3); font-family: var(--mono); font-size: 12px; }
-.chart .tip-v { fill: var(--ink); font-family: var(--mono); font-size: 14px; }
-.chart .tip-v.dim { fill: var(--ink-2); }
-.chart .tip-b { fill: var(--ink-3); font-family: var(--mono); font-size: 11px; }
+.ranges a:hover { border-color: var(--ink-2); color: var(--ink); }
+.ranges a.on { background: var(--ink); border-color: var(--ink); color: var(--paper); }
 
-/* The chart reveals itself once on load, from left to right — it is the page's main element. Nothing
- * pretends to be alive while doing it: it is one entrance, not a loop. */
-.chart .bands { animation: chart-reveal 900ms ease-out both; }
-@keyframes chart-reveal {
-  from { clip-path: inset(0 100% 0 0); }
-  to { clip-path: inset(0 0 0 0); }
+/* Who mines: a row each, the bar in the colour of the miner's icon. */
+.groups { row-gap: 0; }
+.groups > .full h2 { margin-top: 0; }
+.groups > .full { grid-column: 1 / -1; }
+.hbars { list-style: none; margin: 0; padding: 0; }
+.hbars li { display: grid; grid-template-columns: 15rem minmax(0, 1fr) 3.25rem; align-items: center; gap: 0 1rem; min-height: 1.9rem; font-size: 0.875rem; }
+.hbar { display: block; width: 100%; height: 0.85rem; }
+.hbar .others { fill: var(--ink-3); }
+.hbars .part { text-align: right; font-family: var(--mono); }
+
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.phone-only { display: none; }
+
+@media (max-width: 52rem) {
+  .chartgrid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 40rem) {
+  .plot.wide { display: none; }
+  .plot.narrow { display: block; }
+  .wide-only { display: none; }
+  .phone-only { display: block; }
+  .figures { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem 1.5rem; }
+  .figures dd { font-size: 1.25rem; }
+  .ranges { margin-left: 0; width: 100%; }
+  .ranges a { flex: 1; }
+  .hbars li { grid-template-columns: minmax(0, 1fr) 3.25rem; padding-block: 0.3rem; }
+  .hbar { grid-row: 2; grid-column: 1 / -1; }
+  /* In a list of blocks the miner is the icon; the address is one tap away. */
+  .blocklist .miner + .dim, .blocklist .miner .mono { display: none; }
+  .blocklist :is(th, td) { padding-right: 0.45rem; }
+  .blocklist .age { white-space: nowrap; }
+  td .miner .mono { font-size: 0.75rem; white-space: nowrap; }
 }
 
-.chart-legend {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.35rem 1.25rem;
-  font-size: 0.8125rem;
-  color: var(--ink-2);
-  margin-top: 0.5rem;
+/* ── the calculator ───────────────────────────────────────── */
+
+.calcbox { display: grid; grid-template-columns: 1fr 1fr; max-width: 46rem; border: 1px solid var(--rule-strong); }
+.calc { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 0.75rem 1rem; padding: 1.5rem; }
+.calc label { font-size: 0.875rem; }
+.calc .field { display: flex; border: 1px solid var(--rule); }
+.calc .field:focus-within { border-color: var(--rule-strong); }
+.calc input, .calc select {
+  border: 0;
+  border-radius: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--mono);
+  /* 16 px: iOS zooms the page in on a field with smaller text. */
+  font-size: 1rem;
+  height: 2.4rem;
+  padding: 0 0.6rem;
 }
-.chart-legend .swatch {
-  display: inline-block;
-  width: 1.1rem;
-  height: 0;
-  margin-right: 0.4rem;
-  vertical-align: middle;
-  border-top: 2px solid var(--ink);
+.calc input { flex: 1; width: 100%; min-width: 0; }
+.calc input::placeholder { color: var(--ink-3); font-size: 0.8125rem; }
+.calc select, .calc .unit { flex: none; width: 6.6rem; border-left: 1px solid var(--rule); font-size: 0.875rem; }
+.calc .unit { display: flex; align-items: center; padding: 0 0.85rem; font-family: var(--mono); }
+.calc :is(input, select):focus { outline: none; }
+.calc button {
+  grid-column: 1 / -1;
+  height: 2.6rem;
+  border: 0;
+  border-radius: 0;
+  background: var(--ink);
+  color: var(--paper);
+  font: inherit;
+  cursor: pointer;
 }
-.chart-legend .swatch.lane-C { border-top-style: dashed; }
+.calc button:hover { background: var(--ink-2); }
+.earn { padding: 1.5rem; border-left: 1px solid var(--rule-strong); background: var(--paper-2); }
+.earn h2 { margin: 0 0 0.25rem; padding: 0; border: 0; }
+.earn dl { margin: 0; }
+.earn dl > div { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: 0.6rem 0; border-bottom: 1px solid var(--rule); }
+.earn dt { font-size: 0.875rem; }
+.earn dd { margin: 0; text-align: right; font-size: 1.375rem; font-weight: 500; letter-spacing: -0.02em; line-height: 1.25; }
+.earn small { font-size: 0.8125rem; font-weight: 400; letter-spacing: 0; }
+.earn .cost { display: block; font-size: 0.8125rem; font-weight: 400; letter-spacing: 0; color: var(--ink-3); }
+.earn .per { margin: 0.9rem 0 0; font-size: 0.9375rem; }
+.earn [role="alert"] { margin: 0; }
+.calcnote { max-width: 46rem; margin: 0.9rem 0 0; font-size: 0.8125rem; color: var(--ink-3); }
+@media (max-width: 46rem) {
+  .calcbox { grid-template-columns: minmax(0, 1fr); }
+  .calc, .earn { padding: 1rem; }
+  .earn { border-left: 0; border-top: 1px solid var(--rule-strong); }
+}
 
 /* ── lane ─────────────────────────────────────────────────── */
 
@@ -459,6 +544,8 @@ dl.props dt:last-of-type, dl.props dd:last-of-type { border-bottom: 0; }
   white-space: nowrap;
 }
 .lane-G { background: var(--ink); color: var(--paper); }
+.rigs .miner .mono { white-space: nowrap; }
+.note.lead + .scroll { margin-top: 1.5rem; }
 .chips { display: flex; gap: 0.3rem; flex-wrap: wrap; }
 
 .lanes { display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); }
@@ -568,6 +655,5 @@ svg.mosaic {
 
 /* Whoever has animations turned off in their system gets the page finished without movement. */
 @media (prefers-reduced-motion: reduce) {
-  .chart .bands,
   .ribbon-track li:first-child .chip { animation: none; }
 }

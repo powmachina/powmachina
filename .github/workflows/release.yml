@@ -60,13 +60,10 @@ jobs:
         working-directory: machinahash-cuda
         run: |
           set -eux
-          mkdir -p bin
-          nvcc -O3 -std=c++17 \
-            -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 \
-            -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 \
-            -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=sm_120 \
-            -gencode arch=compute_120,code=compute_120 \
-            -shared -Xcompiler -fPIC -cudart static -o bin/libpowm-cuda.so plugin/powm_cuda.cu
+          # The build script itself, so the release is built the way a workstation builds it: the
+          # per-epoch kernels are compiled to PTX and packed into the plugin there. Its architecture
+          # list is the default one, sm_75 through sm_120 and the PTX.
+          IN_BUILD=1 plugin/build.sh
           # The same check the Windows job makes: a plugin that loads but exports nothing is the
           # failure that looks like "no card found".
           for s in pmc_abi pmc_device_count pmc_device_info pmc_create pmc_destroy \

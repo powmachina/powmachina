@@ -106,21 +106,72 @@ func TestBadOrphanSharesAreCharged(t *testing.T) {
 	mustHangUp(t, gone, "a peer whose waiting shares were bad")
 }
 
-// A peer that gives up its slot gives up its connection.
+// peerFrom shakes hands from the given loopback address and returns a channel closed once the node
+// hangs up. 127.1.0.0/16 and 127.2.0.0/16 count as different networks (Linux answers for all of 127/8).
+func peerFrom(t *testing.T, addr p2p.Address, ip string, nonce uint64) <-chan struct{} {
+	t.Helper()
+	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(ip)}}
+	c, err := d.Dial("tcp", addr.String())
+	if err != nil {
+		t.Skipf("no connection from %s here: %v", ip, err)
+	}
+	conn := p2p.NewConn(c, chain.RegTest.Magic)
+	t.Cleanup(func() { conn.Close() })
+	ver := &p2p.VersionMsg{Protocol: p2p.ProtocolVersion, Timestamp: time.Now().Unix(), Nonce: nonce, UserAgent: "/test/"}
+	if _, err := conn.Handshake(ver, nonce, true); err != nil {
+		t.Fatal(err)
+	}
+	return drain(conn)
+}
+
+// With the inbound slots full a peer of a network already well represented is refused, and one from
+// a new network takes a slot; the peer that gives up its slot gives up its connection.
 func TestInboundCapBoundsTheConnections(t *testing.T) {
 	node, addr := servingNode(t, chain.RegTest)
-	limit := p2p.DefaultManagerConfig().MaxInbound
-	for i := range limit + 20 {
-		rawPeer(t, addr, uint64(5000+i))
-	}
+	const limit = 6
+	node.peers.SetMaxInbound(limit)
 	open := func() int { node.mu.Lock(); defer node.mu.Unlock(); return len(node.live) }
-	for end := time.Now().Add(10 * time.Second); open() > limit; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(end) {
-			t.Fatalf("%d connections open, the cap is %d", open(), limit)
+	settle := func(what string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); open() != limit || node.peers.Count(p2p.PeerInbound) != limit; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("%s: %d connections open, %d peers counted, the cap is %d", what, open(), node.peers.Count(p2p.PeerInbound), limit)
+			}
 		}
 	}
-	if got := node.peers.Count(p2p.PeerInbound); got != limit {
-		t.Fatalf("%d inbound peers counted, want %d", got, limit)
+	var first []<-chan struct{}
+	for i := range limit {
+		first = append(first, peerFrom(t, addr, "127.1.0.1", uint64(5000+i)))
+	}
+	settle("full slots")
+	for i := range 10 {
+		mustHangUp(t, peerFrom(t, addr, "127.1.0.2", uint64(5100+i)), "a peer of the network that holds every slot")
+	}
+	settle("after the refusals")
+	for i, gone := range first {
+		select {
+		case <-gone:
+			t.Fatalf("peer %d lost its slot to its own network", i)
+		default:
+		}
+	}
+	stays := peerFrom(t, addr, "127.2.0.1", 5200)
+	settle("after a peer of a new network")
+	lost := 0
+	for _, gone := range first {
+		select {
+		case <-gone:
+			lost++
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	select {
+	case <-stays:
+		t.Fatal("the peer of a new network was refused")
+	default:
+	}
+	if lost != 1 {
+		t.Fatalf("%d peers lost their connection to the newcomer, want 1", lost)
 	}
 }
 

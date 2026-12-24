@@ -1,7 +1,8 @@
 // Package explorer is the PowMachina blockchain explorer.
 //
 // It keeps no copy of the chain of its own. Every page is assembled from the node's answers over its
-// native JSON-RPC — the explorer is stateless.
+// native JSON-RPC. The one thing kept are hourly totals for the charts (stats.go), and no balance or
+// transaction is ever shown out of them.
 //
 // The reason is worth writing down: a derived copy in a database diverges from
 // the chain, and it diverges silently. Negative balances, an address summary lagging 40 minutes behind

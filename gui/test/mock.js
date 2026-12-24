@@ -50,9 +50,10 @@
     setlabel: ([a, l]) => { const x = M.addrs.find((y) => y.address === a) || E("Address is not in wallet"); x.label = l; return null; },
     sweepall: ([to, minconf, maxin, estimate]) => {
       const total = Math.round(parseFloat(bal().trusted) * 1e8), parts = flags.has("manycoins") ? 3 : 1, fee = 54000 * parts;
-      if (estimate) return { estimate: true, amount: amt(total - fee), fee: amt(fee), transactions: flags.has("empty") ? 0 : parts, inputs: 66 };
+      if (estimate) return { estimate: true, amount: amt(total - fee), fee: amt(fee), transactions: flags.has("empty") ? 0 : parts, inputs: M.tidied ? parts : flags.has("manycoins") ? 1234 : 66 };
       if (Date.now() > M.unlockedUntil) E("Error: Please enter the wallet passphrase with walletpassphrase first.");
       M.swept.push([to, amt(total - fee)]);
+      if (to === ME) { M.tidied = true; M.txs.push({ txid: hex(777000), vout: 0, category: "receive", self: true, amount: amt(total - fee), fee: amt(-fee), address: ME, confirmations: 0, time: now() }); }
       return { txids: Array.from({ length: parts }, (_, i) => hex(777000 + i)), amount: amt(total - fee) };
     },
     dumpprivkey: ([a]) => (Date.now() > M.unlockedUntil ? E("Error: Please enter the wallet passphrase with walletpassphrase first.") : "tpowmsec1qqsecretkeyfor" + a.slice(-6)),

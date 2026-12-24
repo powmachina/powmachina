@@ -132,12 +132,13 @@ var (
 		// nobody hands out keys.
 		FinalityWindow: FinalityWindow,
 		FinalityActive: FinalityActive,
-		// Printed by scripts/bake-checkpoint.sh at height 4892 (2026-12-22) and re-baked before every
+		// Printed by scripts/bake-checkpoint.sh at height 11301 (2026-12-24) and re-baked before every
 		// release; what the two values are for is said at the fields above and at TestNet below.
-		MinChainWork: "5f91fd486dc",
+		MinChainWork: "132ee8ec6e17",
 		Checkpoints: []Checkpoint{
 			{Height: 1520, ID: mustID("3d822d6406be685d260c8b0a2175b63ceb76c3b9113fe8619c3a469d4ef68611")},
 			{Height: 2892, ID: mustID("1a6b3a350ee15ff386cb25d1ae96e6c591f7657abd7ec2bae8d2551b2e21f4c0")},
+			{Height: 9280, ID: mustID("5a371ad96cceefbf9464aed9a77465000bb2444818c5f65ac356b33f09a0d4cd")},
 		},
 		// A new network starts with every rule on.
 		Forks: []ForkAt{

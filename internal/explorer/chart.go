@@ -4,20 +4,15 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"strings"
 	"time"
 )
 
-// The hashrate chart on the front page.
+// The charts of what the node measures: the hashrate on the front page and the difficulty on
+// Algorithms (gethashrate).
 //
-// It is drawn on the server as SVG — the explorer has neither JavaScript nor a charting library and we
-// do not want to add them for one chart (the CSP is `script-src 'self'`, the page has to work without
-// JS too).
-//
-// **The y axis is logarithmic.** Lane C is RandomX on processors (kH/s) and lane G runs on graphics
-// cards (MH/s) — on a linear axis lane C would merge with zero. The difference between the lanes
-// cannot be read as "who is stronger" anyway: they are two different algorithms and their hashrates
-// are not comparable. The chart shows **how each of them develops**, which is why they are in one image.
+// Each algorithm has a chart of its own, with its own axis from zero. C is in kH/s and G in MH/s; in
+// one image they need a logarithmic scale, and on that a rise by a half is hardly visible. Side by
+// side nobody has to be told that the two numbers do not compare.
 
 // HashratePoint is one point from the node (`gethashrate`). The value is a string — the hashrate grows
 // past 2⁵³ and a JSON number would round it.
@@ -38,17 +33,6 @@ type HashrateLane struct {
 type HashrateSeries struct {
 	WindowBlocks int            `json:"window_blocks"`
 	Lanes        []HashrateLane `json:"lanes"`
-}
-
-// ChartLine is one band of the chart (one lane). The band's thickness is that lane's hashrate, the
-// edges are polylines — every point is one measurement and the chart should show how the hashrate
-// really jumps.
-type ChartLine struct {
-	Lane           string
-	Band           string  // the closed polygon of the band
-	Edge           string  // the band's upper edge — a sharp line, the series is read on it
-	Last           string  // the last value, formatted
-	LabelX, LabelY float64 // the label inside the band near the right edge
 }
 
 // ChartRange is one time range of the switcher above the chart. It is switched with a link
@@ -88,84 +72,43 @@ func RangeByKey(key string) ChartRange {
 	return RangeByKey(DefaultChartRange)
 }
 
-// ChartTip is one vertical strip of the chart: on hover (or tab) it shows the time, both lanes' values
-// and the block the window ends at. The whole strip is a link to that block.
-//
-// No JavaScript: the strips are `<a>` elements in the SVG and the label is revealed through
-// `:hover`/`:focus-within`.
-type ChartTip struct {
-	X, W   float64 // the area that reacts
-	GuideX float64 // the vertical guide
-	TipX   float64 // the label's left edge
-	Anchor string  // "start" or "end" — near the right edge the label flips over
-	Time   string
-	Height uint64
-	GPU    string // empty = the lane was not measuring at that time
-	CPU    string
-}
-
-// ChartTick is a label on an axis.
-type ChartTick struct {
-	Pos    float64
-	Label  string
-	Anchor string // the text's alignment — the outermost x axis labels would otherwise stick out of the image
-}
-
-// Chart is the finished chart for the template. An empty Chart (Empty) is not drawn by the template.
+// Chart is one finished chart: a heading, the images and the sentence that says what is in them.
 type Chart struct {
-	Title, Note, Aria string // the heading, what stands after the span, and the image's label
-	W, H              float64
-	PadL, PadR        float64
-	PadT, PadB        float64
-	Lines             []ChartLine
-	Tips              []ChartTip
-	XTicks            []ChartTick
-	WindowBlocks      int
-	Span              string // "last 6 hours"
-	Ranges            []ChartRange
-	Empty             bool
+	Title  string
+	Lane   string // the algorithm's tag next to the title, when the chart is about one
+	Answer string
+	Aria   string
+	Legend []ChartKey
+	SVGs   []SVG
 }
 
-// The chart's dimensions per design 5 ("the chain ribbon"): wide and flat, the drawing area reaches
-// almost to the edge — the values are in the legend below the chart, not next to the curves.
-const (
-	chartW    = 1180.0
-	chartH    = 250.0
-	chartPadL = 18.0
-	chartPadR = 18.0
-	chartPadT = 8.0
-	chartPadB = 46.0 // the x axis labels
+// ChartKey is one entry of a chart's legend; Class is the class of the mark it explains.
+type ChartKey struct {
+	Class, Label, Value string
+}
 
-	// The band's thickness as a fraction of the area's height. The lower bound is there so a lane with a
-	// steady hashrate stays visible — not so it looks as if it had fallen to zero.
-	bandMin = 0.08
-	bandMax = 0.42
-	// The smallest range of the bands' scale, in decades: 0.3 is a factor of two. Without it, noise of a
-	// few percent would stretch over the whole thickness and the chart would report drops that are not there.
-	bandMinSpan = 0.3
-	bandGap     = 9.0
-	// The number of samples: both lanes are sampled at the same times, otherwise they cannot be stacked
-	// on each other (every lane has its own blocks, hence its own times).
-	bandSamples = 220
-	// The number of strips that react to the mouse. On a 1144 px area that is ~16 px per strip —
-	// fine enough to read and still a reasonably large target.
-	chartTips = 72
-	// The dimensions of the label at the cursor.
-	tipW = 228.0
-	tipH = 86.0
-)
+// RangeCharts are charts under one switcher of the time range.
+type RangeCharts struct {
+	Title, Note string
+	Span        string // "last 6 hours"
+	Ranges      []ChartRange
+	Charts      []Chart
+}
 
-// BuildChart turns the node's answer into the hashrate chart for the chosen time range.
-func BuildChart(s HashrateSeries, rng ChartRange) Chart {
-	c := buildBands(s, rng, FormatHashrate)
-	c.Title, c.Aria = "Network hashrate", "Hashrate of both algorithms over time"
-	c.Note = fmt.Sprintf("%d-block window", s.WindowBlocks)
+// chartTips is how many strips of a chart react to the mouse: about 12 px each.
+const chartTips = 40
+
+// BuildHashrateCharts turns the node's answer into the hashrate charts for the chosen time range.
+func BuildHashrateCharts(s HashrateSeries, rng ChartRange) RangeCharts {
+	c := buildRangeCharts(s, rng, FormatHashrate, hashUnits)
+	c.Title = "Network hashrate"
+	c.Note = fmt.Sprintf("each point is a %d-block window", s.WindowBlocks)
 	return c
 }
 
-// BuildDifficultyChart draws the same answer's difficulties: of each point, the block it ends at.
-// It is empty when the node does not send them yet.
-func BuildDifficultyChart(s HashrateSeries, rng ChartRange) Chart {
+// BuildDifficultyCharts draws the same answer's difficulties: of each point, the block it ends at.
+// There are none when the node does not send them yet.
+func BuildDifficultyCharts(s HashrateSeries, rng ChartRange) RangeCharts {
 	d := HashrateSeries{WindowBlocks: s.WindowBlocks}
 	for _, l := range s.Lanes {
 		out := HashrateLane{Lane: l.Lane}
@@ -176,21 +119,25 @@ func BuildDifficultyChart(s HashrateSeries, rng ChartRange) Chart {
 		}
 		d.Lanes = append(d.Lanes, out)
 	}
-	c := buildBands(d, rng, FormatDifficulty)
-	c.Title, c.Aria = "Difficulty", "Difficulty of both algorithms over time"
-	c.Note = "average hashes a block takes"
+	c := buildRangeCharts(d, rng, FormatDifficulty, countUnits)
+	c.Title, c.Note = "Difficulty", "average hashes a block takes"
 	return c
 }
 
-// buildBands draws one series as a band per lane; format writes its values.
-func buildBands(s HashrateSeries, rng ChartRange, format func(string) string) Chart {
-	c := Chart{W: chartW, H: chartH, PadL: chartPadL, PadR: chartPadR, PadT: chartPadT,
-		PadB: chartPadB, WindowBlocks: s.WindowBlocks, Empty: true, Ranges: rangeLinks(rng)}
-	s = trimToRange(s, rng.Span)
+// lanePoint is one measurement prepared for drawing. The value is a float only for that — it comes
+// from the node as a string.
+type lanePoint struct {
+	t int64
+	v float64
+	h uint64
+	s string
+}
 
+func buildRangeCharts(s HashrateSeries, rng ChartRange, format func(string) string, units []string) RangeCharts {
+	c := RangeCharts{Ranges: rangeLinks(rng)}
+	s = trimToRange(s, rng.Span)
 	lanes := map[string][]lanePoint{}
 	var minT, maxT int64
-	minHS, maxHS := math.Inf(1), math.Inf(-1)
 	for _, l := range s.Lanes {
 		var pts []lanePoint
 		for _, p := range l.Points {
@@ -199,237 +146,108 @@ func buildBands(s HashrateSeries, rng ChartRange, format func(string) string) Ch
 				continue
 			}
 			v, _ := new(big.Float).SetInt(n).Float64()
-			pts = append(pts, lanePoint{p.T, v, p.H})
+			pts = append(pts, lanePoint{p.T, v, p.H, p.HS})
 			if minT == 0 || p.T < minT {
 				minT = p.T
 			}
-			if p.T > maxT {
-				maxT = p.T
-			}
-			minHS = math.Min(minHS, v)
-			maxHS = math.Max(maxHS, v)
+			maxT = max(maxT, p.T)
 		}
 		if len(pts) > 1 {
 			lanes[l.Lane] = pts
-			c.Empty = false
 		}
 	}
-	if c.Empty || maxT <= minT {
-		c.Empty = true
+	if maxT <= minT {
 		return c
 	}
-
-	x := func(t int64) float64 {
-		return chartPadL + (chartW-chartPadL-chartPadR)*float64(t-minT)/float64(maxT-minT)
-	}
-	plotH := chartH - chartPadT - chartPadB
-
-	// Every lane starts from its own lowest value: lane C is in kH/s, lane G in MH/s, on a shared axis C
-	// would be left as a thread. The step is shared, though — one decade is as many pixels in either
-	// band — so a lane that grew a hundredfold swells far more than one that doubled. Had each band
-	// been stretched over its own range, the two would come out as mirror images whatever the lanes did.
-	// The bands therefore **do not compare** the two lanes' sizes, only how much each one moved.
-	type band struct {
-		name   string
-		xy     [][2]float64
-		lo, hi float64
-		thick  []float64
-		last   float64
-	}
-	var bands []band
-	// The step is the widest lane's range, and at least a factor of two.
-	decades := bandMinSpan
-	for _, name := range []string{"G", "C"} { // G on top, C below — as in the design
-		pts := lanes[name]
+	// Both charts have the same time axis, so that they can be read one against the other.
+	for _, lane := range []string{"C", "G"} {
+		pts := lanes[lane]
 		if len(pts) == 0 {
 			continue
 		}
-		b := band{name: name, lo: math.Inf(1), hi: math.Inf(-1), xy: make([][2]float64, len(pts)),
-			last: pts[len(pts)-1].hs}
-		for i, p := range pts {
-			b.lo = math.Min(b.lo, math.Log10(p.hs))
-			b.hi = math.Max(b.hi, math.Log10(p.hs))
-			b.xy[i] = [2]float64{float64(p.t), p.hs}
+		last := format(pts[len(pts)-1].s)
+		ch := Chart{Title: laneKind(lane), Lane: lane, Answer: "Now " + last,
+			Aria: fmt.Sprintf("%s over time, now %s", AlgoName(lane), last)}
+		spec := plotSpec{MinX: minT, MaxX: maxT}
+		raw := plotSeries{Class: "raw"}
+		for _, p := range pts {
+			spec.MaxY = math.Max(spec.MaxY, p.v)
+			raw.Pts = append(raw.Pts, plotPt{p.t, p.v})
 		}
-		decades = math.Max(decades, b.hi-b.lo)
-		bands = append(bands, b)
-	}
-	for bi := range bands {
-		b := &bands[bi]
-		// A lane that moved less than the widest one sits in the middle of the step, not at its bottom.
-		lo := b.lo - (decades-(b.hi-b.lo))/2
-		b.thick = make([]float64, bandSamples)
-		for i := range bandSamples {
-			t := minT + (maxT-minT)*int64(i)/int64(bandSamples-1)
-			f := (math.Log10(sampleAt(b.xy, t)) - lo) / decades
-			b.thick[i] = plotH * (bandMin + math.Min(math.Max(f, 0), 1)*(bandMax-bandMin))
+		spec.Label = scaled(spec.MaxY, units)
+		spec.Series = []plotSeries{raw, {Class: "avg", Pts: smooth(raw.Pts, (maxT-minT)/12)}}
+		spec.Tips = measuredTips(pts, minT, maxT, format)
+		if ch.SVGs = drawBoth(spec); ch.SVGs != nil {
+			c.Charts = append(c.Charts, ch)
 		}
 	}
-
-	// The baseline floats: the whole column is centred, so growth of either lane spreads the band to both
-	// sides and it does not look like a bar chart from the ground.
-	tops := make([]float64, bandSamples)
-	for i := range bandSamples {
-		total := bandGap * float64(len(bands)-1)
-		for _, b := range bands {
-			total += b.thick[i]
-		}
-		tops[i] = chartPadT + (plotH-total)/2
+	// The name of the range, when the data fill it. The points are taken at blocks, so the first and
+	// the last are always a little inside it — "last 5 hours" next to a pressed 6H was that.
+	span := time.Duration(maxT-minT) * time.Second
+	if span >= rng.Span*9/10 {
+		span = rng.Span
 	}
-
-	for bi, b := range bands {
-		top := make([][2]float64, bandSamples)
-		bot := make([][2]float64, bandSamples)
-		for i := range bandSamples {
-			t := minT + (maxT-minT)*int64(i)/int64(bandSamples-1)
-			y0 := tops[i]
-			for k := 0; k < bi; k++ {
-				y0 += bands[k].thick[i] + bandGap
-			}
-			top[i] = [2]float64{x(t), y0}
-			bot[i] = [2]float64{x(t), y0 + b.thick[i]}
-		}
-		mid := (top[bandSamples-1][1] + bot[bandSamples-1][1]) / 2
-		c.Lines = append(c.Lines, ChartLine{
-			Lane: b.name, Band: closedBand(top, bot), Edge: points(top),
-			Last: format(bigString(b.last)),
-			// the label sits in the band near the right edge; the band is at least bandMin tall, so it fits
-			LabelX: chartW - chartPadR - 8, LabelY: mid + 4,
-		})
-	}
-
-	// The strips for the mouse: the time, both lanes and the block that can be clicked.
-	c.Tips = buildTips(lanes, minT, maxT, x, format)
-
-	// The x axis: the start, the middle and the end — more labels would overlap on a phone. The format
-	// depends on the range: with a short one three identical "05:18" would say nothing, with a long one
-	// the date is missing.
-	span := maxT - minT
-	layout := "15:04"
-	switch {
-	case span < 15*60:
-		layout = "15:04:05"
-	case span > 6*3600:
-		// Over six hours the chart almost certainly crosses midnight — without the date "05:18 → 21:43"
-		// would look like 16 hours backwards.
-		layout = "01-02 15:04"
-	}
-	// Three labels: the start, the middle, the end — more would overlap on a phone. The outer ones are
-	// aligned inwards, otherwise the text would end up outside the image and the browser would clip it.
-	for i, t := range []int64{minT, (minT + maxT) / 2, maxT} {
-		anchor := [3]string{"start", "middle", "end"}[i]
-		c.XTicks = append(c.XTicks, ChartTick{Pos: x(t), Label: time.Unix(t, 0).UTC().Format(layout), Anchor: anchor})
-	}
-	c.Span = "last " + FormatDuration(time.Duration(maxT-minT)*time.Second)
+	c.Span = "last " + FormatDuration(span)
 	return c
 }
 
-// sampleAt returns a lane's value at any time. Between measurements it interpolates logarithmically
-// (hashrate is a multiplicative quantity), outside the range it holds the outermost value — otherwise
-// the band of a lane that started later would jump up from zero.
-func sampleAt(pts [][2]float64, t int64) float64 {
-	if len(pts) == 0 {
-		return 1
+// laneKind says what an algorithm runs on. The name alone tells a newcomer nothing.
+func laneKind(lane string) string {
+	switch lane {
+	case "C":
+		return "CPU"
+	case "G":
+		return "GPU"
 	}
-	ft := float64(t)
-	if ft <= pts[0][0] {
-		return pts[0][1]
-	}
-	if ft >= pts[len(pts)-1][0] {
-		return pts[len(pts)-1][1]
-	}
-	for i := 1; i < len(pts); i++ {
-		if pts[i][0] < ft {
-			continue
-		}
-		a, b := pts[i-1], pts[i]
-		w := (ft - a[0]) / (b[0] - a[0])
-		return math.Exp(math.Log(a[1]) + w*(math.Log(b[1])-math.Log(a[1])))
-	}
-	return pts[len(pts)-1][1]
+	return lane
 }
 
-// points and closedBand: "x,y x,y …" for <polyline> and the closed outline of a band for <polygon>.
-func points(p [][2]float64) string {
-	var b strings.Builder
-	for i, q := range p {
-		if i > 0 {
-			b.WriteByte(' ')
+// smooth is the average of the points within a window around each one, the trend under the noise.
+func smooth(pts []plotPt, window int64) []plotPt {
+	out := make([]plotPt, len(pts))
+	from, to := 0, 0
+	sum := 0.0
+	for i, p := range pts {
+		for to < len(pts) && pts[to].T <= p.T+window/2 {
+			sum += pts[to].V
+			to++
 		}
-		fmt.Fprintf(&b, "%.1f,%.1f", q[0], q[1])
-	}
-	return b.String()
-}
-
-func closedBand(top, bot [][2]float64) string {
-	rev := make([][2]float64, len(bot))
-	for i := range bot {
-		rev[i] = bot[len(bot)-1-i]
-	}
-	return points(top) + " " + points(rev)
-}
-
-// lanePoint is one measurement of one lane prepared for drawing. The value is a float only for
-// drawing — the hashrate is not computed anywhere else, it comes into the chart as a string.
-type lanePoint struct {
-	t  int64
-	hs float64
-	h  uint64
-}
-
-// buildTips splits the area into vertical strips and finds the **actual measured points** for each one
-// (no interpolation — the label should hold a value that really occurred, not a computed one).
-func buildTips(lanes map[string][]lanePoint, minT, maxT int64, x func(int64) float64, format func(string) string) []ChartTip {
-	span := maxT - minT
-	if span <= 0 {
-		return nil
-	}
-	nearest := func(pts []lanePoint, t int64) (float64, uint64, bool) {
-		best, bestD := -1, int64(math.MaxInt64)
-		for i, p := range pts {
-			d := t - p.t
-			if d < 0 {
-				d = -d
-			}
-			if d < bestD {
-				best, bestD = i, d
-			}
+		for pts[from].T < p.T-window/2 {
+			sum -= pts[from].V
+			from++
 		}
-		if best < 0 {
-			return 0, 0, false
-		}
-		// A point further away than two strips does not belong to this place — the lane was not measuring there.
-		if bestD > span/chartTips*2+1 {
-			return 0, 0, false
-		}
-		return pts[best].hs, pts[best].h, true
-	}
-	out := make([]ChartTip, 0, chartTips)
-	w := (chartW - chartPadL - chartPadR) / chartTips
-	for i := range chartTips {
-		t := minT + span*int64(i)/int64(chartTips-1)
-		tip := ChartTip{X: chartPadL + float64(i)*w, W: w, GuideX: x(t),
-			Time: time.Unix(t, 0).UTC().Format("15:04:05")}
-		if v, h, ok := nearest(lanes["G"], t); ok {
-			tip.GPU = format(bigString(v))
-			tip.Height = max(tip.Height, h)
-		}
-		if v, h, ok := nearest(lanes["C"], t); ok {
-			tip.CPU = format(bigString(v))
-			tip.Height = max(tip.Height, h)
-		}
-		if tip.GPU == "" && tip.CPU == "" {
-			continue
-		}
-		tip.Anchor = "start"
-		tip.TipX = tip.GuideX + 10
-		if tip.TipX+tipW > chartW-chartPadR {
-			tip.Anchor = "end"
-			tip.TipX = tip.GuideX - 10 - tipW
-		}
-		out = append(out, tip)
+		out[i] = plotPt{p.T, sum / float64(to-from)}
 	}
 	return out
+}
+
+// measuredTips splits the chart into strips that say the value measured nearest to them — a measured
+// one, never one computed in between — and lead to its block.
+func measuredTips(pts []lanePoint, minT, maxT int64, format func(string) string) []plotTip {
+	out := make([]plotTip, 0, chartTips)
+	span := maxT - minT
+	i := 0
+	for n := range int64(chartTips) {
+		t0, t1 := minT+span*n/chartTips, minT+span*(n+1)/chartTips
+		mid := (t0 + t1) / 2
+		for i+1 < len(pts) && absInt(pts[i+1].t-mid) <= absInt(pts[i].t-mid) {
+			i++
+		}
+		p := pts[i]
+		if absInt(p.t-mid) > 2*(t1-t0) {
+			continue // nothing was measured around here
+		}
+		out = append(out, plotTip{T0: t0, T1: t1, Href: fmt.Sprintf("/block/%d", p.h),
+			Lines: []string{format(p.s), time.Unix(p.t, 0).UTC().Format("Jan 2 15:04 UTC"), "block " + groupThousands(int64(p.h))}})
+	}
+	return out
+}
+
+func absInt(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // rangeLinks assembles the switcher: every range with its own link, the chosen one marked.
@@ -471,14 +289,4 @@ func trimToRange(s HashrateSeries, span time.Duration) HashrateSeries {
 		out.Lanes = append(out.Lanes, kept)
 	}
 	return out
-}
-
-// bigString turns a value for drawing into an integer for FormatHashrate — formatting a hashrate has
-// one place in the code and that one takes a string.
-func bigString(v float64) string {
-	if v <= 0 {
-		return "0"
-	}
-	i, _ := big.NewFloat(v).Int(nil)
-	return i.String()
 }

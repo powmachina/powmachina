@@ -285,6 +285,72 @@ func TestSweepAllEstimate(t *testing.T) {
 	}
 }
 
+// Coins joined by a sweep to the wallet's own address come back as a receive. The entry says they are our
+// own, so a client does not show them as income; a payment from another wallet says nothing of the kind.
+func TestSweepToOurselvesIsMarked(t *testing.T) {
+	b := newExchange(t, false)
+	type entry struct {
+		Category string
+		Amount   json.Number
+		Fee      json.Number
+		TxID     string `json:"txid"`
+		Self     bool
+	}
+	list := func(w string) (out []entry) {
+		json.Unmarshal(b.ok(w, "listtransactions", "*", 100), &out)
+		return out
+	}
+	for _, e := range list("/wallet/deposit") {
+		if e.Self {
+			t.Fatalf("a deposit is marked as our own: %+v", e)
+		}
+	}
+	var own string
+	json.Unmarshal(b.ok("/wallet/deposit", "getnewaddress"), &own)
+	var res struct {
+		TxIDs []string `json:"txids"`
+	}
+	json.Unmarshal(b.ok("/wallet/deposit", "sweepall", own), &res)
+	if len(res.TxIDs) != 1 {
+		t.Fatalf("sweepall: %+v", res)
+	}
+	var found int
+	for _, e := range list("/wallet/deposit") {
+		if e.TxID != res.TxIDs[0] {
+			continue
+		}
+		found++
+		if e.Category != "receive" || !e.Self || !strings.HasPrefix(string(e.Fee), "-0.0") {
+			t.Fatalf("the sweep to ourselves: %+v", e)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("the sweep is listed %d times", found)
+	}
+	// The same coins sent to another wallet are a send here and a plain receive there.
+	b.node.Mine(nil, nil)
+	b.dep.Sync(b.node)
+	var hot string
+	json.Unmarshal(b.ok("/wallet/hot", "getnewaddress"), &hot)
+	json.Unmarshal(b.ok("/wallet/deposit", "sweepall", hot), &res)
+	b.node.Mine(nil, nil)
+	b.hot.Sync(b.node)
+	seen := false
+	for _, w := range []string{"/wallet/deposit", "/wallet/hot"} {
+		for _, e := range list(w) {
+			if e.TxID == res.TxIDs[0] {
+				seen = true
+				if e.Self {
+					t.Fatalf("%s: a payment between wallets is marked as our own: %+v", w, e)
+				}
+			}
+		}
+	}
+	if !seen {
+		t.Fatal("the payment between wallets is not listed")
+	}
+}
+
 func TestListReceivedByAddress(t *testing.T) {
 	b := newExchange(t, false)
 	type row struct {

@@ -56,6 +56,34 @@ __device__ __constant__ uint32_t BROUND_W[8] = {MHF_L(BROUND, 0), MHF_L(BROUND, 
 __device__ __constant__ uint32_t BOUT_W[7] = {MHF_L(BOUT, 0), MHF_L(BOUT, 1), MHF_L(BOUT, 2), MHF_L(BOUT, 3),
                                               MHF_L(BOUT, 4), MHF_L(BOUT, 5), MHF_L(BOUT, 6)};
 
+// ---------------------------------------------------------------- the compact DAG
+//
+// A DAG item is the 256 B XOF output of one BLAKE3 chunk over ITEM ‖ "fin" ‖ pre (282 B, `pre` = the
+// item before its final hash, internal/mh/dag.go datasetItem). Such an output is fully determined by
+// the chaining value after the chunk's four full blocks (32 B) and its 26 B last block: output block t
+// (64 B) = compress(cv, last, 26, counter t, CHUNK_END | ROOT). The miner can therefore keep each item
+// in 64 B — `cv[8] ‖ last[7] ‖ 0` — and expand it with four compressions when it reads it: a quarter
+// of the DRAM traffic for compute. Nothing in consensus changes: the expanded item is bit for bit the
+// item. The plugin builds the full dataset through this expansion too (dag.cuh, k_dag_build2), so its
+// tests against internal/mh (internal/gpu, plugin_test.go) cover it; tests/bench_compact.cu compares
+// k_dag_build2 with k_dag_build item by item and the hashes at every share of full reads.
+#define MH_COMPACT_WORDS 16
+#define MH_ITEM_LAST_LEN 26  // (23 + 3 + 256) - 4 * 64
+
+constexpr char ITEM_FIN[] = "PowMachina/MH-1/item/v0fin";  // 26
+static_assert(sizeof(ITEM_FIN) - 1 == MH_DOMAIN_ITEM_LEN + 3, "ITEM_FIN");
+__device__ __constant__ uint32_t ITEM_FIN_W[7] = {MHF_L(ITEM_FIN, 0), MHF_L(ITEM_FIN, 1), MHF_L(ITEM_FIN, 2),
+                                                  MHF_L(ITEM_FIN, 3), MHF_L(ITEM_FIN, 4), MHF_L(ITEM_FIN, 5),
+                                                  MHF_L(ITEM_FIN, 6)};
+
+// Output block t of a compact item (16 words of the item, from word 16 t).
+__device__ __forceinline__ void expand_item(const uint32_t c[MH_COMPACT_WORDS], uint32_t t, uint32_t st[16]) {
+    uint32_t last[16];
+#pragma unroll
+    for (int i = 0; i < 16; i++) last[i] = i < 7 ? c[8 + i] : 0u;
+    b3_compress(c, last, MH_ITEM_LAST_LEN, (uint64_t)t, B3_CHUNK_END | B3_ROOT, st);
+}
+
 // An XOF over a single chunk whose words are supplied by `word(w)`: it chains the full blocks, holds
 // the last block for the root output and produces `nout` 64-byte output blocks into `out(t, st)`.
 template <int LEN, typename Word, typename Out>
@@ -119,8 +147,13 @@ __device__ __forceinline__ void round_words(uint32_t *mix) {
     });
 }
 
+// `full8` of every 8 accesses (by k mod 8, the same for the whole warp) read the full item from `dag`,
+// the rest read the compact item from `cdag` and expand it. full8 = 8 is the old kernel (no `cdag`
+// needed), 0 is compact only (no `dag` needed). The mix of the two is tuned per card: the full read is
+// bound by DRAM, the compact one by the ALUs.
 __device__ __forceinline__ void b_core(const uint32_t seed[8], const uint32_t *dag, MhFastMod items,
-                                       uint32_t *mix, uint32_t state[8]) {
+                                       uint32_t *mix, uint32_t state[8], const uint32_t *cdag,
+                                       uint32_t full8) {
     // mix <- XOF256(BCORE ‖ seed): 56 B, one block
     auto iw = [&](int w) -> uint32_t { return w < 6 ? BCORE_W[w] : (w < 14 ? seed[w - 6] : 0u); };
     xof_words<24 + 32>(iw, 4, [&](int t, const uint32_t *st) {
@@ -140,6 +173,39 @@ __device__ __forceinline__ void b_core(const uint32_t seed[8], const uint32_t *d
         for (uint32_t k = 0; k < G_B_ACCESSES; k++) {
             uint32_t idx = mh_fastmod(mh_fnv1a(mix[(k * 7u) % MIX_WORDS] ^ k, r), items);
             __syncwarp();
+            if ((k & 7u) >= full8) {
+                // The compact item, expanded by its owner: 64 B read, four compressions. (A warp sharing
+                // the expansion, one output block per thread, was ~3 % slower on an RTX PRO 6000: every
+                // compact item was loaded four times.) Each thread writes its own row: no bank conflicts.
+                const uint4 *src = (const uint4 *)(cdag + (size_t)idx * MH_COMPACT_WORDS);
+                uint32_t c[MH_COMPACT_WORDS];
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    uint4 v = __ldg(src + q);
+                    c[q * 4 + 0] = v.x;
+                    c[q * 4 + 1] = v.y;
+                    c[q * 4 + 2] = v.z;
+                    c[q * 4 + 3] = v.w;
+                }
+                uint4 *row = (uint4 *)mix;
+#pragma unroll 1
+                for (uint32_t t = 0; t < 4; t++) {
+                    uint32_t st[16];
+                    expand_item(c, t, st);
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        uint4 m = row[t * 4 + q];
+                        m.x = mh_fnv1a(m.x, st[q * 4 + 0]);
+                        m.y = mh_fnv1a(m.y, st[q * 4 + 1]);
+                        m.z = mh_fnv1a(m.z, st[q * 4 + 2]);
+                        m.w = mh_fnv1a(m.w, st[q * 4 + 3]);
+                        row[t * 4 + q] = m;
+                    }
+                }
+                __syncwarp();
+                mh_randmath(mix, k);
+                continue;
+            }
 #pragma unroll
             for (int ph = 0; ph < 2; ph++) {
                 uint4 v[8];
@@ -187,10 +253,11 @@ __device__ __forceinline__ void b_core(const uint32_t seed[8], const uint32_t *d
 
 // One lane G hash; the output as 32 bytes (the big-endian comparison with the target is the caller's job).
 __device__ __forceinline__ void hash_lane_g(const uint32_t hdr[20], uint64_t nonce, const uint32_t *dag,
-                                            MhFastMod items, uint32_t *mix, uint8_t out[32]) {
+                                            MhFastMod items, uint32_t *mix, uint8_t out[32],
+                                            const uint32_t *cdag = nullptr, uint32_t full8 = 8) {
     uint32_t seed[8], state[8];
     seed_words(hdr, nonce, seed);
-    b_core(seed, dag, items, mix, state);
+    b_core(seed, dag, items, mix, state, cdag, full8);
     // XOF32(FINAL ‖ state ‖ seed ‖ lane): 89 B
     auto fw = [&](int w) -> uint32_t {
         if (w < 6) return FINAL_W[w];

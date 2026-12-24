@@ -21,6 +21,8 @@
 //      put 240×128 and 960×128 within noise of each other, and in mining one gave 456 kH/s and the other
 //      512 kH/s. The rounds alternate between the finalists, the median decides, and when they come
 //      within PMH_TUNE_CLOSE of each other two more rounds are added.
+//      Finalists within PMH_TUNE_SAME count as equally fast, and then the shorter launch wins if the
+//      faster one runs past the target.
 //   3. The winner's launch is timed again and cut down until it fits PMH_TUNE_MAX_S; a measurement that
 //      slipped through is caught there.
 //
@@ -43,6 +45,7 @@
 static const double PMH_TUNE_TARGET_S = 0.250;  // the aim for one launch
 static const double PMH_TUNE_MAX_S = 0.500;     // the most a launch may take after tuning
 static const double PMH_TUNE_CLOSE = 0.03;      // finalists closer than this get two more rounds
+static const double PMH_TUNE_SAME = 0.01;       // finalists closer than this count as equally fast
 static const int PMH_TUNE_FINALISTS = 2;
 static const int PMH_TUNE_ROUNDS = 3;
 static const int PMH_TUNE_EXTRA_ROUNDS = 2;
@@ -78,9 +81,10 @@ static inline uint32_t pmh_tune_per_thread(double hs, double threads) {
 
 // run(tpb, blocks, per_thread) makes one launch, waits for it and returns false on an error. fits(tpb)
 // says whether a block of that size fits the card (shared memory). units = SMs or CUs; dev only names
-// the card in the log.
+// the card in the log. `wide` adds blocks of 512 threads to the sweep — a whole SM in one block for a
+// kernel of 128 registers.
 template <class Run, class Fits>
-PmhGrid pmh_autotune(int dev, int units, Run run, Fits fits) {
+PmhGrid pmh_autotune(int dev, int units, Run run, Fits fits, bool wide = false) {
     using clk = std::chrono::steady_clock;
     const bool log = pmh_tune_log_on();
     // seconds of one launch: the fastest of `reps` (a descheduled thread only adds time); <0 = an error
@@ -106,13 +110,13 @@ PmhGrid pmh_autotune(int dev, int units, Run run, Fits fits) {
         int tpb, blocks;
         double hs;
     };
-    Cand cand[32];
+    Cand cand[32];  // 5 block sizes x 6 counts at most
     int nc = 0;
-    const int TPB[] = {32, 64, 128, 256};
+    const int TPB[] = {32, 64, 128, 256, 512};
     const int BPS[] = {1, 2, 4, 8, 16, 32};
     double best = 0;
     for (int tpb : TPB) {
-        if (!fits(tpb)) continue;
+        if ((tpb > 256 && !wide) || !fits(tpb)) continue;
         for (int bps : BPS) {
             int blocks = units * bps;
             double threads = (double)blocks * tpb;
@@ -202,6 +206,21 @@ PmhGrid pmh_autotune(int dev, int units, Run run, Fits fits) {
             d = decide();
         }
         win = d.first >= 0 ? d.first : 0;
+        // Equally fast finalists: when the winner's launch runs past the target, a finalist within
+        // PMH_TUNE_SAME of it with a shorter launch takes its place. The rates already hold the pause
+        // between launches, so the shorter launch costs nothing measurable, and it leaves the card to
+        // the desktop sooner and further from the driver's watchdog (2 s on Windows). An RTX 4080 put
+        // 2432x256 (442 ms) 0.4 % ahead of 1216x256 (222 ms).
+        if (!fin[win].failed && fin[win].n > 0) {
+            auto launch_s = [&](const Fin &f) { return (double)f.tpb * f.blocks * f.pt / median(f); };
+            const double top = median(fin[win]);
+            for (int i = 0; i < nf; i++) {
+                if (i == win || fin[i].failed || fin[i].n == 0) continue;
+                if (launch_s(fin[win]) > PMH_TUNE_TARGET_S * 1.2 && median(fin[i]) >= top * (1 - PMH_TUNE_SAME) &&
+                    launch_s(fin[i]) < launch_s(fin[win]))
+                    win = i;
+            }
+        }
     }
     if (log) {
         for (int i = 0; i < nf; i++) {
@@ -242,3 +261,58 @@ PmhGrid pmh_autotune(int dev, int units, Run run, Fits fits) {
     }
     return g;
 }
+
+// The sustained rate of one setting (H/s): two launches to settle, then the median of three, each timed
+// by the host clock. run() makes one launch of `hashes_per_launch` and returns false on an error; then
+// the result is negative.
+template <class Run>
+double pmh_tune_rate(double hashes_per_launch, Run run) {
+    using clk = std::chrono::steady_clock;
+    bool ok = run() && run();
+    double v[3] = {0, 0, 0};
+    for (int i = 0; ok && i < 3; i++) {
+        clk::time_point t0 = clk::now();
+        ok = run();
+        double s = std::chrono::duration<double>(clk::now() - t0).count();
+        v[i] = s > 0 ? hashes_per_launch / s : 0;
+    }
+    if (!ok) return -1;
+    std::sort(v, v + 3);
+    return v[1];
+}
+
+// The share of full DAG reads, full8 of every 8 (the rest read the compact DAG and expand it,
+// src/mh1_fast.cuh) — measured at the tuned grid with real launches, a few in a row, so that the card
+// sits at its power limit. Short launches run at boost clocks and favour the compact path: on an RTX
+// PRO 6000 at 450 W, 20 ms launches put compact-only first (2.4 MH/s), sustained it gave 1.9-2.0 MH/s and
+// 4 of 8 full reads won (2.3 MH/s, full reads only 1.79). run(full8) makes one launch and returns false on
+// an error. Returns the best full8, and its rate and the rate with full reads only through the pointers.
+// `around` < 0 tries every share; otherwise only that one and its two neighbours — the second pass, after
+// the grid was tuned again for the share that won: the best share moves with the grid (an RTX 4080 is best
+// at 1 of 8 with 4 blocks per SM, and at 3 of 8 with 8).
+template <class Run>
+uint32_t pmh_tune_full8(int dev, double hashes_per_launch, Run run, double *best_rate, double *full_rate,
+                        int around = -1) {
+    const bool log = pmh_tune_log_on();
+    const uint32_t CAND[] = {8, 7, 6, 5, 4, 3, 2, 1, 0};
+    uint32_t best = around < 0 ? 8u : (uint32_t)around;
+    *best_rate = 0;
+    *full_rate = 0;
+    for (uint32_t f : CAND) {
+        if (around >= 0 && (f + 1 < (uint32_t)around || f > (uint32_t)around + 1)) continue;
+        double rate = pmh_tune_rate(hashes_per_launch, [&]() { return run(f); });
+        if (rate < 0) {
+            if (log) fprintf(stderr, "powm tune GPU %d: full8 %u failed\n", dev, f);
+            continue;
+        }
+        if (log) fprintf(stderr, "powm tune GPU %d: full8 %u  %.1f kH/s\n", dev, f, rate / 1e3);
+        if (f == 8) *full_rate = rate;
+        // a mix must beat full reads only by 1 % to be worth the compact DAG
+        if (rate > *best_rate * (around < 0 && best == 8 && f != 8 ? 1.01 : 1.0)) {
+            *best_rate = rate;
+            best = f;
+        }
+    }
+    return best;
+}
+

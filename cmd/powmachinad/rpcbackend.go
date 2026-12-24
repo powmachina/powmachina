@@ -79,7 +79,7 @@ func (n *Node) FinalityStatus() rpc.FinalityStatus {
 		return st
 	}
 	st.PendingBlock = id
-	st.Members, st.Total = q.Members(), q.Total()
+	st.Members, st.Total, st.Largest = q.Members(), q.Total(), q.Largest()
 	st.Signed = n.finality.Signed(st.PendingHeight, id, q)
 	st.Live, st.LiveKnown = n.finality.LiveSigners(q, liveSignerSpan)
 	if st.Key != nil {

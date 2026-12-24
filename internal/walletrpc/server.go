@@ -948,11 +948,23 @@ func (s *walletCtx) entries(t wallet.TxView) []map[string]any {
 			out = append(out, m)
 		}
 	}
+	// Our coins, and every output ours again: nothing came in from outside, and a client that shows the
+	// entry below as income would be wrong.
+	self := t.Spent > 0
+	for _, o := range t.Outputs {
+		self = self && o.Mine
+	}
 	for _, o := range t.Outputs {
 		if !o.Mine || o.Change {
 			continue
 		}
 		m := base()
+		if self {
+			m["self"] = true
+			if t.Fee >= 0 {
+				m["fee"] = amt(-t.Fee)
+			}
+		}
 		m["address"] = o.Address
 		m["amount"] = amt(o.Value)
 		m["vout"] = o.Index

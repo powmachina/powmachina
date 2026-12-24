@@ -1,0 +1,33 @@
+{{define "charts.html"}}{{template "top" .}}
+{{$d := .Data}}
+{{if not $d.Groups}}
+<p class="meta"><span>The charts are being put together from the chain. Come back in a minute.</span></p>
+{{else}}
+<div class="chartgrid groups">
+{{range $i, $g := $d.Groups}}{{if or $g.Charts (eq $i 0)}}
+<section{{if eq $i 0}} class="full"{{end}}>
+<h2>{{$g.Title}}</h2>
+<div{{if eq $i 0}} class="chartgrid"{{end}}>
+{{if and (eq $i 0) $d.Miners}}
+<figure class="chart whomines">
+  <figcaption><h3>Who mined in the last 24 hours?</h3></figcaption>
+  <ol class="hbars">
+  {{range $d.Miners}}
+    <li>
+      <span class="who">{{if .Address}}{{template "miner" .Address}}{{else}}<span class="dim">{{.Others}} others</span>{{end}}</span>
+      <svg class="hbar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect{{if .Color}} fill="{{.Color}}"{{else}} class="others"{{end}} x="0" y="0" width="{{.Width}}" height="10"/></svg>
+      <span class="part">{{permille .Permille}}</span>
+    </li>
+  {{end}}
+  </ol>
+  <p class="answer">{{$d.MinersAnswer}}</p>
+</figure>
+{{end}}
+{{range $g.Charts}}{{template "chart" .}}{{end}}
+</div>
+</section>
+{{end}}{{end}}
+</div>
+<p class="meta"><span>whole hours in UTC, from the first block on</span><span>difficulty is on <a href="{{url "/algorithms"}}">Algorithms</a></span><span>your own hashrate: <a href="{{url "/calculator"}}">Calculator</a></span></p>
+{{end}}
+{{template "bottom" .}}{{end}}

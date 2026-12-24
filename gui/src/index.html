@@ -136,6 +136,30 @@
       <div id="banner"></div>
 
       <div id="tab-home" class="tab">
+        <div id="tidy" class="banner hidden">
+          <div id="tidy-offer" class="hidden">
+            <b>Recommended: optimize your wallet</b>
+            <p id="tidy-why"></p>
+            <div class="btns"><button class="btn p" id="tidy-open">Merge</button><button class="btn" id="tidy-later">Not now</button></div>
+          </div>
+          <form id="tidy-check" class="hidden" autocomplete="off">
+            <b>Merge coins</b>
+            <p>Your small coins become a few big ones. They stay in this wallet.</p>
+            <div class="kv">
+              <div><span>Coins now</span><span id="tidy-from"></span></div>
+              <div><span>Coins after</span><span id="tidy-to"></span></div>
+              <div><span>Network fee</span><span id="tidy-fee"></span></div>
+            </div>
+            <p id="tidy-note"></p>
+            <label class="fld" id="f-tidy"><span>Your wallet password</span><div class="in"><input id="tidy-pass" type="password" autocomplete="current-password"></div><div class="msg" id="m-tidy"></div></label>
+            <div class="btns"><button type="submit" class="btn p" id="tidy-go">Merge</button><button type="button" class="btn" id="tidy-cancel">Cancel</button></div>
+          </form>
+          <div id="tidy-done" class="hidden">
+            <b id="tidy-done-title"></b>
+            <p id="tidy-done-text"></p>
+            <button class="btn" id="tidy-close">Close</button>
+          </div>
+        </div>
         <div id="home-empty" class="empty hidden">
           <h2>Nothing here yet — that's normal.</h2>
           <p>To get your first coins, give someone your address, or set it as the payout address in your miner. The payment shows up here by itself.</p>
@@ -246,6 +270,8 @@
             <div class="set"><div>Network</div><span id="set-net">—</span></div>
             <div class="set"><div>Connection<small>The wallet runs its own node.</small></div><span id="set-peers">—</span></div>
             <div class="set"><div>Latest block<small id="set-age"></small></div><span class="num" id="set-height">—</span></div>
+            <h3>Coins</h3>
+            <div class="set"><div>Merge coins<small id="set-tidy-sub">Turns many small coins into a few big ones.</small></div><button class="link" id="set-tidy">Merge</button></div>
             <h3>If something looks wrong</h3>
             <div class="set"><div>Re-read the chain<small>Finds your payments again. Safe, takes a while.</small></div><button class="link" id="set-rescan">Start</button></div>
             <p class="msg" id="set-msg"></p>

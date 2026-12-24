@@ -67,3 +67,27 @@ func (c *shared[T]) get(ctx context.Context, ttl, timeout time.Duration, build f
 	val, err = build(bctx)
 	return val, err
 }
+
+// keep remembers values that never change, by key, and forgets them all when there are too many.
+type keep struct {
+	mu sync.Mutex
+	m  map[string]int64
+}
+
+const keepMax = 4096
+
+func (k *keep) get(key string) (int64, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	v, ok := k.m[key]
+	return v, ok
+}
+
+func (k *keep) put(key string, v int64) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.m == nil || len(k.m) >= keepMax {
+		k.m = map[string]int64{}
+	}
+	k.m[key] = v
+}

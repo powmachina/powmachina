@@ -37,7 +37,7 @@ func TestRigsOwnNode(t *testing.T) {
 		}
 	}
 	// rpowm1qtest is on the public stratum: its stratum row stays, no second row from the shares.
-	if n := strings.Count(body, `<td class="dim">own node</td>`); n != 1 {
+	if n := strings.Count(body, `<td class="dim wide-only">own node</td>`); n != 1 {
 		t.Errorf("%d own-node rows, want 1", n)
 	}
 	if strings.Contains(body, "203.0.113.7") {

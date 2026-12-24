@@ -174,6 +174,7 @@ func TestPagesRender(t *testing.T) {
 		{"/explorer/address/rpowm1qtest",
 			[]string{"rpowm1qtest", "9.50000000 POWM", "received"},
 			[]string{"balance_cogs", "{rpowm1qtest"}},
+		{"/explorer/charts", []string{"being put together"}, nil},
 		{"/explorer/richlist", []string{"rpowm1qtest", "95.0%"}, nil},
 		// Rigs: the device and its estimate, with the full algorithm names — and never the miner's IP.
 		{"/explorer/rigs",
@@ -537,9 +538,8 @@ func TestHomeHashrateChart(t *testing.T) {
 	defer node.Close()
 	srv := newTestServer(t, node)
 	body := get(t, srv, "/explorer/").Body.String()
-	for _, want := range []string{"Network hashrate", "<svg", "class=\"band lane-C\"",
-		"class=\"band lane-G\"", "MachinaHash-C", "<b>14.0 kH/s</b>", "<b>1.0 GH/s</b>",
-		">MachinaHash-C <", ">MachinaHash-G <", "the same step for both", "2 hours"} {
+	for _, want := range []string{"Network hashrate", `<svg class="plot wide"`, `<svg class="plot narrow"`,
+		"<h3>CPU</h3>", "<h3>GPU</h3>", "Now 14.0 kH/s", "Now 1.0 GH/s", "last 2 hours"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("the chart is missing %q", want)
 		}
@@ -554,7 +554,7 @@ func TestHomeChartTips(t *testing.T) {
 	srv := newTestServer(t, node)
 	body := get(t, srv, "/explorer/").Body.String()
 	for _, want := range []string{`class="hit"`, `class="guide"`, `class="tip-box"`,
-		`aria-label="Block 962 `, "MachinaHash-G 1.0 GH/s", "MachinaHash-C 14.0 kH/s", "block 962 →"} {
+		`href="/explorer/block/962"`, ">14.0 kH/s<", ">block 962<"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("the chart is missing %q", want)
 		}
@@ -562,9 +562,9 @@ func TestHomeChartTips(t *testing.T) {
 	if n := strings.Count(body, `class="hit"`); n < 2 {
 		t.Fatalf("there are %d strips for the mouse", n)
 	}
-	// The chart stands above the ribbon of blocks — it is the page's main element.
+	// The charts stand above the ribbon of blocks.
 	if strings.Index(body, `class="chart"`) > strings.Index(body, `class="ribbon"`) {
-		t.Fatal("the chart is not above the block ribbon")
+		t.Fatal("the chart is not above the ribbon")
 	}
 }
 
@@ -599,8 +599,8 @@ func TestAlgorithmsDifficulty(t *testing.T) {
 	node := fakeNode(t, nil)
 	defer node.Close()
 	body := get(t, newTestServer(t, node), "/explorer/algorithms?range=24h").Body.String()
-	for _, want := range []string{"<h2>Difficulty</h2>", `class="band lane-C"`, `class="band lane-G"`,
-		"<b>2.4M</b>", "<b>16.1G</b>", `href="?range=24h" class="on"`, `256 <span class="dim">2000ffff</span>`} {
+	for _, want := range []string{"<h2>Difficulty</h2>", `<svg class="plot wide"`,
+		"Now 2.4M", "Now 16.1G", `href="?range=24h" class="on"`, `256 <span class="dim">2000ffff</span>`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %q", want)
 		}

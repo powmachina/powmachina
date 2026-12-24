@@ -48,6 +48,30 @@ dlopen. The search kernel is `src/mh1_fast.cuh`: a warp loads the DAG items toge
 | RTX 3090 | 380 kH/s (43 %) | **847 kH/s (95 % of the ceiling)** |
 | RTX PRO 6000 | 1.08 MH/s | **1.79 MH/s** |
 
+### The compact DAG and the per-epoch kernel (v1.0.6)
+
+The plugin's default kernel (sm_75 and newer) is `src/search_reg.cuh`:
+
+- **A compact DAG.** The last step of a DAG item is a BLAKE3 hash whose state fits into 64 bytes
+  (`mh_item_compact`, `src/dag.cuh`), so the plugin keeps a second dataset of 64 B per item and
+  rebuilds the 256 B item on the card. How many of the 8 reads stay full is measured at start.
+- **One kernel per epoch.** The RANDMATH program is compiled in as constants and the mix stays in
+  registers. `plugin/build.sh` compiles the epochs of `plugin/epoch_ops.h` to PTX and packs them into
+  the plugin. Past the last one the generic kernel (`src/mh1_fast.cuh`) mines and the plugin says so.
+  Move the range with every release: `go test ./internal/gpu -run TestEpochOps -update`.
+- **Memory warps.** A few of every 16 warps may read only full items while the others compute; the
+  number is measured at start too.
+
+| | v1.0.5 | v1.0.6 |
+|---|---|---|
+| RTX PRO 6000 (450 W) | 1.79 MH/s | **2.72 MH/s** |
+| RTX 4080 (Windows) | 0.70 MH/s | **1.39 MH/s** |
+
+Both with the miner, all shares accepted. The Pascal plugin and the AMD plugin do not have this kernel.
+
+`POWM_GPU_FULL8=0..8`, `POWM_GPU_ROWS=16|8`, `POWM_GPU_MEM=0..8` and `POWM_GPU_KERNEL=generic` fix what
+is otherwise measured; `POWM_GPU_TUNE_LOG=1` prints the tuning.
+
 ## AMD (HIP, 2026-12-07)
 
 The same kernels run on AMD RDNA cards (wave32: RX 5000–9000 and the RDNA APUs). There is no AMD

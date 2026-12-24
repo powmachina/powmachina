@@ -1,11 +1,21 @@
 {{define "home.html"}}{{template "top" .}}
 {{$d := .Data}}
-{{template "chart" $d.Chart}}
+<p class="intro">PowMachina is mined on CPUs and GPUs. Each gets half of the blocks, and the chain itself pays every share.</p>
+<dl class="figures">
+  <div><dt>Height</dt><dd><a href="{{url "/block/"}}{{$d.Height}}">{{thousands $d.Height}}</a></dd></div>
+  <div><dt>Block reward now</dt><dd>{{coins $d.RewardCogs}} <small>POWM</small></dd></div>
+  <div><dt>Mined</dt><dd>{{coins $d.MinedCogs}} <small>POWM</small></dd></div>
+  {{if $d.Miners}}<div><dt>Miners in 24 h</dt><dd>{{$d.Miners}}</dd></div>{{end}}
+  {{with $d.Blocks}}<div><dt>Last block</dt><dd>{{since (index . 0).Time}}</dd></div>{{end}}
+</dl>
 
-{{/* The ribbon of recent blocks — the page's main element.
-     The newest block is on the left, older ones are revealed by scrolling right: with the wheel, the
-     trackpad, by dragging the scrollbar and with the keyboard (the container is focusable). No
-     JavaScript — horizontal scrolling is something the browser does itself. */}}
+{{if $d.Charts}}<div class="chartgrid first">{{range $d.Charts}}{{template "chart" .}}{{end}}</div>{{end}}
+{{template "rangecharts" $d.Hashrate}}
+
+<h2>Latest blocks <span class="more"><a href="{{url "/blocks"}}">all blocks →</a></span></h2>
+{{/* The ribbon of recent blocks. The newest is on the left, older ones are revealed by scrolling
+     right: with the wheel, the trackpad, the scrollbar and the keyboard (the container is
+     focusable). No JavaScript — horizontal scrolling is something the browser does itself. */}}
 <section class="ribbon" tabindex="0" aria-label="Recent blocks, newest first">
   <ol class="ribbon-track">
   {{range $d.Blocks}}
@@ -21,39 +31,45 @@
   </ol>
 </section>
 <p class="ribbon-note">
-  <span><i class="swatch solid"></i><b>MachinaHash-G</b></span>
-  <span><i class="swatch"></i><b>MachinaHash-C</b></span>
+  <span><i class="swatch solid"></i>GPU · <b>MachinaHash-G</b></span>
+  <span><i class="swatch"></i>CPU · <b>MachinaHash-C</b></span>
   {{if $d.Lanes.Run.Lane}}<span class="dim">at the tip {{$d.Lanes.Run.Length}}× {{algo $d.Lanes.Run.Lane}} of {{$d.Lanes.Run.MaxSameLaneRun}} allowed</span>{{end}}
   {{if $d.Finality.Finalized}}<span class="dim">final up to <a href="{{url "/block/"}}{{$d.Finality.Height}}">{{$d.Finality.Height}}</a></span>{{end}}
-  <span class="dim scroll-hint">scroll sideways for older blocks →</span>
 </p>
 
-
-<h2>Latest blocks <span class="more"><a href="{{url "/blocks"}}">all blocks →</a></span></h2>
 <div class="scroll">
-<table>
+<table class="blocklist">
   <thead><tr>
-    <th>Height</th><th>Algorithm</th><th>Age</th><th class="num">Txs</th>
-    <th class="num">Output</th><th class="num">Size</th><th>Closed by</th><th>Hash</th>
+    <th>Height</th><th>Algorithm</th><th>Age</th>{{template "blockhead"}}
   </tr></thead>
   <tbody>
-  {{range $d.Blocks}}
+  {{range $d.Latest}}
     <tr>
       <td class="mono"><a href="{{url "/block/"}}{{.Height}}">{{.Height}}</a></td>
       <td>{{template "lanetag" .Lane}}</td>
-      <td class="dim">{{since .Time}}</td>
-      {{if .Pending}}
-      <td class="num dim" colspan="3" title="the node has the header, the body has not arrived yet">body pending</td>
-      {{else}}
-      <td class="num">{{.TxCount}}</td>
-      <td class="num">{{cogsShort .ValueOutCogs}}</td>
-      <td class="num dim">{{bytes .Size}}</td>
-      {{end}}
-      <td>{{if .Payout}}{{template "miner" .Payout}}{{end}}</td>
-      <td class="mono dim"><a href="{{url "/block/"}}{{if .Pending}}{{.Height}}{{else}}{{.ID}}{{end}}">{{short .ID}}</a></td>
+      <td class="dim age">{{since .Time}}</td>
+      {{template "blockcells" .}}
     </tr>
   {{end}}
   </tbody>
 </table>
 </div>
+{{template "blocknote"}}
 {{template "bottom" .}}{{end}}
+
+{{/* The columns the front page and Blocks have in common. On a phone the wide ones are left out;
+     they are on the block's own page. */}}
+{{define "blockhead"}}<th class="num wide-only">Txs</th><th class="num">Reward</th><th class="num wide-only">Paid out</th><th class="num wide-only">Size</th><th><span class="wide-only">Closed </span>by</th><th class="wide-only">Hash</th>{{end}}
+{{define "blockcells"}}{{if .Pending}}
+      <td class="num wide-only"></td>
+      <td class="num">{{coins .RewardCogs}}</td>
+      <td class="num dim wide-only" colspan="2" title="the node has the header, the body has not arrived yet">body pending</td>
+      {{else}}
+      <td class="num wide-only">{{.TxCount}}</td>
+      <td class="num">{{coins .RewardCogs}}</td>
+      <td class="num wide-only{{if not .PaidCogs}} dim{{end}}">{{if .PaidCogs}}{{coins .PaidCogs}}{{else}}—{{end}}</td>
+      <td class="num dim wide-only">{{bytes .Size}}</td>
+      {{end}}
+      <td>{{if .Payout}}{{template "miner" .Payout}}{{end}}</td>
+      <td class="mono dim wide-only"><a href="{{url "/block/"}}{{if .Pending}}{{.Height}}{{else}}{{.ID}}{{end}}">{{short .ID}}</a></td>{{end}}
+{{define "blocknote"}}<p class="meta"><span><b>Reward</b> is what the block adds to the supply, in POWM. It is shared among all miners who sent shares, not only the one who closed the block.</span><span class="wide-only"><b>Paid out</b> is what miners received as coins in that block.</span></p>{{end}}

@@ -213,6 +213,8 @@ type FinalityStatus struct {
 	Total   uint64
 	Signed  uint64
 	Own     uint64
+	// Largest is the weight of the heaviest key (chain.Quorum.Largest).
+	Largest uint64
 	// Live is the weight of the quorum's keys that have signed any of the last blocks, a lower bound
 	// of what can sign (chain.FinalityState.LiveSigners); LiveKnown is false while the node has not
 	// watched for long enough to say.
@@ -590,6 +592,7 @@ func (s *Server) getFinality() (any, error) {
 		q["block"] = hex.EncodeToString(st.PendingBlock[:])
 		q["signed_permille"] = permille(st.Signed, st.Total)
 		q["own_permille"] = permille(st.Own, st.Total)
+		q["largest_permille"] = permille(st.Largest, st.Total)
 	}
 	out["quorum"] = q
 	return out, nil

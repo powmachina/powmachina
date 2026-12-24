@@ -58,6 +58,7 @@ const st = {
   addrs: [],                     // every address of the wallet, with its name and what it received
   renaming: null,
   send: { step: 1, to: "", cogs: 0n, fee: 0n, busy: false, all: false, parts: 1 },
+  tidy: { step: "", plan: null, asked: 0 },   // joining small coins: what is on screen, the wallet's estimate, when it was made
   locked: false, timer: null, lastActive: Date.now(),
 };
 
@@ -439,6 +440,7 @@ function lock() {
   stopPolling();
   hideSecrets();
   resetSend();
+  resetTidy();
   gate("g-unlock");
 }
 $("lock").addEventListener("click", lock);
@@ -455,6 +457,7 @@ async function enterMain() {
   st.lastActive = Date.now();
   st.known = null;
   st.everOk = false;
+  resetTidy();
   $("net-note").textContent = rpc.network === "mainnet" ? "" : `${rpc.network[0].toUpperCase()}${rpc.network.slice(1)} — these coins have no value`;
   $("set-net").textContent = rpc.network;
   $("set-file").textContent = walletPath || wallet;
@@ -472,7 +475,8 @@ function parseTx(t) {
   const cat = String(t.category);
   return {
     key: keyOf(t), txid: String(t.txid ?? ""), cat,
-    kind: cat === "generate" || cat === "immature" ? "mined" : cat === "send" ? "sent" : "received",
+    // "self": our coins that went back to us. The wallet lists it as a receive, but nothing came in.
+    kind: t.self ? "self" : cat === "generate" || cat === "immature" ? "mined" : cat === "send" ? "sent" : "received",
     cogs: cogsOr0(t.amount), fee: t.fee != null ? cogsOr0(t.fee) : null,
     address: String(t.address ?? ""), label: String(t.label ?? ""),
     conf: Number(t.confirmations ?? 0), time: Number(t.time ?? 0),
@@ -527,6 +531,7 @@ async function refresh() {
     if (stale()) return;
     render();
     loadLanes();
+    planTidy();
   } finally {
     if (refreshingSince === started) refreshingSince = 0;
   }
@@ -566,7 +571,7 @@ async function loadLanes() {
 }
 
 function announce(fresh) {
-  const t = fresh.find((x) => x.kind !== "sent");
+  const t = fresh.find((x) => x.kind !== "sent" && x.kind !== "self");
   if (!t) return;
   toast(t.kind === "mined" ? `+${fmt(t.cogs)} POWM mined` : t.conf === 0 ? `+${fmt(t.cogs)} POWM is arriving` : `+${fmt(t.cogs)} POWM received`);
 }
@@ -600,6 +605,7 @@ function render() {
   renderSide();
   renderBanner();
   renderHome();
+  renderTidy();
   renderActivity();
   renderSendState();
   renderReceive();
@@ -682,6 +688,7 @@ function segs(t) {
 }
 // One payment, as a sentence: what it was, how much, and whether you can use it yet.
 function stateOf(t) {
+  if (t.kind === "self") return [t.conf === 0 ? "Waiting for the next block" : "Done"];
   if (t.conf === 0) return [t.kind === "sent" ? "Sending — waiting for the next block" : "Arriving — waiting for the next block"];
   if (t.cat === "immature") return [`Unlocks in about ${dur(blocksLeft(t) * BLOCK_SECONDS)}`, segs(t)];
   return [t.kind === "sent" ? "Sent" : "Available"];
@@ -692,15 +699,17 @@ function explain(t) {
     const n = blocksLeft(t), at = t.matAt != null ? ` at block ${n0(t.matAt)}` : "";
     return `The chain paid you for your mining in block ${n0(t.height)}. Freshly mined coins can be spent${at} — ${n0(n)} more block${n === 1 ? "" : "s"}, about ${dur(n * BLOCK_SECONDS)} to go.`;
   }
+  if (t.kind === "self") return `${fmt(t.cogs)} POWM went from this wallet back to this wallet, as it does when you merge coins. It cost only the network fee.`;
   if (t.kind === "mined") return `The chain paid you for your mining in block ${n0(t.height)}. This reward is yours to spend.`;
   return t.kind === "sent" ? "This payment is confirmed and cannot be reversed." : "This payment is confirmed and yours to spend.";
 }
 function row(t) {
-  const title = t.kind === "mined" ? ["Mining reward", laneTag(t)] : t.kind === "sent" ? ["Sent to " + short(t.address)] : [t.label ? "Received · " + t.label : "Received"];
+  const title = t.kind === "mined" ? ["Mining reward", laneTag(t)] : t.kind === "sent" ? ["Sent to " + short(t.address)] : t.kind === "self" ? ["Moved within your wallet"] : [t.label ? "Received · " + t.label : "Received"];
+  const change = t.kind === "self" ? t.fee ?? 0n : t.cogs;   // what it did to the balance
   const btn = el("button", { class: "row" + (waiting(t) ? " wait" : "") + (st.fresh.has(t.key) ? " new" : ""), "aria-expanded": String(st.open === t.key),
     on: { click: () => { st.open = st.open === t.key ? null : t.key; render(); } } },
     el("span", { class: "t" }, title),
-    el("span", { class: "a" }, (t.cogs > 0n ? "+" : "") + fmt(t.cogs)),
+    el("span", { class: "a" }, (change > 0n ? "+" : "") + fmt(change)),
     el("span", { class: "s" }, t.conf === 0 ? "just now" : ago(t.time)),
     el("span", { class: "st" }, stateOf(t)));
   if (st.open !== t.key) return [btn];
@@ -1110,6 +1119,106 @@ $("send-2").addEventListener("submit", async (e) => {
   }
 });
 $("send-again").addEventListener("click", () => { resetSend(); $("send-to").focus(); });
+
+// ---------- merging coins ("tidy" in the code) ----------
+
+// A miner's wallet fills with small coins, and one payment has room for only so many of them: with
+// thousands, a larger payment does not go through. Joining them is a sweep of the wallet to itself.
+// It is recommended when it takes more than one full transaction, and then left alone for a week.
+const TIDY_PLAN_MS = 60000, TIDY_REST_MS = 7 * 86400 * 1000;
+const tidyKey = () => "powm.tidy." + rpc.network + "." + (walletPath || wallet);
+const tidyRest = () => localStorage.setItem(tidyKey(), String(Date.now() + TIDY_REST_MS));
+const coins = (n) => `${n0(n)} coin${n === 1 ? "" : "s"}`;
+
+function resetTidy() {
+  st.tidy = { step: "", plan: null, asked: 0 };
+  $("tidy-pass").value = "";
+}
+// The estimate signs and moves nothing. An error means there is nothing worth joining right now.
+async function planTidy(now) {
+  if (!wallet || mode() !== "ok" || (!now && Date.now() - st.tidy.asked < TIDY_PLAN_MS)) return;
+  const mine = st.tidy, asked = wallet, to = tidyTarget();
+  if (!to) return;
+  mine.asked = Date.now();
+  const p = await call("sweepall", [to, 1, 500, true], asked).catch(() => null);
+  if (st.tidy !== mine || wallet !== asked) return;
+  mine.plan = p && { inputs: Number(p.inputs ?? 0), parts: Number(p.transactions ?? 0), fee: cogsOr0(p.fee) };
+  renderTidy();
+}
+// The wallet's first own address, not whichever one is picked on the Receive tab.
+const tidyTarget = () => (st.addrs.find((a) => !a.imported) || st.addrs[0])?.address || "";
+const canTidy = (p) => !!p && p.inputs > p.parts;
+
+function renderTidy() {
+  const t = st.tidy, p = t.plan;
+  const offer = !t.step && mode() === "ok" && !!p && p.parts > 1 && Date.now() > Number(localStorage.getItem(tidyKey()) || 0);
+  $("tidy").classList.toggle("hidden", !offer && !t.step);
+  $("tidy-offer").classList.toggle("hidden", !offer);
+  $("tidy-check").classList.toggle("hidden", t.step !== "check");
+  $("tidy-done").classList.toggle("hidden", t.step !== "done");
+  if (offer) $("tidy-why").textContent = `You have ${coins(p.inputs)}. One payment fits only a few hundred, so a larger one might not go through. Merging costs ${fmt(p.fee)} POWM.`;
+  $("set-tidy-sub").textContent = canTidy(p) ? `You have ${coins(p.inputs)}. Merging leaves ${n0(p.parts)}.`
+    : "Turns many small coins into a few big ones. Nothing to merge right now.";
+  $("set-tidy").disabled = !canTidy(p) || mode() !== "ok";
+}
+async function openTidy() {
+  await planTidy(true);
+  const p = st.tidy.plan;
+  if (!canTidy(p)) return toast("There is nothing to merge right now.");
+  $("tidy-from").textContent = n0(p.inputs);
+  $("tidy-to").textContent = n0(p.parts);
+  $("tidy-fee").textContent = fmt(p.fee) + " POWM";
+  $("tidy-note").textContent = `It takes about ${dur(p.parts * BLOCK_SECONDS)}. Until it is done, the coins being merged can't be spent.`
+    + (st.addrs.length > 1 ? " Coins from all your addresses end up on one, so anyone reading the chain can tell those addresses belong together." : "");
+  setMsg("m-tidy", "");
+  $("f-tidy").classList.remove("bad");
+  st.tidy.step = "check";
+  setTab("home");
+  $("tidy-pass").focus();
+}
+$("tidy-open").addEventListener("click", openTidy);
+$("set-tidy").addEventListener("click", openTidy);
+$("tidy-later").addEventListener("click", () => { tidyRest(); renderTidy(); });
+$("tidy-cancel").addEventListener("click", () => { if (!st.send.busy) { $("tidy-pass").value = ""; st.tidy.step = ""; renderTidy(); } });
+$("tidy-close").addEventListener("click", () => { st.tidy.step = ""; renderTidy(); });
+$("tidy-check").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (st.send.busy) return;                       // shared with Send: one unlock at a time
+  const pass = $("tidy-pass").value, mine = st.tidy, sending = st.send, to = tidyTarget();
+  $("tidy-pass").value = "";
+  const fail = (text) => { $("f-tidy").classList.add("bad"); setMsg("m-tidy", text, true); $("tidy-pass").focus(); };
+  if (!pass) return fail("Type your wallet password.");
+  sending.busy = true;
+  $("tidy-go").disabled = $("tidy-cancel").disabled = true;
+  $("tidy-go").textContent = "Merging…";
+  try {
+    // The one mistake that would cost everything is a wrong address, so the wallet confirms it is ours.
+    if (!(await call("validateaddress", [to])).ismine) return fail("Nothing was sent: the wallet does not recognise its own address.");
+    try {
+      await call("walletpassphrase", [pass, 60]);
+    } catch (err) {
+      return fail(wrongPass(err) ? "That password isn't right. Nothing was sent — try again." : "Nothing was sent: " + errText(err));
+    }
+    const r = await call("sweepall", [to]);
+    const n = (r.txids || []).length;
+    tidyRest();
+    $("tidy-done-title").textContent = r.error ? "Only some of the coins are being merged." : "Your coins are being merged.";
+    $("tidy-done-text").textContent = `${n0(n)} transaction${n === 1 ? " is" : "s are"} on the way, about ${dur(n * BLOCK_SECONDS)} until all are done. You can close the wallet, it will still go through.`
+      + (r.error ? ` The rest stayed as it was: ${r.error}. You can merge again later.` : "");
+    mine.step = "done";
+    mine.plan = null;
+    mine.asked = 0;
+    if (st.tidy === mine) renderTidy();
+    refresh();
+  } catch (err) {
+    fail("Nothing was sent: " + errText(err));
+  } finally {
+    await call("walletlock", []).catch(() => {});
+    sending.busy = false;
+    $("tidy-go").disabled = $("tidy-cancel").disabled = false;
+    $("tidy-go").textContent = "Merge";
+  }
+});
 
 // ---------- settings ----------
 

@@ -30,7 +30,7 @@ func DefaultManagerConfig() ManagerConfig {
 	return ManagerConfig{
 		MaxOutboundFull:       8,
 		MaxOutboundBlock:      2,
-		MaxInbound:            64,
+		MaxInbound:            192,
 		BanDuration:           24 * time.Hour,
 		RequireDistinctGroups: true,
 	}
@@ -183,7 +183,15 @@ func (m *Manager) outboundGroupsLocked() map[string]bool {
 	return used
 }
 
-// Add files a new connection into a slot. With full inbound slots it returns a peer to evict.
+// SetMaxInbound changes the cap on incoming connections. Connections already open stay.
+func (m *Manager) SetMaxInbound(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg.MaxInbound = n
+}
+
+// Add files a new connection into a slot. With full inbound slots it returns a peer to evict, or
+// refuses the newcomer with ErrSlotsFull when an eviction would not improve the spread.
 func (m *Manager) Add(p *Peer) (evict *Peer, err error) {
 	evict, err = m.add(p)
 	if evict != nil && m.Drop != nil {
@@ -214,7 +222,7 @@ func (m *Manager) add(p *Peer) (evict *Peer, err error) {
 		}
 	case p.Kind == PeerInbound:
 		if m.countLocked(PeerInbound) >= m.cfg.MaxInbound {
-			evict = m.evictionCandidateLocked()
+			evict = m.evictionCandidateLocked(string(p.Addr.group(m.addrs.asn)))
 			if evict == nil {
 				return nil, ErrSlotsFull
 			}
@@ -231,7 +239,11 @@ func (m *Manager) add(p *Peer) (evict *Peer, err error) {
 // It protects the spread: it evicts from the **largest** group, and within it the **youngest**
 // connection. An attacker connecting with thousands of connections from one network therefore
 // pushes out only themselves.
-func (m *Manager) evictionCandidateLocked() *Peer {
+//
+// It returns nil when the newcomer's group would end up as large as the one it takes from. Swapping
+// one peer for its equal gains nothing, and the peer that lost its slot comes straight back for
+// another: on 2026-12-22 a full public node went through 2,100 connections an hour that way.
+func (m *Manager) evictionCandidateLocked(newcomer string) *Peer {
 	byGroup := make(map[string][]*Peer)
 	for _, p := range m.peers {
 		if p.Kind != PeerInbound {
@@ -246,7 +258,7 @@ func (m *Manager) evictionCandidateLocked() *Peer {
 			biggest = peers
 		}
 	}
-	if len(biggest) == 0 {
+	if len(biggest) <= len(byGroup[newcomer])+1 {
 		return nil
 	}
 	newest := biggest[0]

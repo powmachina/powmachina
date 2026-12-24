@@ -1,0 +1,32 @@
+{{define "calculator.html"}}{{template "top" .}}
+{{$d := .Data}}
+<div class="calcbox">
+<form class="calc" method="get" action="{{url "/calculator"}}">
+  <label for="cpu">CPU hashrate</label>
+  <span class="field"><input id="cpu" name="cpu" inputmode="decimal" autocomplete="off" placeholder="0" value="{{$d.CPU.Value}}"><select name="cpuu" aria-label="Unit of the CPU hashrate">{{template "options" $d.CPUU}}</select></span>
+  <label for="gpu">GPU hashrate</label>
+  <span class="field"><input id="gpu" name="gpu" inputmode="decimal" autocomplete="off" placeholder="0" value="{{$d.GPU.Value}}"><select name="gpuu" aria-label="Unit of the GPU hashrate">{{template "options" $d.GPUU}}</select></span>
+  <label for="watts">Power</label>
+  <span class="field"><input id="watts" name="watts" inputmode="decimal" autocomplete="off" placeholder="optional" value="{{$d.Watts}}"><span class="unit">W</span></span>
+  <label for="price">Electricity</label>
+  <span class="field"><input id="price" name="price" inputmode="decimal" autocomplete="off" placeholder="optional" value="{{$d.Price}}"><select name="cur" aria-label="Currency">{{template "options" $d.Currencies}}</select></span>
+  <button type="submit">Calculate</button>
+</form>
+<div class="earn" aria-live="polite">
+{{if $d.Error}}
+  <p role="alert">{{$d.Error}}</p>
+{{else}}
+  <h2>You earn about</h2>
+  <dl>
+  {{range $d.Rows}}
+    <div><dt>{{.Label}}</dt><dd>{{estimate .POWM}} <small>POWM</small>{{if .Cost}}<span class="cost">electricity {{$d.Sign}}{{money .Cost}}</span>{{end}}</dd></div>
+  {{end}}
+  </dl>
+  {{if $d.CostPerPOWM}}<p class="per">1 POWM costs you <b>{{$d.Sign}}{{money $d.CostPerPOWM}}</b> in electricity.</p>{{end}}
+{{end}}
+</div>
+</div>
+<p class="calcnote">At today's difficulty, after the 5% dev fee{{if $d.SlowStart}}, with the block reward growing until block 20,000{{end}}. More miners mean less for each. <a href="/docs/mining/">Hashrates we measured</a></p>
+{{template "bottom" .}}{{end}}
+
+{{define "options"}}{{range .}}<option value="{{.Key}}"{{if .On}} selected{{end}}>{{.Label}}</option>{{end}}{{end}}

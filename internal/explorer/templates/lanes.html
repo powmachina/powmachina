@@ -5,7 +5,7 @@
   <span>at most <b>{{$d.Run.MaxSameLaneRun}}</b> blocks of one algorithm in a row</span>
 </p>
 
-{{template "chart" $d.Chart}}
+{{template "rangecharts" $d.Difficulty}}
 
 <section class="lanes">
 {{range $d.Lanes}}

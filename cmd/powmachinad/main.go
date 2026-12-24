@@ -58,6 +58,7 @@ func main() {
 	anchors := flag.String("anchors", "", "file with anchor peers (restored after a restart)")
 	addnode := flag.String("addnode", "", "peer addresses, comma separated (host:port)")
 	allowPrivate := flag.Bool("allow-private", false, "allow connecting to private networks (10/8, 192.168/16, …) — for a closed deployment of your own; on the public network this looks like scanning and providers lock servers for it")
+	maxInbound := flag.Int("max-inbound", p2p.DefaultManagerConfig().MaxInbound, "how many incoming peer connections the node keeps; more costs upload and memory")
 	snapshotDir := flag.String("snapshot-dir", "", "directory the RPC method savesnapshot writes a copy of the running chain into; on the datadir's filesystem it is quick and takes little space; empty = the method is off")
 	datadir := flag.String("datadir", "", "directory with the chain; empty = memory only (resync after a restart)")
 	blockSrc := flag.String("blocksource", "", "HTTP mirrors of block bodies, comma separated — a sync accelerator, not an authority (bodies are verified anyway)")
@@ -95,6 +96,10 @@ func main() {
 		os.Exit(2)
 	case *powThreads > 0:
 		defaultPoWThreads = *powThreads
+	}
+	if *maxInbound < 1 || *maxInbound > maxInboundLimit {
+		fmt.Fprintf(os.Stderr, "-max-inbound: %d is not between 1 and %d\n", *maxInbound, maxInboundLimit)
+		os.Exit(2)
 	}
 	log.Printf("PoW: up to %d hashes at once per epoch (-pow-threads)", defaultPoWThreads)
 	dagMode, err := parseDagMode(*dag)
@@ -153,7 +158,7 @@ func main() {
 		params.NoRetarget = true
 		log.Printf("regtest: difficulty pinned to the floor (-fixed-difficulty)")
 	}
-	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom, *snapshotDir)
+	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom, *snapshotDir, *maxInbound)
 }
 
 // networkFlags picks the network: mainnet without a flag, -testnet or -regtest otherwise.
@@ -169,9 +174,12 @@ func networkFlags(testnet, regtest bool) (chain.NetParams, error) {
 	return chain.MainNet, nil
 }
 
+// maxInboundLimit bounds -max-inbound: each connection may hold workQueueBytes of unhandled messages.
+const maxInboundLimit = 1024
+
 func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAddr, stratumPay, mineAddr, anchorsPath, addnode, datadir,
 	blockSrc, serveBlocks, metricsAddr, nodeName, banList string, dag dagMode, serveBudgetMiB int64, mine int,
-	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix, snapshotDir string) {
+	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix, snapshotDir string, maxInbound int) {
 	genesis := chain.Genesis(params)
 	if genesis == nil {
 		log.Fatalf("network %s has no genesis", params.Name)
@@ -206,6 +214,7 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 		log.Printf("datadir %s — continuing at height %d", dir, height)
 	}
 
+	node.peers.SetMaxInbound(maxInbound)
 	if allowPrivate {
 		// A closed deployment of your own (sentry nodes in a VPN, a testnet on the LAN). It
 		// should not be on for the public network — see p2p/routable.go.

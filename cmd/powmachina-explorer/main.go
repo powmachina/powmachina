@@ -1,7 +1,8 @@
 // powmachina-explorer is the PowMachina blockchain explorer.
 //
 // A separate process. It reads state from the node over its native JSON-RPC and keeps no
-// copy of the chain — no database, no indexer, no state that could diverge. The indexes it
+// copy of the chain — no database, no indexer, no state that could diverge. Only the hourly
+// totals behind the charts are kept, in one small file (-stats) that can be deleted any time. The indexes it
 // stands on (transactions and addresses) are kept by the node, which writes them in the
 // same atomic batch as the block.
 //
@@ -10,6 +11,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -31,6 +33,7 @@ func main() {
 	publicURL := flag.String("public-url", "https://powmachina.com", "the site's origin for the absolute links of the link preview (og:url, og:image)")
 	geoNodes := flag.String("geo-nodes", "", "more node RPC URLs whose share countries the SharePool map adds, comma separated (token: POWM_GEO_RPC_TOKEN)")
 	ratesNode := flag.String("rates-node", "", "RPC URL of a full-DAG node the Rigs page asks for every address's hashrate (getsharerates; token: POWM_RATES_RPC_TOKEN); empty = the main node")
+	statsPath := flag.String("stats", "", "file the hourly totals behind the charts are kept in; empty = in memory, read again from the node after every start")
 	pools := map[string]explorer.Pool{}
 	flag.Func("pool", "a mining pool's name on its payout address, <address>,<name>,<https URL>; repeat for more", func(v string) error {
 		addr, p, err := explorer.ParsePool(v)
@@ -64,6 +67,8 @@ func main() {
 	if u := strings.TrimSpace(*ratesNode); u != "" {
 		rates = explorer.NewClient(u, os.Getenv("POWM_RATES_RPC_TOKEN"), 3*time.Second)
 	}
+	stats := explorer.OpenStats(cli, *statsPath)
+	go stats.Run(context.Background())
 	srv, err := explorer.NewServer(cli, explorer.Config{
 		BasePath:  *base,
 		Network:   *network,
@@ -72,6 +77,7 @@ func main() {
 		RatesNode: rates,
 		Pools:     pools,
 		PublicURL: *publicURL,
+		Stats:     stats,
 	})
 	if err != nil {
 		log.Fatalf("explorer: %v", err)

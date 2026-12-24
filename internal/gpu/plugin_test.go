@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"powmachina/internal/mh"
 )
@@ -235,6 +236,65 @@ func TestPluginMainnetEpoch(t *testing.T) {
 		}
 		d.Close()
 		t.Logf("GPU %d %s: epoch %d (%d MB DAG) — 8 hashes match the light verifier", info.Index, info.Name, epoch, params.DatasetBytes>>20)
+	}
+}
+
+// The sustained speed of the plugin on the mainnet profile, the way the miner drives it: launch after
+// launch for POWM_GPU_SUSTAIN seconds against a target nothing meets, the second half counted. The
+// tuning measures every setting for about a second; a card at its power limit takes longer than that
+// to settle, so this is the number to compare builds by. Skipped unless the variable is set.
+func TestPluginSustained(t *testing.T) {
+	secs, _ := strconv.Atoi(os.Getenv("POWM_GPU_SUSTAIN"))
+	if secs <= 0 {
+		t.Skip("POWM_GPU_SUSTAIN is not set")
+	}
+	p := testPlugin(t)
+	const epoch = 0
+	params := mh.MainnetDag(epoch)
+	cache := mh.BuildCache(params)
+	ops := mh.NewRandMath(epoch).OpsRaw()
+	for _, info := range p.Devices() {
+		if info.Memory < uint64(params.DatasetBytes)+(256<<20) {
+			t.Logf("GPU %d: %d MB is too little for the %d MB DAG, skipped", info.Index, info.Memory>>20, params.DatasetBytes>>20)
+			continue
+		}
+		d, err := p.Open(info.Index)
+		if err != nil {
+			t.Fatalf("GPU %d: %v", info.Index, err)
+		}
+		if err := d.SetEpoch(cache.Words(), uint32(params.DatasetItems()), ops); err != nil {
+			d.Close()
+			t.Fatalf("GPU %d: %v", info.Index, err)
+		}
+		var header [80]byte
+		var target [32]byte // all zero: nothing meets it
+		if err := d.SetJob(&header, &target); err != nil {
+			d.Close()
+			t.Fatalf("GPU %d: %v", info.Index, err)
+		}
+		total := time.Duration(secs) * time.Second
+		begin := time.Now()
+		var nonce, counted uint64
+		var from time.Time
+		for time.Since(begin) < total {
+			_, hashes, err := d.Search(nonce)
+			if err != nil {
+				d.Close()
+				t.Fatalf("GPU %d: %v", info.Index, err)
+			}
+			nonce += hashes
+			if time.Since(begin) >= total/2 {
+				if from.IsZero() {
+					from = time.Now()
+				} else {
+					counted += hashes
+				}
+			}
+		}
+		rate := float64(counted) / time.Since(from).Seconds()
+		tpb, blocks, pt := d.Config()
+		d.Close()
+		t.Logf("GPU %d %s: %.0f kH/s sustained over the last %d s, grid %d x %d x %d", info.Index, info.Name, rate/1e3, secs/2, blocks, tpb, pt)
 	}
 }
 

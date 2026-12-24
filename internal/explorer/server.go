@@ -45,6 +45,8 @@ type Config struct {
 	// preview (og:url, og:image). It is configured, not taken from the request's Host header, which
 	// the visitor controls.
 	PublicURL string
+	// Stats are the hourly totals behind the charts (stats.go). Nil = the pages leave those out.
+	Stats *Stats
 }
 
 func (c *Config) applyDefaults() {
@@ -86,6 +88,8 @@ type Server struct {
 	livePaid   map[string]ShareTally
 	// rich is the rich list as every visitor gets it.
 	rich shared[RichList]
+	// coinbases are the coinbase values of blocks with other transactions in them (paidOut).
+	coinbases keep
 }
 
 func NewServer(cli *Client, cfg Config) (*Server, error) {
@@ -117,8 +121,11 @@ func (s *Server) funcs() template.FuncMap {
 		"diff":      FormatDifficulty,
 		"pool":      s.pool,
 		"algo":      AlgoName,
-		// addf/subf: the template draws an SVG chart and shifts coordinates by a few pixels
-		"addf":      func(a, b float64) float64 { return a + b },
+		"coins":     blockCoins,
+		"estimate":  estimate,
+		"money":     money,
+		"thousands": func(n uint64) string { return groupThousands(int64(n)) },
+		"addf":      func(a, b float64) float64 { return a + b }, // the charts' labels sit a few pixels off
 		"subf":      func(a, b float64) float64 { return a - b },
 		"bytes":     FormatBytes,
 		"time":      FormatTime,
@@ -156,6 +163,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET "+b+"/rigs", s.handleRigs)
 	mux.HandleFunc("GET "+b+"/api/sharepool", s.handleLive)
 	mux.HandleFunc("GET "+b+"/api/sharepool/miners", s.handleLiveMiners)
+	mux.HandleFunc("GET "+b+"/charts", s.handleCharts)
+	mux.HandleFunc("GET "+b+"/calculator", s.handleCalculator)
 	mux.HandleFunc("GET "+b+"/search", s.handleSearch)
 	mux.HandleFunc("GET "+b+s.cssPath, s.handleCSS)
 	// The plain address works too, for anything that links the stylesheet without the fingerprint.
@@ -320,11 +329,21 @@ func isAddressShaped(s string) bool {
 }
 
 type homeData struct {
-	Blocks   []BlockSummary
+	Blocks   []BlockSummary // the ribbon
+	Latest   []BlockSummary // the first homeBlocks of them, the table
 	Lanes    LaneStats
 	Finality Finality
-	Chart    Chart
+	Hashrate RangeCharts
+	// The five numbers. Miners is 0 and Charts empty until the hourly totals are there.
+	Height     uint64
+	RewardCogs int64
+	MinedCogs  int64
+	Miners     int
+	Charts     []Chart
 }
+
+// homeBlocks is the length of the front page's table; the rest is a click away.
+const homeBlocks = 10
 
 // series is the hashrate and the difficulty of both lanes over the chosen range.
 func (s *Server) series(ctx context.Context, rng ChartRange) (HashrateSeries, error) {
@@ -346,13 +365,24 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.Blocks = list.Blocks
+	d.Latest = list.Blocks[:min(len(list.Blocks), homeBlocks)]
+	s.paidOut(ctx, d.Latest)
+	d.Height = list.Height
+	d.RewardCogs, d.MinedCogs = subsidyAt(list.Height), minedAt(list.Height)
+	if v := s.cfg.Stats.view(); v != nil {
+		d.Miners = len(v.Miners)
+		tip := time.Now().Unix()
+		if len(list.Blocks) > 0 {
+			tip = list.Blocks[0].Time
+		}
+		d.Charts = present(supplyChart(v, list.Height, tip), shareChart(v))
+	}
 	// The lanes, finality and the chart are extras: when they fail, the page renders without them.
 	_ = s.cli.Call(ctx, "getlanestats", nil, &d.Lanes)
 	_ = s.cli.Call(ctx, "getfinality", nil, &d.Finality)
 	rng := RangeByKey(r.URL.Query().Get("range"))
-	d.Chart = Chart{Empty: true}
 	if series, err := s.series(ctx, rng); err == nil {
-		d.Chart = BuildChart(series, rng)
+		d.Hashrate = BuildHashrateCharts(series, rng)
 	}
 
 	s.render(w, r, "home.html", "Network overview", "overview", d)
@@ -387,6 +417,7 @@ func (s *Server) handleBlocks(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	s.paidOut(ctx, list.Blocks)
 	d := blocksData{Blocks: list.Blocks, Tip: list.Height, Older: -1, Newer: -1, PerPage: s.cfg.BlocksPerPage}
 	if n := len(list.Blocks); n > 0 {
 		if last := list.Blocks[n-1].Height; last > 0 {
@@ -661,14 +692,14 @@ func (s *Server) handleAddress(w http.ResponseWriter, r *http.Request) {
 // lanesData is the Algorithms page.
 type lanesData struct {
 	LaneStats
-	Chart Chart
+	Difficulty RangeCharts
 }
 
 func (s *Server) handleLanes(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
 
-	d := lanesData{Chart: Chart{Empty: true}}
+	var d lanesData
 	if err := s.cli.Call(ctx, "getlanestats", nil, &d.LaneStats); err != nil {
 		s.fail(w, r, err)
 		return
@@ -676,7 +707,7 @@ func (s *Server) handleLanes(w http.ResponseWriter, r *http.Request) {
 	// The chart is an extra: without it the page renders as before.
 	rng := RangeByKey(r.URL.Query().Get("range"))
 	if series, err := s.series(ctx, rng); err == nil {
-		d.Chart = BuildDifficultyChart(series, rng)
+		d.Difficulty = BuildDifficultyCharts(series, rng)
 	}
 	s.render(w, r, "lanes.html", "Algorithms", "algorithms", d)
 }

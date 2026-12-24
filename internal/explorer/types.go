@@ -38,6 +38,12 @@ type BlockSummary struct {
 	// Payout is the address of the miner who closed the block, Shares how many shares it settles.
 	Payout string `json:"payout"`
 	Shares int    `json:"shares"`
+
+	// Filled in by the explorer (paidOut): the block's subsidy, and what it paid out to miners as
+	// coins. HasPaid is false when that could not be read.
+	RewardCogs int64 `json:"-"`
+	PaidCogs   int64 `json:"-"`
+	HasPaid    bool  `json:"-"`
 }
 
 // Pending says the node does not have this block's body yet, so there are no transactions and
@@ -130,6 +136,18 @@ type Tx struct {
 	ValueOutCogs  int64  `json:"value_out_cogs"`
 	FeeCogs       int64  `json:"fee_cogs"`
 	Size          int    `json:"size"`
+}
+
+// Payouts is how many miners a coinbase pays: its outputs without the dev fee and
+// without the commitment, which carries no coins.
+func (t Tx) Payouts() int {
+	n := 0
+	for _, o := range t.VOut {
+		if !o.DevFee && o.ValueCogs > 0 {
+			n++
+		}
+	}
+	return n
 }
 
 type AddrTx struct {

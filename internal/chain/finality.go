@@ -186,6 +186,19 @@ func (q *Quorum) Members() int {
 	return len(q.weight)
 }
 
+// Largest is the weight of the heaviest key. More than a third of the total, and that key alone can
+// stall finality by not signing. A pool whose miners bring no keys of their own is one key.
+func (q *Quorum) Largest() uint64 {
+	if q == nil {
+		return 0
+	}
+	var top uint64
+	for _, w := range q.weight {
+		top = max(top, w)
+	}
+	return top
+}
+
 // Enough says whether keys holding `signed` of the weight finalize the block.
 func (q *Quorum) Enough(signed uint64) bool {
 	return q != nil && q.total > 0 && signed*FinalityDen > q.total*FinalityNum

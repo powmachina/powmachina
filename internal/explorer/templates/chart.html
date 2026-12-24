@@ -1,52 +1,44 @@
-{{/* The bands of both lanes over time: the hashrate on the front page, the difficulty on Algorithms. */}}
-{{define "chart"}}{{$c := .}}
-{{if not $c.Empty}}
+{{/* One chart: the title, the images for a wide and a narrow screen (style.css shows one of them),
+     the legend and the answer in a sentence. */}}
+{{define "chart"}}
 <figure class="chart">
-  <figcaption>
-    <h2>{{$c.Title}}</h2>
-    <span class="dim">{{$c.Span}} · {{$c.Note}} · log scale, the same step for both</span>
-    <nav class="ranges" aria-label="Chart range">
-      {{range $c.Ranges}}<a href="{{.Href}}"{{if .Active}} class="on" aria-current="true"{{end}}>{{.Label}}</a>{{end}}
-    </nav>
-  </figcaption>
-  <svg viewBox="0 0 {{$c.W}} {{$c.H}}" role="img" aria-label="{{$c.Aria}}">
-    <defs>
-      <pattern id="cpu-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-        <line class="hatch" x1="0" y1="0" x2="0" y2="6"/>
-      </pattern>
-    </defs>
-    {{range $c.XTicks}}
-      <line class="vgrid" x1="{{.Pos}}" y1="{{$c.PadT}}" x2="{{.Pos}}" y2="{{subf $c.H $c.PadB}}"/>
-      <text class="tick" x="{{.Pos}}" y="{{subf $c.H 6.0}}" text-anchor="{{.Anchor}}">{{.Label}}</text>
-    {{end}}
-    <line class="axis" x1="{{$c.PadL}}" y1="{{subf $c.H $c.PadB}}" x2="{{subf $c.W $c.PadR}}" y2="{{subf $c.H $c.PadB}}"/>
-    <g class="bands">
-    {{range $c.Lines}}
-      <polygon class="band lane-{{.Lane}}" points="{{.Band}}"/>
-      <polyline class="edge lane-{{.Lane}}" points="{{.Edge}}"/>
-      <text class="bandlabel lane-{{.Lane}}" x="{{.LabelX}}" y="{{.LabelY}}" text-anchor="end">{{algo .Lane}} {{.Last}}</text>
-    {{end}}
-    </g>
-    {{/* The strips under the cursor: the time, both lanes and the block. The link leads to that block,
-         so the chart can be clicked — and reached with the tab key. No JavaScript, only :hover and :focus-within. */}}
-    {{range $c.Tips}}
-      <a class="hit" href="{{url "/block/"}}{{.Height}}" aria-label="Block {{.Height}} at {{.Time}}">
-        <rect class="hit-area" x="{{.X}}" y="{{$c.PadT}}" width="{{.W}}" height="{{subf (subf $c.H $c.PadB) $c.PadT}}"/>
-        <line class="guide" x1="{{.GuideX}}" y1="{{$c.PadT}}" x2="{{.GuideX}}" y2="{{subf $c.H $c.PadB}}"/>
-        <g class="tip">
-          <rect class="tip-box" x="{{.TipX}}" y="{{addf $c.PadT 10.0}}" width="228" height="86" rx="2"/>
-          <text class="tip-t" x="{{addf .TipX 12.0}}" y="{{addf $c.PadT 32.0}}">{{.Time}}</text>
-          {{if .GPU}}<text class="tip-v" x="{{addf .TipX 12.0}}" y="{{addf $c.PadT 54.0}}">MachinaHash-G {{.GPU}}</text>{{end}}
-          {{if .CPU}}<text class="tip-v dim" x="{{addf .TipX 12.0}}" y="{{addf $c.PadT 72.0}}">MachinaHash-C {{.CPU}}</text>{{end}}
-          <text class="tip-b" x="{{addf .TipX 216.0}}" y="{{addf $c.PadT 90.0}}" text-anchor="end">block {{.Height}} →</text>
-        </g>
-      </a>
-    {{end}}
-  </svg>
-  <div class="chart-legend">
-    {{range $c.Lines}}<span><i class="swatch lane-{{.Lane}}"></i>{{algo .Lane}} <b>{{.Last}}</b></span>{{end}}
-    <span class="dim">two algorithms — the numbers don't compare</span>
-  </div>
+  <figcaption><h3>{{.Title}}</h3>{{if .Lane}}{{template "lanetag" .Lane}}{{end}}</figcaption>
+  {{$aria := .Aria}}{{range .SVGs}}{{template "plot" .}}{{end}}
+  <p class="sr-only">{{$aria}}</p>
+  {{if .Legend}}<ul class="keys">{{range .Legend}}<li><i class="key {{.Class}}"></i>{{.Label}}{{if .Value}} <b>{{.Value}}</b>{{end}}</li>{{end}}</ul>{{end}}
+  {{if .Answer}}<p class="answer">{{.Answer}}</p>{{end}}
 </figure>
 {{end}}
+
+{{/* Charts under one switcher of the time range. */}}
+{{define "rangecharts"}}{{if .Charts}}
+<section class="rangecharts">
+  <div class="range-head">
+    <h2>{{.Title}}</h2>
+    <span class="dim">{{.Span}} · {{.Note}}</span>
+    <nav class="ranges" aria-label="Chart range">
+      {{range .Ranges}}<a href="{{.Href}}"{{if .Active}} class="on" aria-current="true"{{end}}>{{.Label}}</a>{{end}}
+    </nav>
+  </div>
+  <div class="chartgrid">{{range .Charts}}{{template "chart" .}}{{end}}</div>
+</section>
+{{end}}{{end}}
+
+{{/* The image. Hidden from a screen reader: the text next to it says the same without a hundred
+     numbers. The labels under the mouse need no JavaScript, only :hover. */}}
+{{define "plot"}}{{$c := .}}
+<svg class="plot {{.Class}}" viewBox="0 0 {{.W}} {{.H}}" aria-hidden="true">
+  {{range .YTicks}}<line class="grid" x1="{{$c.L}}" y1="{{.Pos}}" x2="{{$c.R}}" y2="{{.Pos}}"/><text class="tick" x="{{subf $c.L 6.0}}" y="{{addf .Pos 4.0}}" text-anchor="end">{{.Label}}</text>
+  {{end}}
+  {{range .XTicks}}<line class="xtick" x1="{{.Pos}}" y1="{{$c.B}}" x2="{{.Pos}}" y2="{{addf $c.B 4.0}}"/><text class="tick" x="{{.Pos}}" y="{{subf $c.H 5.0}}" text-anchor="{{.Anchor}}">{{.Label}}</text>
+  {{end}}
+  {{range .Shapes}}{{if .Area}}<polygon class="area {{.Class}}" points="{{.Points}}"/>{{else}}<polyline class="line {{.Class}}" points="{{.Points}}"/>{{end}}
+  {{end}}
+  {{range .Bars}}<rect class="bar {{.Class}}" x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="{{.H}}"/>{{end}}
+  <line class="axis" x1="{{.L}}" y1="{{.B}}" x2="{{.R}}" y2="{{.B}}"/>
+  {{if .RefY}}{{if .Bars}}<line class="ref-halo" x1="{{.L}}" y1="{{.RefY}}" x2="{{.R}}" y2="{{.RefY}}"/>{{end}}<line class="ref" x1="{{.L}}" y1="{{.RefY}}" x2="{{.R}}" y2="{{.RefY}}"/>{{if .Ref}}<text class="label" x="{{.R}}" y="{{.RefTY}}" text-anchor="end">{{.Ref}}</text>{{end}}{{end}}
+  {{if .Mark}}<line class="mark" x1="{{.MarkX}}" y1="{{.T}}" x2="{{.MarkX}}" y2="{{.B}}"/><text class="label" x="{{.MarkTX}}" y="{{addf .T 10.0}}" text-anchor="{{.MarkAnchor}}">{{.Mark}}</text>{{end}}
+  {{range .Tips}}{{if .Href}}<a class="hit" href="{{url .Href}}" tabindex="-1">{{else}}<g class="hit">{{end}}<rect class="hit-area" x="{{.X}}" y="{{$c.T}}" width="{{.W}}" height="{{subf $c.B $c.T}}"/><line class="guide" x1="{{.Guide}}" y1="{{$c.T}}" x2="{{.Guide}}" y2="{{$c.B}}"/><g class="tip"><rect class="tip-box" x="{{.BoxX}}" y="{{$c.T}}" width="{{.BoxW}}" height="{{.BoxH}}"/>{{range $i, $l := .Lines}}<text class="tip-l{{if eq $i 0}} first{{end}}" x="{{.X}}" y="{{.Y}}">{{.Text}}</text>{{end}}</g>{{if .Href}}</a>{{else}}</g>{{end}}
+  {{end}}
+</svg>
 {{end}}

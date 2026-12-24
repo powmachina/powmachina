@@ -92,6 +92,7 @@
     ok(M.swept.length === 1 && M.swept[0][0] === GOOD, "everything is swept exactly once, to the address shown");
     ok($("chk-amt").textContent === fmtOf(M.swept[0][1]) + " POWM", "and the amount is the one that was shown");
     ok(M.unlockedUntil === 0, "the wallet is locked again after the sweep");
+    ok(!visible("tidy"), "few coins: merging is not recommended");
     // --- receiving: a QR code, the addresses, their names
     tab("receive"); await until(() => document.querySelector("#recv-qr svg path"), "qr");
     ok(!!document.querySelector("#recv-qr svg path"), "the address has a QR code");
@@ -138,6 +139,30 @@
     type("unlock-pass", "nope"); submit("g-unlock"); await wait(150);
     ok(visible("g-unlock"), "a locked wallet does not open with a wrong password");
     await unlock(); ok(visible("tabs"), "and opens with the right one");
+    done();
+  } else if (flags.has("t-tidy")) {
+    localStorage.removeItem("powm.tidy.testnet." + localStorage.getItem("powm.lastWallet"));
+    await unlock();
+    await until(() => visible("tidy-offer"), "the recommendation");
+    ok(visible("tidy") && /1,234 coins/.test($("tidy-why").textContent) && /0\.00162 POWM/.test($("tidy-why").textContent), "many small coins: it is recommended, with the count and the fee");
+    $("tidy-later").click(); await wait(50);
+    ok(!visible("tidy"), "Not now puts it away");
+    await wait(5500); ok(!visible("tidy"), "and it stays away on the next refresh");
+    tab("settings"); await wait(50); $("set-tidy").click(); await until(() => visible("tidy-check"), "the check");
+    ok(visible("tab-home") && $("tidy-from").textContent === "1,234" && $("tidy-to").textContent === "3", "Settings opens it any time: " + $("tidy-from").textContent + " to " + $("tidy-to").textContent);
+    ok(M.swept.length === 0, "looking moved nothing");
+    submit("tidy-check"); await wait(100); ok(/Type your wallet password/.test($("m-tidy").textContent) && !M.swept.length, "no password, nothing sent");
+    type("tidy-pass", "wrong"); submit("tidy-check"); await wait(150);
+    ok(/Nothing was sent/.test($("m-tidy").textContent) && !M.swept.length && visible("tidy-check"), "wrong password, nothing sent");
+    type("tidy-pass", "hunt"); await wait(5500); ok($("tidy-pass").value === "hunt", "a refresh does not disturb the typing");
+    type("tidy-pass", "hunter22"); submit("tidy-check"); submit("tidy-check"); await until(() => visible("tidy-done"), "done");
+    ok(M.swept.length === 1 && M.swept[0][0] === M.addrs[0].address, "a double click joins once, to the wallet's own address");
+    ok(M.unlockedUntil === 0 && $("tidy-pass").value === "", "locked again, the password is gone");
+    await until(() => /Moved within your wallet/.test($("latest").textContent), "the entry");
+    const r = document.querySelector("#latest .row");
+    ok(/^−0\.00162$/.test(r.querySelector(".a").textContent), "history shows the fee, not an income: " + r.querySelector(".a").textContent);
+    ok(!/received|arriving/.test($("toast-text").textContent), "and nothing is announced as received");
+    $("tidy-close").click(); await wait(50); ok(!visible("tidy"), "Close puts the panel away");
     done();
   } else if (flags.has("t-outage")) {
     // The old bug: when the wallet stopped answering, History said "Nothing yet".
@@ -221,6 +246,7 @@
     if (flags.has("keys")) { tab("settings"); $("set-keys").click(); }
     if (flags.has("all")) { tab("send"); type("send-to", "tpowm1q9x4f8t2mzk7ha2c0m3d9kq5wj8r6n4ptl0vyx3ceu7hgs2dacfk4e22acd"); $("send-all").click(); submit("send-1"); }
     if (flags.has("send2")) { tab("send"); type("send-to", "tpowm1q9x4f8t2mzk7ha2c0m3d9kq5wj8r6n4ptl0vyx3ceu7hgs2dacfk4e22acd"); type("send-amt", "25"); submit("send-1"); }
+    if (flags.has("tidy")) { await until(() => $("tidy-from") && st.tidy.plan, "plan"); $("set-tidy").click(); }
     if (flags.has("off")) { M.off = true; }
   }
 })();

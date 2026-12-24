@@ -632,3 +632,27 @@ func TestEvictCaughtIsDeterministic(t *testing.T) {
 		t.Fatalf("after evict: %d caught, want %d", len(f.caught), MaxCaughtKeys-1)
 	}
 }
+
+// One key that closed half of the blocks and two that share the rest: the heaviest is the first, and
+// without a quorum there is none.
+func TestQuorumLargest(t *testing.T) {
+	a, b, c := finalityKey(1), finalityKey(2), finalityKey(3)
+	w := window{}
+	for h := uint64(1); h <= 80; h++ {
+		switch (h / 2) % 4 {
+		case 0, 1:
+			w.mined(h, h, a)
+		case 2:
+			w.mined(h, h, b)
+		default:
+			w.mined(h, h, c)
+		}
+	}
+	q := quorumsOf(w)(60)
+	if q.Largest() != q.Weight(pubOf(a)) || q.Largest() <= q.Weight(pubOf(b)) || q.Largest() <= q.Weight(pubOf(c)) {
+		t.Fatalf("the heaviest key has %d of %d, the first one %d", q.Largest(), q.Total(), q.Weight(pubOf(a)))
+	}
+	if (*Quorum)(nil).Largest() != 0 {
+		t.Fatal("no quorum has a heaviest key")
+	}
+}

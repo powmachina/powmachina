@@ -1,33 +1,25 @@
 {{define "blocks.html"}}{{template "top" .}}
 {{$d := .Data}}
 <div class="scroll">
-<table>
+<table class="blocklist">
   <thead><tr>
-    <th>Height</th><th>Algorithm</th><th>Time</th><th class="num">Txs</th>
-    <th class="num">Output</th><th class="num">Size</th><th>Closed by</th><th>Hash</th>
+    <th>Height</th><th>Algorithm</th><th>Time</th>{{template "blockhead"}}
   </tr></thead>
   <tbody>
   {{range $d.Blocks}}
     <tr>
       <td class="mono"><a href="{{url "/block/"}}{{.Height}}">{{.Height}}</a></td>
       <td>{{template "lanetag" .Lane}}</td>
-      <td class="dim">{{time .Time}}</td>
-      {{if .Pending}}
-      <td class="num dim" colspan="3" title="the node has the header, the body has not arrived yet">body pending</td>
-      {{else}}
-      <td class="num">{{.TxCount}}</td>
-      <td class="num">{{cogsShort .ValueOutCogs}}</td>
-      <td class="num dim">{{bytes .Size}}</td>
-      {{end}}
-      <td>{{if .Payout}}{{template "miner" .Payout}}{{end}}</td>
-      <td class="mono dim"><a href="{{url "/block/"}}{{if .Pending}}{{.Height}}{{else}}{{.ID}}{{end}}">{{short .ID}}</a></td>
+      <td class="dim age"><span class="wide-only">{{time .Time}}</span><span class="phone-only">{{since .Time}}</span></td>
+      {{template "blockcells" .}}
     </tr>
   {{else}}
-    <tr><td colspan="8" class="dim">No blocks yet.</td></tr>
+    <tr><td colspan="9" class="dim">No blocks yet.</td></tr>
   {{end}}
   </tbody>
 </table>
 </div>
+{{template "blocknote"}}
 <div class="pager">
   {{if ge $d.Newer 0}}<a href="{{url "/blocks"}}?from={{$d.Newer}}">← newer</a>{{end}}
   {{if ge $d.Older 0}}<span class="spacer"></span><a href="{{url "/blocks"}}?from={{$d.Older}}">older →</a>{{end}}

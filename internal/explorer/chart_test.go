@@ -15,108 +15,110 @@ func series(lane string, base int64, step int64, vals ...string) HashrateLane {
 	return l
 }
 
-// The chart: two lanes with hashrates three orders of magnitude apart both have to fit into the image
-// (each band starts from its own lowest value) and the last value goes both next to the band and into the legend.
-func TestBuildChart(t *testing.T) {
-	c := BuildChart(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{
-		series("C", 1_800_000_000, 600, "12000", "15000", "14000"),
+// Every algorithm has its own chart with a linear axis from zero: the numbers differ by orders of
+// magnitude, and a rise by a half has to look like one.
+func TestHashrateCharts(t *testing.T) {
+	c := BuildHashrateCharts(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{
+		series("C", 1_800_000_000, 600, "10000", "15000", "14000"),
 		series("G", 1_800_000_000, 600, "900000000", "1100000000", "1050000000"),
 	}}, RangeByKey("6h"))
-	if c.Empty || len(c.Lines) != 2 {
-		t.Fatalf("the chart: empty=%v, %d bands", c.Empty, len(c.Lines))
+	if len(c.Charts) != 2 || c.Charts[0].Lane != "C" || c.Charts[1].Lane != "G" {
+		t.Fatalf("the charts: %+v", c.Charts)
 	}
-	// G is on top, C below it — both the drawing order and the order in the image.
-	if c.Lines[0].Lane != "G" || c.Lines[1].Lane != "C" {
-		t.Fatalf("the bands' order: %s, %s", c.Lines[0].Lane, c.Lines[1].Lane)
-	}
-	if c.Lines[0].Last != "1.0 GH/s" || c.Lines[1].Last != "14.0 kH/s" {
-		t.Fatalf("the last values: %q, %q", c.Lines[0].Last, c.Lines[1].Last)
-	}
-	// Every band's whole outline lies inside the drawing area.
-	for _, l := range c.Lines {
-		for _, p := range strings.Fields(l.Band) {
-			var x, y float64
-			if _, err := fmt.Sscanf(p, "%f,%f", &x, &y); err != nil {
-				t.Fatalf("point %q: %v", p, err)
-			}
-			if x < c.PadL-0.5 || x > c.W-c.PadR+0.5 || y < c.PadT-0.5 || y > c.H-c.PadB+0.5 {
-				t.Fatalf("point %s is outside the chart area", p)
-			}
-		}
-	}
-	// The bands do not overlap and not even the weaker one disappears: lane C has a steady hashrate in
-	// this series, and it still has to be at least bandMin of the area thick.
-	_, gBot := bandEdges(t, c.Lines[0])
-	cTop, cBot := bandEdges(t, c.Lines[1])
-	if gBot >= cTop {
-		t.Fatalf("the bands overlap: G ends at %.1f, C starts at %.1f", gBot, cTop)
-	}
-	plotH := c.H - c.PadT - c.PadB
-	if cBot-cTop < bandMin*plotH-0.5 {
-		t.Fatalf("lane C's band is %.1f thick, the minimum is %.1f", cBot-cTop, bandMin*plotH)
+	if c.Charts[0].Answer != "Now 14.0 kH/s" || c.Charts[1].Answer != "Now 1.0 GH/s" {
+		t.Fatalf("the last values: %q, %q", c.Charts[0].Answer, c.Charts[1].Answer)
 	}
 	if !strings.Contains(c.Span, "20 min") {
-		t.Fatalf("span %q", c.Span)
+		t.Fatalf("the span %q", c.Span)
 	}
-}
-
-// A lane that grew a hundredfold has to swell more than one that grew by a half — the bands share the
-// step of the scale, otherwise both would fill their whole thickness and look alike.
-func TestChartBandsShareTheStep(t *testing.T) {
-	c := BuildChart(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{
-		series("C", 1_800_000_000, 600, "4000", "5000", "6000"),
-		series("G", 1_800_000_000, 600, "4000", "40000", "400000"),
-	}}, RangeByKey("6h"))
-	swing := func(l ChartLine) float64 {
-		pts := strings.Fields(l.Band)
-		n := len(pts) / 2
-		at := func(i int) float64 {
-			var x, y float64
-			if _, err := fmt.Sscanf(pts[i], "%f,%f", &x, &y); err != nil {
-				t.Fatalf("point %q: %v", pts[i], err)
-			}
-			return y
+	for _, ch := range c.Charts {
+		if len(ch.SVGs) != 2 || ch.SVGs[0].Class != "wide" || ch.SVGs[1].Class != "narrow" {
+			t.Fatalf("%s: not a wide and a narrow image", ch.Lane)
 		}
-		// the outline runs along the top and back along the bottom
-		first := at(2*n-1) - at(0)
-		last := at(n) - at(n-1)
-		return last - first
+		for _, svg := range ch.SVGs {
+			seen := map[string]bool{}
+			for _, k := range svg.YTicks {
+				if seen[k.Label] {
+					t.Fatalf("two ticks read %q", k.Label)
+				}
+				seen[k.Label] = true
+			}
+			if svg.YTicks[0].Label != "0" || svg.YTicks[0].Pos != svg.B {
+				t.Fatalf("the axis does not start at zero: %+v", svg.YTicks[0])
+			}
+			for _, sh := range svg.Shapes {
+				for _, p := range pointsOf(t, sh.Points) {
+					if p[0] < svg.L-0.1 || p[0] > svg.R+0.1 || p[1] < svg.T-0.1 || p[1] > svg.B+0.1 {
+						t.Fatalf("a point at %v is outside the chart", p)
+					}
+				}
+			}
+		}
 	}
-	g, cpu := swing(c.Lines[0]), swing(c.Lines[1])
-	if g < 5*cpu || cpu <= 0 {
-		t.Fatalf("lane G grew 100x and its band by %.1f, lane C grew 1.5x and its band by %.1f", g, cpu)
+	svg := c.Charts[0].SVGs[0]
+	p := pointsOf(t, svg.Shapes[0].Points)
+	if ratio := (svg.B - p[1][1]) / (svg.B - p[0][1]); math.Abs(ratio-1.5) > 0.02 {
+		t.Fatalf("10 to 15 kH/s is drawn as a rise to %.2f times the height", ratio)
 	}
 }
 
-// bandEdges returns a band's highest and lowest point.
-func bandEdges(t *testing.T, l ChartLine) (float64, float64) {
+func pointsOf(t *testing.T, s string) [][2]float64 {
 	t.Helper()
-	top, bot := math.Inf(1), math.Inf(-1)
-	for _, p := range strings.Fields(l.Band) {
+	var out [][2]float64
+	for _, p := range strings.Fields(s) {
 		var x, y float64
 		if _, err := fmt.Sscanf(p, "%f,%f", &x, &y); err != nil {
 			t.Fatalf("point %q: %v", p, err)
 		}
-		top, bot = math.Min(top, y), math.Max(bot, y)
+		out = append(out, [2]float64{x, y})
 	}
-	return top, bot
+	return out
+}
+
+// The text next to a pressed 6H says 6 hours: the first and the last point always lie a little
+// inside the range, and that used to read "last 5 hours".
+func TestChartSpanMatchesTheSwitch(t *testing.T) {
+	for _, r := range ChartRanges {
+		l := HashrateLane{Lane: "G"}
+		n := int64(100)
+		for i := range n {
+			l.Points = append(l.Points, HashratePoint{T: 1_800_000_000 + int64(r.Span.Seconds())*i/n, HS: "1000"})
+		}
+		if got, want := BuildHashrateCharts(HashrateSeries{Lanes: []HashrateLane{l}}, r).Span, "last "+FormatDuration(r.Span); got != want {
+			t.Errorf("%s: %q, want %q", r.Label, got, want)
+		}
+	}
 }
 
 // A short range has to have different labels on the x axis — otherwise three identical times stand there.
 func TestChartXLabelsDiffer(t *testing.T) {
-	c := BuildChart(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{
+	c := BuildHashrateCharts(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{
 		series("G", 1_800_000_000, 20, "100", "120", "110", "130"),
 	}}, RangeByKey("1h"))
-	if c.XTicks[0].Label == c.XTicks[2].Label {
-		t.Fatalf("identical x axis labels: %q", c.XTicks[0].Label)
+	for span := int64(600); span < 40*365*86400; span = span * 3 / 2 {
+		for _, n := range []int{4, 6} {
+			ticks := timeTicks(1_800_000_000, 1_800_000_000+span, n, func(t int64) float64 { return float64(t) }, 0, 1e12)
+			// 12:00 may come twice, but with a date in between.
+			for i := 1; i < len(ticks); i++ {
+				if ticks[i].Label == ticks[i-1].Label {
+					t.Fatalf("span %d s: two neighbours read %q", span, ticks[i].Label)
+				}
+			}
+			if len(ticks) == 0 || len(ticks) > n {
+				t.Fatalf("span %d s: %d ticks, at most %d", span, len(ticks), n)
+			}
+		}
+	}
+	if len(c.Charts) != 1 {
+		t.Fatal("no chart out of a minute")
 	}
 }
 
 // One point is not a series — the chart is not drawn.
 func TestChartNeedsTwoPoints(t *testing.T) {
-	c := BuildChart(HashrateSeries{Lanes: []HashrateLane{series("G", 1_800_000_000, 60, "100")}},
+	c := BuildHashrateCharts(HashrateSeries{Lanes: []HashrateLane{series("G", 1_800_000_000, 60, "100")}},
 		RangeByKey("6h"))
-	if !c.Empty {
+	if len(c.Charts) != 0 {
 		t.Fatal("a chart out of one point")
 	}
 }
@@ -130,8 +132,8 @@ func TestChartRangeTrimsOldPoints(t *testing.T) {
 	for i := range 181 { // exactly 3 h
 		l.Points = append(l.Points, HashratePoint{T: base + int64(i)*60, HS: "1000"})
 	}
-	full := BuildChart(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{l}}, RangeByKey("6h"))
-	hour := BuildChart(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{l}}, RangeByKey("1h"))
+	full := BuildHashrateCharts(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{l}}, RangeByKey("6h"))
+	hour := BuildHashrateCharts(HashrateSeries{WindowBlocks: 12, Lanes: []HashrateLane{l}}, RangeByKey("1h"))
 	if !strings.Contains(full.Span, "3 hours") {
 		t.Fatalf("the whole range: %q", full.Span)
 	}

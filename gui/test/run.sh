@@ -15,7 +15,7 @@ cp -r "$ROOT/src/." "$T/"; cp "$ROOT/test/mock.js" "$ROOT/test/drive.js" "$T/"
 sed -i 's#<script src="app.js"></script>#<script src="mock.js"></script><script src="app.js"></script><script src="drive.js"></script>#' "$T/index.html"
 fail=0
 if command -v node >/dev/null; then node "$ROOT/test/qr.test.js" || fail=1; else echo "qr.test.js skipped — no node"; fi
-for suite in t-all t-outage t-create,fresh t-restore,fresh; do
+for suite in t-all t-tidy,manycoins t-outage t-create,fresh t-restore,fresh; do
 	out=$("$BROWSER" --headless=new --disable-gpu --user-data-dir="$T/profile-$suite" --virtual-time-budget=20000 \
 		--dump-dom "file://$T/index.html#$suite" 2>/dev/null | tr -d '\r')
 	title=$(printf '%s' "$out" | grep -o '<title>[^<]*' | sed 's/<title>//')

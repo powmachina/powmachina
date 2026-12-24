@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -125,6 +126,37 @@ func TestInboundEvictionProtectsDiversity(t *testing.T) {
 	}
 	if evicted.Addr.IP.String() != "5.9.100.7" {
 		t.Fatalf("the youngest connection in the group should be evicted, evicted %v", evicted.Addr.IP)
+	}
+}
+
+// Full slots with one peer from each network: a newcomer from another network is refused, nobody
+// loses a slot to it. Otherwise the evicted peer reconnects, evicts the next one, and so on forever.
+func TestFullInboundDoesNotChurn(t *testing.T) {
+	cfg := DefaultManagerConfig()
+	cfg.MaxInbound = 10
+	m := NewManager(cfg, fixedMan(), 1)
+	dropped := 0
+	m.Drop = func(Address) { dropped++ }
+	for i := range 10 {
+		if _, err := m.Add(NewPeer(addr(fmt.Sprintf("45.%d.0.1", 10+i), 8333), PeerInbound)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 10 {
+		if _, err := m.Add(NewPeer(addr(fmt.Sprintf("77.%d.0.1", 10+i), 8333), PeerInbound)); !errors.Is(err, ErrSlotsFull) {
+			t.Fatalf("newcomer %d: %v, want ErrSlotsFull", i, err)
+		}
+	}
+	// A second peer of a network already present has even less of a claim.
+	if _, err := m.Add(NewPeer(addr("45.10.0.2", 8333), PeerInbound)); !errors.Is(err, ErrSlotsFull) {
+		t.Fatalf("a second peer of one network: %v, want ErrSlotsFull", err)
+	}
+	if dropped != 0 || m.Count(PeerInbound) != 10 {
+		t.Fatalf("%d peers dropped, %d left", dropped, m.Count(PeerInbound))
+	}
+	m.SetMaxInbound(11)
+	if _, err := m.Add(NewPeer(addr("77.10.0.1", 8333), PeerInbound)); err != nil {
+		t.Fatalf("a raised cap should let one more in: %v", err)
 	}
 }
 

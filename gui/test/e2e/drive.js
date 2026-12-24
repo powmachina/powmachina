@@ -165,6 +165,33 @@
     await until(async () => (await destBal()).toFixed(8) === (0.01 + Number(arrives)).toFixed(8), "everything arrives", 30000);
     ok((await destBal()).toFixed(8) === (0.01 + Number(arrives)).toFixed(8), `the other wallet received exactly what was shown: ${await destBal()}`);
 
+    // ---- merge: three small payments come in, one coin is left, and only the fee is gone
+    await rpc("walletpassphrase", ["another password", 60], "dest");
+    for (let i = 0; i < 3; i++) await rpc("sendtoaddress", [addr, "0.00300000"], "dest");
+    await rpc("walletlock", [], "dest");
+    await mine(1, dest.address);
+    const unspent = () => rpc("listunspent", [1], "e2e");
+    await until(async () => (await unspent()).length === 3, "three small coins", 30000);
+    const had = Number((await rpc("getbalances", [], "e2e")).mine.trusted);
+    ok(!visible("tidy"), "three coins are not worth a recommendation");
+    tab("settings"); await until(() => !$("set-tidy").disabled, "Merge can be opened", 90000);
+    $("set-tidy").click(); await until(() => visible("tidy-check"), "the merge check");
+    ok($("tidy-from").textContent === "3" && $("tidy-to").textContent === "1", "3 coins into 1");
+    const tidyFee = num($("tidy-fee").textContent);
+    type("tidy-pass", "wrong"); submit("tidy-check");
+    await until(() => /isn't right/.test($("m-tidy").textContent), "the wrong password is answered");
+    ok((await unspent()).length === 3, "a wrong password joins nothing");
+    type("tidy-pass", PASS); submit("tidy-check"); submit("tidy-check");
+    await until(() => visible("tidy-done"), "joined", 30000);
+    await mine(1, dest.address);
+    await until(async () => (await unspent()).length === 1, "one coin", 30000);
+    const left = await unspent();
+    ok(left.length === 1 && left[0].address === addr, "one coin is left, on the wallet's own address");
+    ok((had - Number(left[0].amount)).toFixed(8) === Number(tidyFee).toFixed(8), `only the fee that was shown is gone: ${tidyFee}`);
+    ok((await rpc("getwalletinfo", [], "e2e")).unlocked_until === 0, "the wallet is locked again after merging");
+    tab("activity"); await until(() => /Moved within your wallet/.test($("act-list").textContent), "the entry in the activity", 30000);
+    ok(/Moved within your wallet/.test($("act-list").textContent), "Activity says the coins moved within the wallet");
+
     // ---- addresses and their names
     tab("receive"); await wait(500);
     type("addr-label", "mining rig"); submit("addr-new");
