@@ -51,19 +51,43 @@ jobs:
   # The GPU plugin for Linux. Compiling needs no card — only running does, and that happens on a
   # self-hosted runner with one. The architecture list has to match cuda-windows.yml, or a release
   # runs on a different set of cards depending on the system it was built for.
+  #
+  # Two toolkits (plugin/build.sh says why): the per-epoch kernels are compiled to PTX by CUDA 13.0,
+  # which driver 580 reads, and the plugin itself by the toolkit it is verified with on cards.
+  # cuda-windows.yml packs the kernels the same way.
+  linux-epoch-pack:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pack the per-epoch kernels
+        working-directory: machinahash-cuda
+        run: STAGE=ptx IN_BUILD=1 plugin/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: epoch-pack-linux
+          path: machinahash-cuda/plugin/epoch_pack.h
+          if-no-files-found: error
+          retention-days: 1
+
   linux-plugin:
+    needs: linux-epoch-pack
     runs-on: ubuntu-latest
     container: nvidia/cuda:13.4.3-devel-ubuntu24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: epoch-pack-linux
+          path: machinahash-cuda/plugin
       - name: Build libpowm-cuda.so
         working-directory: machinahash-cuda
         run: |
           set -eux
-          # The build script itself, so the release is built the way a workstation builds it: the
-          # per-epoch kernels are compiled to PTX and packed into the plugin there. Its architecture
-          # list is the default one, sm_75 through sm_120 and the PTX.
-          IN_BUILD=1 plugin/build.sh
+          # The build script itself, so the release is built the way a workstation builds it, over
+          # the kernels linux-epoch-pack packed. Its architecture list is the default one, sm_75
+          # through sm_120 and the PTX.
+          STAGE=link IN_BUILD=1 plugin/build.sh
           # Nothing newer than glibc 2.34, or it does not load on Ubuntu 22.04 and HiveOS.
           max=$(objdump -T bin/libpowm-cuda.so | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
           [ "${max#GLIBC_2.}" -le 34 ] || { echo "the plugin needs $max, newer than 2.34"; exit 1; }

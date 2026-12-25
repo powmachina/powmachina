@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"strings"
 	"sync"
@@ -109,27 +110,68 @@ func (f *fakeNode) SubmitAttestation(a chain.Attestation) error {
 	return nil
 }
 
-// A device's job carries the heaviest Sharepool weight its stratum target still meets: every share
-// it sends is a Sharepool share, worth as much as it can be.
-func TestDeviceWeightFollowsItsTarget(t *testing.T) {
+// A device's target is always the target of a Sharepool weight, the one nearest to what vardiff
+// wants: the chain credits a share with the work of its weight, so a target between two weights
+// would be work done and not paid.
+func TestShareStepIsTheNearestWeight(t *testing.T) {
 	bits := uint32(0x1d00ffff)
-	tpl := &work.Template{Bits: fmt.Sprintf("%08x", bits)}
-	for w := uint8(0); w <= chain.MaxShareWeight; w++ {
+	step := func(w uint8) *big.Int {
 		st, _ := chain.ShareTarget(bits, w)
-		if got := deviceWeight(tpl, st); got != w {
+		return new(big.Int).SetBytes(st[:])
+	}
+	for w := uint8(0); w <= chain.MaxShareWeight; w++ {
+		got, target, ok := shareStep(bits, step(w))
+		if !ok || got != w || target.Cmp(step(w)) != 0 {
 			t.Fatalf("a device exactly at the target of weight %d got weight %d", w, got)
 		}
 	}
-	block, _ := chain.CompactToTarget(bits)
-	if got := deviceWeight(tpl, block); got != chain.MaxShareWeight {
+	for w := uint8(0); w < chain.MaxShareWeight; w++ {
+		// 1.3× harder than a step is still that step; 1.5× harder is the next one (the line is at √2)
+		near := new(big.Int).Div(new(big.Int).Mul(step(w), big.NewInt(10)), big.NewInt(13))
+		far := new(big.Int).Div(new(big.Int).Mul(step(w), big.NewInt(10)), big.NewInt(15))
+		if got, _, _ := shareStep(bits, near); got != w {
+			t.Fatalf("a target 1.3× harder than weight %d got weight %d", w, got)
+		}
+		if got, _, _ := shareStep(bits, far); got != w+1 {
+			t.Fatalf("a target 1.5× harder than weight %d got weight %d", w, got)
+		}
+	}
+	block, _ := chain.CompactToBig(bits)
+	if got, target, _ := shareStep(bits, block); got != chain.MaxShareWeight || target.Cmp(step(chain.MaxShareWeight)) != 0 {
 		t.Fatalf("a device at the block's target got weight %d", got)
 	}
-	var easiest [32]byte
-	for i := range easiest {
-		easiest[i] = 0xff
-	}
-	if got := deviceWeight(tpl, easiest); got != 0 {
+	if got, target, _ := shareStep(bits, maxTarget); got != 0 || target.Cmp(step(0)) != 0 {
 		t.Fatalf("a device on an easier target than any share got weight %d", got)
+	}
+}
+
+// Every job of a node that takes shares asks for exactly the work the chain will credit, whatever
+// vardiff did to the target in between.
+func TestJobTargetIsItsShareTarget(t *testing.T) {
+	node := newCheapNode()
+	c, _ := loggedIn(t, node)
+	st := c.lanes[mh.LaneG]
+	shares := 0
+	for i := range 300 {
+		c.mu.Lock()
+		// windows of every length: the target is pushed both ways, by factors that are not powers of two
+		st.since, st.shares = time.Now().Add(-time.Duration(31+i*7%900)*time.Second), 1+i*13%97
+		c.vardiffLocked(st)
+		c.mu.Unlock()
+		c.pushJob(mh.LaneG)
+		c.mu.Lock()
+		j := st.jobs[len(st.jobs)-1].Job
+		c.mu.Unlock()
+		if !j.Shares {
+			continue
+		}
+		shares++
+		if j.Target != j.ShareTarget {
+			t.Fatalf("job %d asks for target %x and is paid as %x", i, j.Target, j.ShareTarget)
+		}
+	}
+	if shares == 0 {
+		t.Fatal("no job with shares")
 	}
 }
 

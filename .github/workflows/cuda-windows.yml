@@ -71,10 +71,42 @@ env:
   NVRTC_FLAGS: ${{ inputs.nvrtc && '-DPOWM_NVRTC nvrtc_static.lib nvrtc-builtins_static.lib nvptxcompiler_static.lib user32.lib ws2_32.lib' || '' }}
 
 jobs:
+  # The per-epoch kernels, compiled to PTX and packed into plugin/epoch_pack.h — by CUDA 13.0 and on
+  # Linux, for both systems. The driver compiles PTX on the card and reads none newer than its own
+  # toolkit writes: from 13.4 the kernels were PTX 9.4 and driver 580, the oldest the docs ask for,
+  # refused every one of them. The DLL itself stays on the toolkit below: a DLL compiled whole by
+  # 13.0.3 hashed wrong on an RTX 4080. PTX is text and the same on both systems, so release.yml
+  # packs it the same way for the .so (plugin/build.sh, STAGE=ptx, which also checks the version).
+  # The NVRTC build compiles its kernel on the card and takes none of this.
+  epoch-pack:
+    if: ${{ !inputs.nvrtc }}
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pack the per-epoch kernels
+        working-directory: machinahash-cuda
+        run: STAGE=ptx IN_BUILD=1 plugin/build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: epoch-pack-${{ inputs.artifact || 'powm-cuda-windows-x64' }}
+          path: machinahash-cuda/plugin/epoch_pack.h
+          if-no-files-found: error
+          retention-days: 1
+
   build:
+    needs: epoch-pack
+    # epoch-pack is skipped for the NVRTC build, and a skipped need would skip this job too.
+    if: ${{ !cancelled() && (needs.epoch-pack.result == 'success' || needs.epoch-pack.result == 'skipped') }}
     runs-on: ${{ inputs.runner || 'windows-2022' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !inputs.nvrtc }}
+        with:
+          name: epoch-pack-${{ inputs.artifact || 'powm-cuda-windows-x64' }}
+          path: machinahash-cuda/plugin
 
       # The whole toolkit, silently. Compiling needs no card.
       - name: CUDA toolkit
@@ -99,27 +131,14 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           if not exist bin mkdir bin
           nvcc --version || exit /b 1
-          rem The main plugin carries the per-epoch kernels of plugin\epoch_ops.h, each compiled to PTX
-          rem and packed into plugin\epoch_pack.h, as plugin/build.sh does. The NVRTC build compiles
-          rem its kernel on the card instead and takes none of this.
-          setlocal enabledelayedexpansion
+          rem The main plugin carries the per-epoch kernels of plugin\epoch_ops.h as plugin\epoch_pack.h,
+          rem which the epoch-pack job made. The NVRTC build compiles its kernel on the card instead.
           set PACK_FLAG=
           if not "%NVRTC_FLAGS%"=="" goto :link
-          if not exist bin\epoch mkdir bin\epoch
-          cl /nologo /O2 /std:c++17 /EHsc /Fobin\epoch\ /Febin\epoch\pack.exe tools\pack.cpp || exit /b 1
-          set N=
-          for /f "tokens=3" %%n in ('findstr /b /c:"#define PMC_EPOCH_COUNT " plugin\epoch_ops.h') do set N=%%n
-          if "!N!"=="" (echo PMC_EPOCH_COUNT not found in plugin\epoch_ops.h& exit /b 1)
-          set /a LAST=!N!-1
-          set PTX=
-          for /l %%e in (0,1,!LAST!) do (
-            nvcc -O3 -std=c++17 -ptx -arch=compute_75 -DMH_EPOCH_INDEX=%%e -o bin\epoch\e%%e.ptx plugin\epoch_kernel.cu || exit /b 1
-            set PTX=!PTX! bin\epoch\e%%e.ptx
-          )
-          bin\epoch\pack.exe plugin\epoch_pack.h !PTX! || exit /b 1
+          if not exist plugin\epoch_pack.h (echo plugin\epoch_pack.h is missing& exit /b 1)
           set PACK_FLAG=-DPOWM_EPOCH_PACK
           :link
-          nvcc -O3 -std=c++17 %GENCODE% !PACK_FLAG! ^
+          nvcc -O3 -std=c++17 %GENCODE% %PACK_FLAG% ^
             -shared -cudart static -o bin\%OUT_DLL% plugin\powm_cuda.cu %NVRTC_FLAGS% || exit /b 1
           dumpbin /nologo /exports bin\%OUT_DLL% > bin\exports.txt || exit /b 1
           dumpbin /nologo /dependents bin\%OUT_DLL%

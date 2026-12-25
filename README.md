@@ -57,7 +57,7 @@ An ordinary PC from the last ten years or so is enough.
 | | |
 |---|---|
 | CPU | any 64-bit x86 processor (x86-64). Hardware AES (AES-NI, in most CPUs since about 2010–2011) makes lane C several times faster; without it the miner still runs. |
-| RAM | **4 GB** to mine on the CPU (the miner holds the 2 GiB RandomX dataset), **8 GB** with your own node next to it (the node takes about 0.3–0.9 GiB, the system needs its share too). `--light` mines without the dataset, but orders of magnitude slower. |
+| RAM | **4 GB** to mine on the CPU (the miner holds the 2 GiB RandomX dataset), plus what your own node takes if it runs next to it: a light node about 0.3–0.9 GB, so **8 GB** together; a full node about 4 GB, and about 7 GB for half an hour at an epoch change (once in 6.9 days), so **16 GB** together. A light node takes no shares: mining through it pays only for the blocks you find. `--light` mines without the dataset, but orders of magnitude slower. |
 | GPU (optional) | NVIDIA from the GTX 10xx series (Pascal) on, AMD from the RX 5000 series (RDNA) on. The lane G DAG is 1 GiB at the start and grows by 4 MiB per epoch (~a week): about 2 GiB after five years, never more than 8 GiB. |
 | System | Windows 10 or 11 (64-bit), or 64-bit Linux with glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+, Fedora 35+, RHEL 9+). Anything else: build from source. |
 

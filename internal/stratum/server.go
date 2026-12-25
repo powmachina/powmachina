@@ -366,11 +366,16 @@ var maxTarget = new(big.Int).Sub(two256, big.NewInt(1))
 
 type laneState struct {
 	target *big.Int // the share target (larger = easier)
-	jobs   []*issued
-	shares int
-	since  time.Time
-	paused bool
-	work   workWindow // the expected hashes of the recent shares (a hashrate estimate)
+	// On a node that takes shares the target is always one of the Sharepool's own (shareStep):
+	// stepBits is the block the step was taken on (0 = the node takes no shares), weight the
+	// share weight of the step.
+	stepBits uint32
+	weight   uint8
+	jobs     []*issued
+	shares   int
+	since    time.Time
+	paused   bool
+	work     workWindow // the expected hashes of the recent shares (a hashrate estimate)
 }
 
 // workWindow is the work of the shares of the last ten minutes, in slots of half a minute. The
@@ -876,6 +881,7 @@ func (c *sconn) pushJobSince(id mh.Lane, since time.Time) {
 	payout := c.payout
 	finKey := c.finKey
 	var target [32]byte
+	var weight uint8
 	if err == nil {
 		blockN := new(big.Int).SetBytes(t.Target[:])
 		if st.target == nil {
@@ -883,7 +889,17 @@ func (c *sconn) pushJobSince(id mh.Lane, since time.Time) {
 			st.target = new(big.Int).Lsh(blockN, 8)
 		}
 		st.target = clampTarget(st.target, blockN, easiestTarget(&t.Template, t.Bits, c.s.b.Params()))
+		st.stepBits, st.weight = 0, 0
+		if t.Template.TakesShares {
+			// The chain pays a share by its weight, a power of two, so the device gets the target
+			// of a weight and nothing in between: at a target between two of them it would do
+			// the work of its own target and be paid for the easier one below it.
+			if w, step, ok := shareStep(t.Bits, st.target); ok {
+				st.target, st.stepBits, st.weight = step, t.Bits, w
+			}
+		}
 		st.target.FillBytes(target[:])
+		weight = st.weight
 	}
 	c.mu.Unlock()
 	var j *work.Job
@@ -894,7 +910,7 @@ func (c *sconn) pushJobSince(id mh.Lane, since time.Time) {
 		if finKey != nil && key != "" {
 			key = hex.EncodeToString(finKey[:])
 		}
-		j, err = t.BuildShares(payout, deviceWeight(&t.Template, target), key)
+		j, err = t.BuildShares(payout, weight, key)
 	}
 	c.mu.Lock()
 	if errors.Is(err, work.ErrTipNotApplied) && len(st.jobs) > 0 {
@@ -915,7 +931,9 @@ func (c *sconn) pushJobSince(id mh.Lane, since time.Time) {
 	}
 	st.paused = false
 	j.ID = fmt.Sprintf("%s%x", id, c.s.seq.Add(1))
-	j.Target = target
+	if !j.Shares {
+		j.Target = target // with shares it is the share target of the job's weight already
+	}
 	st.jobs = append(st.jobs, &issued{Job: j, seen: map[uint64]struct{}{}})
 	if len(st.jobs) > 8 {
 		st.jobs = st.jobs[len(st.jobs)-8:]
@@ -985,21 +1003,31 @@ func (c *sconn) badAttestation(msg string) *Error {
 	return &Error{ErrCodeInvalid, msg}
 }
 
-// deviceWeight is the Sharepool weight of a device's job: the heaviest whose target every share at
-// the device's stratum `target` still meets, so that each of them is a Sharepool share and counts
-// for as much as it can. A device on an easier target than the lightest share gets weight 0, and
-// only its shares that meet it go on.
-func deviceWeight(t *work.Template, target [32]byte) uint8 {
-	bits, err := work.ParseBits(t.Bits)
+// shareStep is the Sharepool share target nearest to the target vardiff wants, and its weight. The
+// chain knows the weights 0 to MaxShareWeight, each twice as hard as the one before, and credits a
+// share with the work of its weight; a device held at a target of its own between two of them was
+// credited with 50 to 100 % of what it did. "Nearest" is by ratio: the step is at most √2 off
+// what vardiff asked for, so a share comes every 0.7 to 1.4 of the interval wanted.
+func shareStep(bits uint32, want *big.Int) (uint8, *big.Int, bool) {
+	easier, err := chain.ShareTarget(bits, 0)
 	if err != nil {
-		return chain.MaxShareWeight
+		return 0, nil, false
 	}
-	for w := chain.MaxShareWeight; w > 0; w-- {
-		if st, err := chain.ShareTarget(bits, uint8(w)); err == nil && mh.MeetsTarget(&target, &st) {
-			return uint8(w)
+	e := new(big.Int).SetBytes(easier[:])
+	for w := uint8(1); w <= chain.MaxShareWeight; w++ {
+		harder, err := chain.ShareTarget(bits, w)
+		if err != nil {
+			return 0, nil, false
 		}
+		h := new(big.Int).SetBytes(harder[:])
+		// want is nearer to the easier of the two when want² ≥ easier × harder. Two weights with
+		// one target (a chain so easy that every hash is a share of both) are the heavier one.
+		if e.Cmp(h) != 0 && new(big.Int).Mul(want, want).Cmp(new(big.Int).Mul(e, h)) >= 0 {
+			return w - 1, e, true
+		}
+		e = h
 	}
-	return 0
+	return chain.MaxShareWeight, e, true
 }
 
 // easiestTarget is the easiest share target a device may get. On a node that takes shares it is
@@ -1175,6 +1203,16 @@ func (c *sconn) vardiffLocked(st *laneState) bool {
 		st.target.Set(maxTarget) // the block's own bounds come with the next template (clampTarget)
 	}
 	st.shares, st.since = 0, time.Now()
+	if st.stepBits != 0 {
+		// The device sits on a Sharepool step: a new job is worth sending only when the step
+		// changes. Left at f alone, a device whose right target lies between two steps would get
+		// a new job after every window for the same target.
+		if w, step, ok := shareStep(st.stepBits, st.target); ok {
+			changed := w != st.weight
+			st.target, st.weight = step, w
+			return changed
+		}
+	}
 	return f < 0.9 || f > 1.1
 }
 
