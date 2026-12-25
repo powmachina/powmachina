@@ -425,11 +425,19 @@ extern "C" PMC_API void pmc_destroy(void *p) {
     delete c;
 }
 
+// A small decimal number from the environment, -1 when it is not one. Not atoi: glibc 2.38 and newer
+// turn it into __isoc23_strtol, and a plugin built there would not load on Ubuntu 22.04 or HiveOS.
+static int env_small(const char *v) {
+    int n = 0, digits = 0;
+    for (; *v >= '0' && *v <= '9' && digits < 4; v++, digits++) n = n * 10 + (*v - '0');
+    return digits == 0 || *v ? -1 : n;
+}
+
 // POWM_GPU_FULL8=0..8 fixes the share of full DAG reads instead of measuring it; -1 = measure.
 static int env_full8() {
     const char *v = getenv("POWM_GPU_FULL8");
     if (!v || !*v) return -1;
-    int f = atoi(v);
+    int f = env_small(v);
     return f < 0 || f > 8 ? -1 : f;
 }
 
@@ -437,7 +445,7 @@ static int env_full8() {
 static int env_rows() {
     const char *v = getenv("POWM_GPU_ROWS");
     if (!v || !*v) return -1;
-    int r = atoi(v);
+    int r = env_small(v);
     return r == 16 || r == 8 ? r : -1;
 }
 
@@ -446,7 +454,7 @@ static int env_rows() {
 static int env_mem() {
     const char *v = getenv("POWM_GPU_MEM");
     if (!v || !*v) return -1;
-    int m = atoi(v);
+    int m = env_small(v);
     return m < 0 || m > 8 ? -1 : m;
 }
 

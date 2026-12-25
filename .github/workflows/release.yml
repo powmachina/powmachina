@@ -64,6 +64,9 @@ jobs:
           # per-epoch kernels are compiled to PTX and packed into the plugin there. Its architecture
           # list is the default one, sm_75 through sm_120 and the PTX.
           IN_BUILD=1 plugin/build.sh
+          # Nothing newer than glibc 2.34, or it does not load on Ubuntu 22.04 and HiveOS.
+          max=$(objdump -T bin/libpowm-cuda.so | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
+          [ "${max#GLIBC_2.}" -le 34 ] || { echo "the plugin needs $max, newer than 2.34"; exit 1; }
           # The same check the Windows job makes: a plugin that loads but exports nothing is the
           # failure that looks like "no card found".
           for s in pmc_abi pmc_device_count pmc_device_info pmc_create pmc_destroy \
