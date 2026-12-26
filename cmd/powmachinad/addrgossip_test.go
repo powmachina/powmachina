@@ -127,3 +127,135 @@ func TestFullDagNodeSwapsALightPeer(t *testing.T) {
 		t.Fatalf("a light node has no reason to swap, yet %d outbound peers", got)
 	}
 }
+
+// closedPort is a loopback address nothing listens on.
+func closedPort(t *testing.T) p2p.Address {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp := ln.Addr().(*net.TCPAddr)
+	ln.Close()
+	return p2p.Address{IP: tcp.IP, Port: uint16(tcp.Port), LastSeen: time.Now()}
+}
+
+// connectedTo says whether the node has a connection to the address.
+func connectedTo(n *Node, a p2p.Address) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_, ok := n.conns[a.String()]
+	return ok
+}
+
+// An address that claims the full DAG is a claim of whoever gossiped it. A peer that is
+// connected and works is not given up for one: the replacement is dialled first, and when
+// nothing answers there the light peer stays.
+func TestSwapKeepsTheLightPeerWhenTheReplacementIsDead(t *testing.T) {
+	light, lightAddr, stopLight := listeningNode(t)
+	defer stopLight()
+	light.epochs.full.Store(false)
+
+	client := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer client.Close()
+	client.addrs.Add(lightAddr, net.ParseIP("88.198.113.1"))
+	if err := client.FillOutboundOnce(p2p.PeerOutboundFull); err != nil {
+		t.Fatal(err)
+	}
+
+	dead := closedPort(t)
+	dead.Services = p2p.ServiceFullNode | p2p.ServiceFullDag
+	gossiper := p2p.NewPeer(p2p.Address{IP: net.ParseIP("45.83.104.1"), Port: 27696}, p2p.PeerInbound)
+	client.acceptAddrs(gossiper, []p2p.Address{dead})
+	if !knows(client, dead, p2p.ServiceFullDag) {
+		t.Fatal("setup: the gossiped address was not filed with its claimed services")
+	}
+
+	// As often as the outbound loop would come round to it.
+	for i := 0; i < 5; i++ {
+		client.swapForFullDag()
+		if !connectedTo(client, lightAddr) || client.peers.Count(p2p.PeerOutboundFull) != 1 {
+			t.Fatalf("round %d: the light peer was given up for an address nothing answers on", i)
+		}
+	}
+	if knows(client, dead, p2p.ServiceFullDag) {
+		t.Fatal("an address that failed every dial is still offered for the services it was said to have")
+	}
+}
+
+// The same when the replacement answers and turns out to hold no full DAG: the handshake
+// decides, and the light peer that was there stays.
+func TestSwapKeepsTheLightPeerWhenTheReplacementIsLight(t *testing.T) {
+	light, lightAddr, stopLight := listeningNode(t)
+	defer stopLight()
+	light.epochs.full.Store(false)
+	liar, liarAddr, stopLiar := listeningNode(t)
+	defer stopLiar()
+	liar.epochs.full.Store(false)
+
+	client := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer client.Close()
+	client.addrs.Add(lightAddr, net.ParseIP("88.198.113.1"))
+	if err := client.FillOutboundOnce(p2p.PeerOutboundFull); err != nil {
+		t.Fatal(err)
+	}
+	claimed := liarAddr
+	claimed.Services = p2p.ServiceFullNode | p2p.ServiceFullDag
+	client.addrs.Add(claimed, net.ParseIP("45.83.104.1"))
+
+	client.swapForFullDag()
+	if !connectedTo(client, lightAddr) {
+		t.Fatal("the light peer was given up for a peer that holds no full DAG either")
+	}
+	if connectedTo(client, liarAddr) || client.peers.Count(p2p.PeerOutboundFull) != 1 {
+		t.Fatalf("the replacement without the full DAG was kept: %d outbound peers", client.peers.Count(p2p.PeerOutboundFull))
+	}
+	if knows(client, liarAddr, p2p.ServiceFullDag) {
+		t.Fatal("the address kept the claimed services after its handshake")
+	}
+}
+
+// A dial that went to an address for its claimed services and failed is followed by an
+// ordinary pick, so claims nothing answers on cannot take every turn of the outbound loop.
+func TestDeadFullDagClaimsDoNotTakeEveryDial(t *testing.T) {
+	light, lightAddr, stopLight := listeningNode(t)
+	defer stopLight()
+	light.epochs.full.Store(false)
+
+	client := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer client.Close()
+	gossiper := p2p.NewPeer(p2p.Address{IP: net.ParseIP("45.83.104.1"), Port: 27696}, p2p.PeerInbound)
+	dead := closedPort(t)
+	dead.Services = p2p.ServiceFullNode | p2p.ServiceFullDag
+	client.acceptAddrs(gossiper, []p2p.Address{dead, lightAddr})
+
+	for i := 0; i < 40 && !connectedTo(client, lightAddr); i++ {
+		_ = client.FillOutboundOnce(p2p.PeerOutboundFull)
+	}
+	if !connectedTo(client, lightAddr) {
+		t.Fatal("forty dials and none went to the address that answers")
+	}
+}
+
+// The pick after a failed dial for the service is the ordinary one, and the one after that
+// looks for the service again.
+func TestOutboundPickAlternatesAfterAFailedFullDagDial(t *testing.T) {
+	client := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer client.Close()
+	dead := closedPort(t)
+	dead.Services = p2p.ServiceFullNode | p2p.ServiceFullDag
+	client.addrs.Add(dead, net.ParseIP("45.83.104.1"))
+
+	if _, forServices, err := client.outboundCandidate(p2p.PeerOutboundFull); err != nil || !forServices {
+		t.Fatalf("setup: the first pick should go for the service: %v (%v)", forServices, err)
+	}
+	if err := client.FillOutboundOnce(p2p.PeerOutboundFull); err == nil {
+		t.Fatal("setup: the dial of a closed port went through")
+	}
+	if _, forServices, err := client.outboundCandidate(p2p.PeerOutboundFull); err != nil || forServices {
+		t.Fatalf("the pick after a failed dial for the service went for the service again (%v)", err)
+	}
+	if _, forServices, err := client.outboundCandidate(p2p.PeerOutboundFull); err != nil || !forServices {
+		t.Fatalf("the pick after the ordinary one should go for the service: %v (%v)", forServices, err)
+	}
+}

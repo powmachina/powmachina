@@ -33,6 +33,7 @@ type fakeNode struct {
 	nodeKey string
 	due     map[[32]byte]dueAttest
 	atts    []chain.Attestation
+	attErr  error // what SubmitAttestation answers instead of taking the signature
 	// takesShares / noBlock go into the templates (a full-DAG node; a lane the rotation blocks).
 	takesShares, noBlock bool
 	// notApplied: the node has a new tip's header and not yet its body (work.ErrTipNotApplied).
@@ -106,6 +107,9 @@ func (f *fakeNode) AttestDue(key [32]byte) (uint64, [32]byte, bool) {
 func (f *fakeNode) SubmitAttestation(a chain.Attestation) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.attErr != nil {
+		return f.attErr
+	}
 	f.atts = append(f.atts, a)
 	return nil
 }

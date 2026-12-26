@@ -1,6 +1,8 @@
 package store
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -64,4 +66,56 @@ func (s *Store) InvalidIDs() ([][32]byte, error) {
 		out = append(out, id)
 	}
 	return out, it.Error()
+}
+
+// Marks made under other rules.
+//
+// A mark is the verdict of the binary that made it. A node that met the first block of a new
+// rule on the old release marked it invalid — rightly, by the rules it had — and after the
+// upgrade the mark was still there: every header of the upgraded chain grew out of an invalid
+// block and the node stood at the fork height for good, with nothing but deleting the datadir
+// to get it out. So the marks are kept together with a fingerprint of the rules they were made
+// under, and a binary with other rules does not take them over.
+
+// ReconsiderInvalid drops every mark when `rules` is not the fingerprint the marks were made
+// under, and records `rules` for the marks to come. It returns how many it dropped. The bodies
+// went with the marks, so the blocks are downloaded and checked again — and marked again if
+// they still fail.
+//
+// A datadir from before the fingerprint was kept has none: its marks are dropped once.
+func (s *Store) ReconsiderInvalid(rules []byte) (int, error) {
+	stored, err := s.get(keyRules)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return 0, err
+	}
+	if err == nil && bytes.Equal(stored, rules) {
+		return 0, nil
+	}
+	return s.clearInvalid(rules)
+}
+
+// ClearInvalid drops every mark whatever rules it was made under — the operator's way out when a
+// block was refused for a reason that has passed. It returns how many it dropped.
+func (s *Store) ClearInvalid() (int, error) { return s.clearInvalid(nil) }
+
+// clearInvalid drops the marks and, with `rules` given, records the fingerprint in the same write.
+func (s *Store) clearInvalid(rules []byte) (int, error) {
+	ids, err := s.InvalidIDs()
+	if err != nil {
+		return 0, err
+	}
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := batch.DeleteRange([]byte{prefixInvalid}, []byte{prefixInvalid + 1}, nil); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	if rules != nil {
+		if err := batch.Set(keyRules, rules, nil); err != nil {
+			return 0, fmt.Errorf("store: %w", err)
+		}
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	return len(ids), nil
 }

@@ -229,12 +229,31 @@ func (s *Server) loadWallet(a args) (any, error) {
 		}
 		return map[string]any{"name": name, "already_loaded": true}, nil
 	}
-	w, err := wallet.Open(path, pass, s.params())
-	if err != nil {
-		if errors.Is(err, wallet.ErrWrongPassword) {
-			return nil, &rpcError{codeWrongPassphrase, err.Error()}
+	// The same limit on wrong attempts as for a loaded wallet, kept by the file: unloadwallet needs no
+	// password, so without it unloading a wallet would turn loadwallet into a way to guess its
+	// password with no wait.
+	lim := s.limitFor(path, false)
+	var w *wallet.Wallet
+	var openErr error
+	right, err := lim.try(func() passVerdict {
+		w, openErr = wallet.Open(path, pass, s.params())
+		switch {
+		case openErr == nil:
+			return passRight
+		case errors.Is(openErr, wallet.ErrWrongPassword):
+			return passWrong
 		}
-		return nil, &rpcError{codeWalletError, err.Error()}
+		return passUnjudged
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !right {
+		if errors.Is(openErr, wallet.ErrWrongPassword) {
+			s.keepLimit(path, lim)
+			return nil, &rpcError{codeWrongPassphrase, openErr.Error()}
+		}
+		return nil, &rpcError{codeWalletError, openErr.Error()}
 	}
 	if err := s.AddWallet(name, w); err != nil {
 		return nil, &rpcError{codeWalletError, err.Error()}

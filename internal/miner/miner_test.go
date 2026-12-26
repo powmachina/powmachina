@@ -63,7 +63,9 @@ func (f *fakeNode) SubmitBlock(b *chain.Block) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if b.Header.PrevBlock != f.tip {
-		return errors.New("stale")
+		// The node's own answer, as over RPC: a refusal, not a request that got lost. A plain error
+		// here would have the miner push the late block again for seconds.
+		return fmt.Errorf("%w: stale", nodeclient.ErrRPC)
 	}
 	f.got = append(f.got, b)
 	f.tip, f.height = b.Header.ID(), uint64(b.Header.Height)

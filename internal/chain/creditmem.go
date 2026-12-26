@@ -46,6 +46,9 @@ func (m *memCredits) CreditsUnder(prefix [32]byte, depth, max int) ([]CreditEntr
 }
 
 func (m *memCredits) CreditNode(prefix [32]byte, depth int) ([32]byte, bool, error) {
+	if depth < 0 || depth >= creditDepth {
+		return [32]byte{}, false, nil // no node below the leaves
+	}
 	h, ok := m.nodes[CreditNodeKey{uint8(depth), prefix}]
 	return h, ok, nil
 }

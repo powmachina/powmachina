@@ -104,6 +104,14 @@ func main() {
 			die(logger, "%s has no genesis yet — this build cannot mine it", params.Name)
 		}
 		cl.Finality = openFinalityKey(*finKey, params.Name, gen.ID(), logger)
+		// The key signs the heights the server names, so it is held to what the clock allows the
+		// chain. Regtest has no pace to hold it to: there a block is found as fast as it is hashed.
+		if cl.Finality != nil && params.Name != chain.RegTest.Name {
+			cl.Finality.SetPace(gen.Timestamp(), chain.BlockTime, nil)
+		}
+		if w := plainPoolWarning(*pool, cl.Finality != nil); w != "" {
+			logger.Print(w)
+		}
 		feed = cl
 		mode = "stratum " + *pool
 	} else {
@@ -146,7 +154,18 @@ func main() {
 	if err := m.Run(feed, quit); err != nil {
 		die(logger, "%v", err)
 	}
-	logger.Printf("stopped — accepted %d, rejected %d, blocks %d", m.Accepted.Load(), m.Rejected.Load(), m.Blocks.Load())
+	logger.Printf("stopped — %s", tally(m))
+}
+
+// tally is the miner's counts for the status lines. It begins the way it always has — "accepted N,
+// rejected N, blocks N" — for whatever reads those lines; the solutions that came too late follow,
+// and the ones never sent because the other side did not answer, when there are any.
+func tally(m *miner.Miner) string {
+	s := fmt.Sprintf("accepted %d, rejected %d, blocks %d, stale %d", m.Accepted.Load(), m.Rejected.Load(), m.Blocks.Load(), m.Stale.Load())
+	if n := m.Dropped.Load(); n > 0 {
+		s += fmt.Sprintf(", dropped %d", n)
+	}
+	return s
 }
 
 // report prints the speed every 30 s, per device.
@@ -174,8 +193,7 @@ func report(m *miner.Miner, logger *log.Logger, quit <-chan struct{}, cpu bool, 
 				}
 			}
 			lastT = now
-			logger.Printf("speed %s | accepted %d, rejected %d, blocks %d", strings.Join(parts, ", "),
-				m.Accepted.Load(), m.Rejected.Load(), m.Blocks.Load())
+			logger.Printf("speed %s | %s", strings.Join(parts, ", "), tally(m))
 		}
 	}
 }
@@ -266,6 +284,18 @@ func nodeHint(err error, params chain.NetParams) string {
 		"    powmachinad%s -rpc 127.0.0.1:%d\n\n"+
 		"The node inside the desktop wallet cannot be mined against — run powmachinad on its own,\n"+
 		"or mine to a pool with --pool.", network, params.RPCPort)
+}
+
+// plainPoolWarning is what the miner says once at the start when its own finality key goes over a
+// connection without TLS ("" otherwise). The key signs the blocks the server asks for, and on such
+// a connection whoever sits between the miner and the pool can ask in the server's place. An address
+// without a scheme is dialled as plain TCP too (stratum.Client).
+func plainPoolWarning(pool string, ownKey bool) string {
+	if !ownKey || strings.HasPrefix(pool, "stratum+ssl://") || strings.HasPrefix(pool, "stratum+tls://") {
+		return ""
+	}
+	return "WARNING: the connection to the pool is not encrypted, and the miner signs with its own finality key what the pool asks for — " +
+		"somebody on the path could ask the key to sign too; use stratum+ssl:// where the pool has it, or --finality-key=none"
 }
 
 // openFinalityKey opens (or makes) the miner's own finality key for stratum. A key that cannot be

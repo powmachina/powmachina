@@ -377,20 +377,32 @@ func (m *AddrMan) Select(triedOnly bool) (Address, error) {
 	return Address{}, ErrNoAddresses
 }
 
-// SelectServices picks an address that was seen with every service in `want`, from either table,
-// skipping those `skip` names. Like Select it picks a bucket first and an address inside it, only
-// among the buckets that hold a match: whoever claims a service for a thousand addresses from one
-// /16 still has only that network's buckets.
+// selectFailLimit is how many failed dials in a row put an address aside: Sample leaves such an
+// unverified address out of a getaddr answer, and SelectServices stops offering it.
+const selectFailLimit = 3
+
+// SelectServices picks an address that was seen with every service in `want`, skipping those
+// `skip` names. Like Select it picks a bucket first and an address inside it, only among the
+// buckets that hold a match: whoever claims a service for a thousand addresses from one /16
+// still has only that network's buckets.
+//
+// The two tables do not weigh the same here. The services of a tried address come from its own
+// handshake; those of the others are what the peer that named them said, and saying costs
+// nothing. So a tried address that matches is picked before any claim, and a claim that failed
+// selectFailLimit dials is not offered again — otherwise anybody who gossips addresses nothing
+// answers on, with the service set, has them dialled for as long as they stay in the table. A
+// tried address that keeps failing is no longer ahead of the claims, but stays in the choice:
+// it did answer once.
 func (m *AddrMan) SelectServices(want uint64, skip func(Address) bool) (Address, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var buckets [][]string
-	collect := func(tables []map[string]bool) {
+	collect := func(tables []map[string]bool, ok func(*entry) bool) [][]string {
+		var buckets [][]string
 		for i := range tables {
 			var match []string
 			for k := range tables[i] {
 				e := m.byKey[k]
-				if e.addr.Services&want == want && (skip == nil || !skip(e.addr)) {
+				if e.addr.Services&want == want && ok(e) && (skip == nil || !skip(e.addr)) {
 					match = append(match, k)
 				}
 			}
@@ -398,14 +410,30 @@ func (m *AddrMan) SelectServices(want uint64, skip func(Address) bool) (Address,
 				buckets = append(buckets, match)
 			}
 		}
+		return buckets
 	}
-	collect(m.tried[:])
-	collect(m.newB[:])
+	buckets := collect(m.tried[:], func(e *entry) bool { return e.attempts < selectFailLimit })
+	if len(buckets) == 0 {
+		buckets = collect(m.tried[:], func(e *entry) bool { return e.attempts >= selectFailLimit })
+		buckets = append(buckets, collect(m.newB[:], func(e *entry) bool { return e.attempts < selectFailLimit })...)
+	}
 	if len(buckets) == 0 {
 		return Address{}, ErrNoAddresses
 	}
 	b := buckets[randInt(len(buckets))]
 	return m.byKey[b[randInt(len(b))]].addr, nil
+}
+
+// Any says whether the addrman holds an address `ok` accepts.
+func (m *AddrMan) Any(ok func(Address) bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.byKey {
+		if ok(e.addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // Sample is what the node answers a `getaddr` with: random addresses, leaving out onion ones and
@@ -415,7 +443,7 @@ func (m *AddrMan) Sample(max int) []Address {
 	m.mu.Lock()
 	all := make([]Address, 0, len(m.byKey))
 	for _, e := range m.byKey {
-		if e.addr.Onion != "" || e.addr.IP == nil || (!e.tried && e.attempts >= 3) {
+		if e.addr.Onion != "" || e.addr.IP == nil || (!e.tried && e.attempts >= selectFailLimit) {
 			continue
 		}
 		all = append(all, e.addr)

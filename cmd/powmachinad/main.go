@@ -57,6 +57,7 @@ func main() {
 	addrIndex := flag.Bool("addrindex", false, "keep an address index and balances; the explorer needs it")
 	anchors := flag.String("anchors", "", "file with anchor peers (restored after a restart)")
 	addnode := flag.String("addnode", "", "peer addresses, comma separated (host:port)")
+	reconsiderInvalid := flag.Bool("reconsider-invalid", false, "forget which blocks this datadir has marked invalid and check them again when they are offered; for a node that refused a block for a reason that has passed. Use it for one start and take it out again: left in a unit file or a script it clears the marks at every start")
 	allowPrivate := flag.Bool("allow-private", false, "allow connecting to private networks (10/8, 192.168/16, …) — for a closed deployment of your own; on the public network this looks like scanning and providers lock servers for it")
 	maxInbound := flag.Int("max-inbound", p2p.DefaultManagerConfig().MaxInbound, "how many incoming peer connections the node keeps; more costs upload and memory")
 	snapshotDir := flag.String("snapshot-dir", "", "directory the RPC method savesnapshot writes a copy of the running chain into; on the datadir's filesystem it is quick and takes little space; empty = the method is off")
@@ -158,7 +159,7 @@ func main() {
 		params.NoRetarget = true
 		log.Printf("regtest: difficulty pinned to the floor (-fixed-difficulty)")
 	}
-	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom, *snapshotDir, *maxInbound)
+	runNode(params, *listenAddr, *connectAddr, *rpcAddr, *stratumAddr, *stratumPay, *mineAddr, *anchors, *addnode, *datadir, *blockSrc, *serveBlocks, *metrics, *nodeName, *banList, dagMode, *serveBudget, *mine, *txIndex, *addrIndex, *allowPrivate, *geoipPath, *geoipIgnore, *degradeOnFork, proxyFrom, *snapshotDir, *maxInbound, *reconsiderInvalid)
 }
 
 // networkFlags picks the network: mainnet without a flag, -testnet or -regtest otherwise.
@@ -179,7 +180,7 @@ const maxInboundLimit = 1024
 
 func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAddr, stratumPay, mineAddr, anchorsPath, addnode, datadir,
 	blockSrc, serveBlocks, metricsAddr, nodeName, banList string, dag dagMode, serveBudgetMiB int64, mine int,
-	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix, snapshotDir string, maxInbound int) {
+	txIndex, addrIndex, allowPrivate bool, geoipPath, geoipIgnore string, degradeOnFork bool, stratumProxyFrom []netip.Prefix, snapshotDir string, maxInbound int, reconsiderInvalid bool) {
 	genesis := chain.Genesis(params)
 	if genesis == nil {
 		log.Fatalf("network %s has no genesis", params.Name)
@@ -199,6 +200,13 @@ func runNode(params chain.NetParams, listenAddr, connectAddr, rpcAddr, stratumAd
 		// Regtest and mainnet must not share a directory — InitGenesis would refuse it, but
 		// it is better not to hand it to them at all.
 		dir = filepath.Join(dir, params.Name)
+		if reconsiderInvalid {
+			dropped, err := clearInvalidMarks(dir)
+			if err != nil {
+				log.Fatalf("datadir %s: -reconsider-invalid: %v", dir, err)
+			}
+			log.Printf("-reconsider-invalid: %d blocks are no longer marked invalid, they are checked again when a peer offers them", dropped)
+		}
 		var height uint64
 		var err error
 		var movedTo string

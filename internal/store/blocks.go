@@ -50,7 +50,17 @@ func (s *Store) Tip() (Tip, error) {
 // block outside the chain — and `Restore` then loaded, from that index, a chain assembled out of two
 // branches after a restart. The index is set by `SetActiveBranch`, called by whoever knows what the
 // branch looks like (HeaderChain).
-func (s *Store) PutHeader(h *chain.Header) error {
+func (s *Store) PutHeader(h *chain.Header) error { return s.PutHeaderSeen(h, 0) }
+
+// PutHeaderSeen is PutHeader with the time the node accepted the header, in unix seconds by its own
+// clock (chain.HeaderChain.SeenAt). Both go down in one batch. Zero or less writes no time and leaves
+// one that is there alone.
+//
+// The time is the chain's to decide, the storage only keeps it: MESS defends a branch for as long as
+// the node has held it, and after a restart it has to be the same length of time as before. A header
+// stored without one — every header of a datadir from before this was kept — is read back as not
+// recorded, and the chain then goes by the header's own time.
+func (s *Store) PutHeaderSeen(h *chain.Header, seen int64) error {
 	id := h.ID()
 	hdr := h.Serialize()
 	batch := s.db.NewBatch()
@@ -58,7 +68,26 @@ func (s *Store) PutHeader(h *chain.Header) error {
 	if err := batch.Set(keyWithID(prefixHeader, id), hdr[:], nil); err != nil {
 		return fmt.Errorf("store: %w", err)
 	}
+	if seen > 0 {
+		var v [8]byte
+		binary.BigEndian.PutUint64(v[:], uint64(seen))
+		if err := batch.Set(keyWithID(prefixSeen, id), v[:], nil); err != nil {
+			return fmt.Errorf("store: %w", err)
+		}
+	}
 	return batch.Commit(pebble.Sync)
+}
+
+// Seen returns when the node accepted a header, as PutHeaderSeen stored it. It is false when no
+// time was stored; a record of the wrong length is read as none, not as an error — the node starts
+// either way, with the header's own time in its place.
+func (s *Store) Seen(id [32]byte) (int64, bool) {
+	v, err := s.get(keyWithID(prefixSeen, id))
+	if err != nil || len(v) != 8 {
+		return 0, false
+	}
+	seen := int64(binary.BigEndian.Uint64(v))
+	return seen, seen > 0
 }
 
 // BranchEntry is one height of the active branch.

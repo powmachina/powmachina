@@ -152,6 +152,11 @@ func (n *Node) settledBy(id [32]byte, h *chain.Header) ([][32]byte, error) {
 // the way, is not that peer's fault.
 var errBadShare = errors.New("a share that is invalid on any branch")
 
+// errNoPayout: the share names the all-zero program, the address of nobody — an unset field of a
+// miner, mostly. Its work would be credited where no key can take it out, so the node neither
+// pools nor relays it. A rule of this node only: a block that settles such a share is a block.
+var errNoPayout = errors.New("the share pays the all-zero program — set the payout address")
+
 // errLightNode: the node runs without the full DAG and verifies no shares (-dag=full does).
 var errLightNode = errors.New("this node verifies no shares — it runs without the full DAG (-dag=full)")
 
@@ -177,6 +182,9 @@ func (n *Node) acceptShare(s *chain.Share, from, origin string) (err error) {
 	if n.shares.Has(s.ID()) {
 		known = true
 		return nil
+	}
+	if s.Commit.Payout == ([32]byte{}) {
+		return errNoPayout
 	}
 	hash, err := n.chain.CheckShare(s, n.sharePoW.via(epochHasher{c: n.epochs}))
 	if errors.Is(err, chain.ErrUnknownParent) {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"testing"
+	"time"
 
 	"powmachina/internal/mh"
 )
@@ -129,6 +130,12 @@ func extendReal(t *testing.T, hc *HeaderChain, parent *Header, n int, secs uint3
 	return out, moved, nil
 }
 
+// liveClock makes the chain's clock follow the time of its tip: every block arrives when it was
+// mined, as on a node that never left the network. The chain calls the clock under its own lock.
+func liveClock(hc *HeaderChain) {
+	hc.now = func() time.Time { return time.Unix(int64(hc.tip.header.Time), 0) }
+}
+
 // A tip that turns out to be unusable goes one block back, not to a branch the reorg rules refused.
 func TestAnUnusableTipKeepsTheReorgRules(t *testing.T) {
 	for _, tc := range []struct {
@@ -141,6 +148,7 @@ func TestAnUnusableTipKeepsTheReorgRules(t *testing.T) {
 			w := window{}.mined(1, 400, a)
 			f := NewFinalityState([32]byte{})
 			hc := NewHeaderChain(RegTest, RegtestGenesis(), f)
+			liveClock(hc)
 			common, _, err := extendReal(t, hc, RegtestGenesis(), 100, 30, 0)
 			if err != nil {
 				t.Fatal(err)

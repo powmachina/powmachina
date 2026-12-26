@@ -19,9 +19,11 @@ import (
 // Several loops, each solving a different thing:
 //
 //	outbound — fills the missing outbound connections, always into a different network group
+//	manual   — keeps the -addnode peers connected, whatever the slots and groups say
 //	feeler   — tries one unverified address every two minutes and hangs up
 //	anchors  — after a restart, connects first to the peers that proved themselves
 //	ping     — keeps idle connections alive and hangs up on those that do not answer
+//	stall    — says so when the tip has not moved for too long (stall.go)
 //	bodies   — pulls block bodies according to the header manifest (bodysync.go)
 //
 // The feeler is a defence against an eclipse attack: an attacker floods the addrman with
@@ -31,8 +33,24 @@ import (
 
 // connectTo opens a connection, finishes the handshake and files the peer into a slot.
 func (n *Node) connectTo(addr p2p.Address, kind p2p.PeerKind) (*p2p.Conn, *p2p.Peer, error) {
-	hostport := fmt.Sprintf("%s:%d", addr.IP, addr.Port)
-	conn, err := p2p.Dial(hostport, n.params.Magic)
+	conn, peer, err := n.handshakeWith(addr, kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := n.admitPeer(peer); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	return conn, peer, nil
+}
+
+// handshakeWith opens a connection and finishes the handshake. The peer is in no slot yet:
+// whoever needs to see what the other side is before making room for it (swapForFullDag)
+// stops here and files it with admitPeer.
+func (n *Node) handshakeWith(addr p2p.Address, kind p2p.PeerKind) (*p2p.Conn, *p2p.Peer, error) {
+	// addr.String() is net.JoinHostPort: an IPv6 address goes in brackets, which the bare
+	// "%s:%d" left out, so no IPv6 peer could be dialed.
+	conn, err := p2p.Dial(addr.String(), n.params.Magic)
 	if err != nil {
 		n.addrs.Attempt(addr)
 		return nil, nil, err
@@ -50,15 +68,29 @@ func (n *Node) connectTo(addr p2p.Address, kind p2p.PeerKind) (*p2p.Conn, *p2p.P
 		return nil, nil, err
 	}
 	n.notePeerClock(remote)
-	if _, err := n.peers.Add(peer); err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-	// The connection went all the way through — the address is verified, with the services the
-	// peer has now, not those somebody said it had.
-	addr.Services = remote.Services
-	n.addrs.Good(addr)
 	return conn, peer, nil
+}
+
+// admitPeer files a peer whose handshake is finished into a slot of its kind.
+func (n *Node) admitPeer(peer *p2p.Peer) error {
+	if _, err := n.peers.Add(peer); err != nil {
+		return err
+	}
+	n.noteVerified(peer)
+	return nil
+}
+
+// noteVerified records in the addrman that a connection to the peer went all the way through
+// — the address is verified, with the services the peer has now, not those somebody said it
+// had. A manual peer stays out of the addrman: it may be private, and nothing private may
+// spread from there.
+func (n *Node) noteVerified(peer *p2p.Peer) {
+	if peer.Kind == p2p.PeerManual {
+		return
+	}
+	addr := peer.Addr
+	addr.Services = peer.Version.Services
+	n.addrs.Good(addr)
 }
 
 // markSelfOrAttempt records a failed attempt — and when the node connected to itself, it
@@ -100,15 +132,23 @@ func (n *Node) FeelerOnce() error {
 }
 
 // outboundCandidate picks the address for a new outbound connection. A full connection of a node
-// that holds the full DAG goes to a peer like it first, while it has fewer than fullDagPeers.
-func (n *Node) outboundCandidate(kind p2p.PeerKind) (p2p.Address, error) {
+// that holds the full DAG goes to a peer like it first, while it has fewer than fullDagPeers;
+// `forServices` says the address was picked that way.
+//
+// Not twice in a row when the first dial failed. The pick prefers a claimed service to any other
+// address, and most claims are hearsay: with enough of them leading nowhere every dial would go
+// to one and the slots would stay empty. After a failed dial of that kind the next pick is the
+// ordinary one, so at least every other dial is.
+func (n *Node) outboundCandidate(kind p2p.PeerKind) (addr p2p.Address, forServices bool, err error) {
 	if kind == p2p.PeerOutboundFull && n.epochs.isFull() &&
-		n.peers.CountServices(p2p.PeerOutboundFull, p2p.ServiceFullDag) < fullDagPeers {
+		n.peers.CountServices(p2p.PeerOutboundFull, p2p.ServiceFullDag) < fullDagPeers &&
+		!n.fullDagDialFailed.Swap(false) {
 		if addr, err := n.peers.SelectOutboundServices(kind, p2p.ServiceFullDag); err == nil {
-			return addr, nil
+			return addr, true, nil
 		}
 	}
-	return n.peers.SelectOutboundCandidate(kind)
+	addr, err = n.peers.SelectOutboundCandidate(kind)
+	return addr, false, err
 }
 
 // MaintainOutbound fills the missing outbound connections.
@@ -117,39 +157,91 @@ func (n *Node) outboundCandidate(kind p2p.PeerKind) (p2p.Address, error) {
 // once the full ones were, they would never come about on a small network — and those are
 // exactly where the anchor peers that protect the node across a restart come from.
 func (n *Node) MaintainOutbound() {
-	n.keepPrivatePeers()
+	n.keepManualPeers(time.Now())
 	cfg := p2p.DefaultManagerConfig()
 	if n.peers.Count(p2p.PeerOutboundFull) < cfg.MaxOutboundFull {
-		_ = n.FillOutboundOnce(p2p.PeerOutboundFull)
+		n.noteDial(n.FillOutboundOnce(p2p.PeerOutboundFull))
 	} else {
 		n.swapForFullDag()
 	}
 	if n.peers.Count(p2p.PeerOutboundBlock)+n.peers.Count(p2p.PeerAnchor) < cfg.MaxOutboundBlock {
-		_ = n.FillOutboundOnce(p2p.PeerOutboundBlock)
+		n.noteDial(n.FillOutboundOnce(p2p.PeerOutboundBlock))
 	}
+	n.reportDials(time.Now())
 }
 
 // FillOutboundOnce fills one missing outbound connection of the given kind.
 func (n *Node) FillOutboundOnce(kind p2p.PeerKind) error {
-	addr, err := n.outboundCandidate(kind)
+	addr, forServices, err := n.outboundCandidate(kind)
 	if err != nil {
 		return err
 	}
-	return n.connectOutbound(addr, kind)
+	if err := n.connectOutbound(addr, kind); err != nil {
+		if forServices {
+			n.fullDagDialFailed.Store(true)
+		}
+		return fmt.Errorf("%v: %w", addr.IP, err)
+	}
+	return nil
 }
 
-// keepPrivatePeers reconnects the -addnode peers on private addresses (Bootstrap). The addrman
-// does not take those on a public network, so nothing else would ever dial them.
-func (n *Node) keepPrivatePeers() {
-	for _, addr := range n.privatePeers {
+// manualPeer is one -addnode peer and when it is to be dialled next.
+type manualPeer struct {
+	addr p2p.Address
+	// next is the earliest time of the next dial, wait the pause that led to it.
+	next time.Time
+	wait time.Duration
+	// up is when the last dial succeeded; cleared once the connection is seen gone and the
+	// pause has been set by how long it lasted.
+	up time.Time
+}
+
+const (
+	// manualRetryMax is the longest pause between two dials of a manual peer.
+	manualRetryMax = 5 * time.Minute
+	// manualSettled is how long a connection to a manual peer has to last for the next dial to
+	// start without a pause again. A peer that hangs up right after the handshake is not up.
+	manualSettled = time.Minute
+)
+
+// keepManualPeers reconnects the -addnode peers (Bootstrap). Nothing else dials them: they are
+// not in the addrman, they do not take one of the outbound slots and the rule of one connection
+// per network group does not apply to them — the operator named them, and a node whose only
+// way to the network they are must not lose them to a random pick.
+//
+// A peer that does not answer is dialled with a growing pause, up to manualRetryMax.
+func (n *Node) keepManualPeers(now time.Time) {
+	for _, p := range n.manualPeers {
 		n.mu.Lock()
-		_, connected := n.conns[addr.String()]
+		_, connected := n.conns[p.addr.String()]
 		n.mu.Unlock()
 		if connected {
 			continue
 		}
-		if err := n.connectOutbound(addr, p2p.PeerOutboundFull); err != nil && !errors.Is(err, errNodeClosing) {
-			log.Printf("private peer %s unreachable: %v", addr, err)
+		if !p.up.IsZero() {
+			if now.Sub(p.up) >= manualSettled {
+				p.wait, p.next = 0, time.Time{}
+			}
+			p.up = time.Time{}
+		}
+		if now.Before(p.next) {
+			continue
+		}
+		p.wait *= 2
+		if p.wait < p2p.OutboundInterval {
+			p.wait = p2p.OutboundInterval
+		}
+		if p.wait > manualRetryMax {
+			p.wait = manualRetryMax
+		}
+		p.next = now.Add(p.wait)
+		switch err := n.connectOutbound(p.addr, p2p.PeerManual); {
+		case err == nil:
+			p.up = now
+		case errors.Is(err, errNodeClosing):
+			return
+		default:
+			log.Printf("manual peer %s unreachable: %v — the next attempt in %s", p.addr, err, p.wait)
 		}
 	}
 }
@@ -160,6 +252,12 @@ func (n *Node) connectOutbound(addr p2p.Address, kind p2p.PeerKind) error {
 	if err != nil {
 		return err
 	}
+	return n.serveOutbound(addr, conn, peer, kind)
+}
+
+// serveOutbound takes over a connection whose peer is in its slot: it greets the peer and
+// reads from it until the connection ends.
+func (n *Node) serveOutbound(addr p2p.Address, conn *p2p.Conn, peer *p2p.Peer, kind p2p.PeerKind) error {
 	n.addConn(addr, conn, peer)
 	if !n.addLive(conn) {
 		n.removeConn(addr)
@@ -175,18 +273,20 @@ func (n *Node) connectOutbound(addr p2p.Address, kind p2p.PeerKind) error {
 	if err := n.RequestHeaders(conn); err != nil {
 		log.Printf("the headers request failed: %v", err)
 	}
-	if kind == p2p.PeerOutboundFull {
+	if kind == p2p.PeerOutboundFull || kind == p2p.PeerManual {
 		n.greetAddrs(conn)
 	}
 
 	if !n.goTracked(func() {
+		var why string
 		defer func() {
 			n.removeConn(addr)
 			n.removeLive(conn)
 			n.peers.Remove(addr)
 			conn.Close()
+			n.logDisconnect(peer, why)
 		}()
-		n.readLoop(conn, peer, p2p.OutboundPeerLimits())
+		why = n.readLoop(conn, peer, p2p.OutboundPeerLimits())
 	}) {
 		n.removeConn(addr)
 		n.peers.Remove(addr)
@@ -243,6 +343,7 @@ func (n *Node) StartNetwork(stop <-chan struct{}) {
 	n.startLoop(stop, p2p.OutboundInterval, n.MaintainOutbound)
 	n.startLoop(stop, p2p.FeelerInterval, func() { _ = n.FeelerOnce() })
 	n.startLoop(stop, p2p.PingInterval, func() { n.PingPeers(time.Now()) })
+	n.startLoop(stop, stallCheckEvery, func() { n.warnStalled(time.Now()) })
 	n.goTracked(func() { n.bodyLoop(stop) })
 	n.startLoop(stop, poolExpireInterval, func() { n.expirePools(time.Now()) })
 	go n.writeBanListLoop(stop)
@@ -361,11 +462,12 @@ func (n *Node) ConnectAnchors(path string) {
 	}
 }
 
-// Bootstrap fills the addrman: the manually given addresses first, then the network's DNS seeds.
+// Bootstrap takes the manually given addresses and fills the addrman from the network's seeds.
 //
-// The manual ones take precedence on purpose — whoever entered them knows who they trust, and
-// there is no point pushing them towards the seeds. The seeds are only asked when the node has
-// nowhere else to start from.
+// The manual ones do not go to the addrman. There they would be a few entries among everything
+// gossip brings, picked at random or not at all — and on a closed network, where every node is
+// in one /16, all but one would be refused for sharing a group. They are kept connected on
+// their own instead (keepManualPeers): whoever entered them knows who they trust.
 func (n *Node) Bootstrap(ctx context.Context, manual []string) {
 	for _, hostport := range manual {
 		host, portStr, err := net.SplitHostPort(strings.TrimSpace(hostport))
@@ -385,19 +487,19 @@ func (n *Node) Bootstrap(ctx context.Context, manual []string) {
 		}
 		for _, ip := range ips {
 			addr := p2p.Address{IP: ip, Port: uint16(port), LastSeen: time.Now()}
-			if !p2p.Dialable(addr, n.addrs.AllowPrivate) {
-				// A private address on a public network: a sibling in the operator's own VPN.
-				// It stays out of the addrman — nothing private may spread from there — and is
-				// kept connected on its own (keepPrivatePeers).
-				n.privatePeers = append(n.privatePeers, addr)
-				log.Printf("peer %s added, kept connected as a private peer", hostport)
+			if port == 0 || ip.IsUnspecified() || ip.IsMulticast() {
+				log.Printf("invalid peer address %q", hostport)
 				continue
 			}
-			// The source is the address itself — a manually given peer has no business influencing other peers' buckets.
-			n.addrs.Add(addr, ip)
-			log.Printf("peer %s added", hostport)
+			n.manualPeers = append(n.manualPeers, &manualPeer{addr: addr})
+			log.Printf("peer %s added, kept connected as a manual peer", hostport)
 		}
 	}
+	manualAddrs := make([]p2p.Address, 0, len(n.manualPeers))
+	for _, p := range n.manualPeers {
+		manualAddrs = append(manualAddrs, p.addr)
+	}
+	n.peers.SetManual(manualAddrs)
 
 	if len(n.params.DNSSeeds) == 0 && len(n.params.FixedSeeds) == 0 {
 		return // the network has no seeds (regtest) — the node relies on -connect or -addnode

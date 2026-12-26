@@ -76,7 +76,10 @@ func (s *Store) RestoreWithProgress(hc *chain.HeaderChain, progress func(uint64,
 		if err != nil {
 			return 0, fmt.Errorf("store: the header at height %d is missing: %w", h, err)
 		}
-		if err := hc.LoadHeader(hdr); err != nil {
+		// With the time the node first accepted it, if one was kept: the chain is as long held
+		// after a restart as it was before.
+		seen, _ := s.Seen(id)
+		if err := hc.LoadHeaderSeen(hdr, seen); err != nil {
 			switch {
 			case errors.Is(err, chain.ErrDuplicate):
 			case errors.Is(err, chain.ErrInvalidAncestor):

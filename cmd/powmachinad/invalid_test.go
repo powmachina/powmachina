@@ -3,12 +3,14 @@ package main
 import (
 	"crypto/rand"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
 	"powmachina/internal/chain"
 	"powmachina/internal/mh"
 	"powmachina/internal/p2p"
+	"powmachina/internal/store"
 )
 
 // mineBlockWith builds a block on the given node's tip with the supplied transactions and
@@ -213,4 +215,125 @@ func TestInvalidBranchSurvivesRestart(t *testing.T) {
 	if _, err := again.chain.AddHeader(bad.Header, nil); !errors.Is(err, chain.ErrInvalidAncestor) {
 		t.Fatalf("the header was accepted again after the restart: %v", err)
 	}
+}
+
+// -reconsider-invalid: the operator drops the marks by hand and the node starts without them.
+func TestReconsiderInvalidFlagDropsTheMarks(t *testing.T) {
+	dir := t.TempDir()
+	if n, err := clearInvalidMarks(dir); err != nil || n != 0 {
+		t.Fatalf("a datadir that does not exist yet: %d (%v)", n, err)
+	}
+	src := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer src.Close()
+	if err := src.MineBlocks(2); err != nil {
+		t.Fatal(err)
+	}
+	node, _, err := OpenNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedBranch(t, node, src, 1, 2)
+	bad := mineBlockWith(t, src, []*chain.Tx{spendNothing()})
+	peer := p2p.NewPeer(p2p.Address{}, p2p.PeerInbound)
+	if _, err := node.acceptHeaders(peer, []*chain.Header{bad.Header}); err != nil {
+		t.Fatal(err)
+	}
+	if err := node.acceptBlock(peer, bad); err != nil {
+		t.Fatal(err)
+	}
+	if !node.chain.IsInvalid(bad.Header.ID()) {
+		t.Fatal("the block is not marked invalid")
+	}
+	node.Close()
+
+	if n, err := clearInvalidMarks(dir); err != nil || n != 1 {
+		t.Fatalf("dropped %d marks (%v), want 1", n, err)
+	}
+	again, height, err := OpenNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile, dir)
+	if err != nil {
+		t.Fatalf("the restart failed: %v", err)
+	}
+	defer again.Close()
+	// The header is a header like any other again: the tip of the headers, with its body to come.
+	if height != 3 || again.chain.IsInvalid(bad.Header.ID()) {
+		t.Fatalf("headers at %d, still marked: %v", height, again.chain.IsInvalid(bad.Header.ID()))
+	}
+	if tip, err := again.store.Tip(); err != nil || tip.Height != 2 {
+		t.Fatalf("the UTXO set moved: %+v (%v)", tip, err)
+	}
+	// Checked again, it fails again and is marked again.
+	if err := again.acceptBlock(peer, bad); err != nil {
+		t.Fatal(err)
+	}
+	if _, h, _ := again.chain.Tip(); h != 2 || !again.chain.IsInvalid(bad.Header.ID()) {
+		t.Fatalf("after the second look: headers at %d, marked: %v", h, again.chain.IsInvalid(bad.Header.ID()))
+	}
+}
+
+// A node that met the first block of a new rule on the old release marks it invalid. The mark
+// must not outlive the upgrade: the new release on the same datadir checks the block again and
+// follows the upgraded chain. Before, it stood at the fork height until the datadir was deleted.
+func TestLateUpgraderFollowsTheChainAfterTheUpgrade(t *testing.T) {
+	newRules := chain.RegTest
+	newRules.Forks = append([]chain.ForkAt{}, chain.RegTest.Forks...)
+	oldRules := chain.RegTest
+	oldRules.Forks = nil
+	for i, f := range newRules.Forks {
+		if f.Fork == chain.ForkStrictOutputs {
+			newRules.Forks[i].Height = 3
+			continue
+		}
+		oldRules.Forks = append(oldRules.Forks, f)
+	}
+	upgraded := NewNode(newRules, chain.RegtestGenesis(), mh.TestProfile)
+	defer upgraded.Close()
+	ln, err := p2p.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go upgraded.Listen(ln)
+	if err := upgraded.MineBlocks(6); err != nil {
+		t.Fatal(err)
+	}
+	tcp := ln.Addr().(*net.TCPAddr)
+	addr := p2p.Address{IP: tcp.IP, Port: uint16(tcp.Port), LastSeen: time.Now()}
+
+	dir := t.TempDir()
+	// run starts a node on the datadir and lets it sync until it has applied `want` blocks and,
+	// with `marks` > 0, marked that many invalid.
+	run := func(params chain.NetParams, want uint64, marks int) (opened uint64) {
+		n, opened, err := OpenNodeWith(params, chain.RegtestGenesis(), mh.TestProfile, dir, store.Options{})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer n.Close()
+		n.addrs.Add(addr, addr.IP)
+		var applied uint64
+		var bad [][32]byte
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			n.MaintainOutbound()
+			n.SyncBodiesOnce(time.Now())
+			if tip, err := n.store.Tip(); err == nil {
+				applied = tip.Height
+			}
+			bad, _ = n.store.InvalidIDs()
+			if applied == want && len(bad) == marks {
+				return opened
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("applied %d blocks with %d marked invalid, want %d and %d", applied, len(bad), want, marks)
+		return opened
+	}
+
+	// The old release stops below the fork and marks the first block under the new rule.
+	run(oldRules, 2, 1)
+	// The old release again: its own verdict holds across a restart.
+	if opened := run(oldRules, 2, 1); opened != 2 {
+		t.Fatalf("the old release reopened at %d, want 2", opened)
+	}
+	// The new release on the same datadir: the mark is gone and the chain is followed.
+	run(newRules, 6, 0)
 }

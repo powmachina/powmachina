@@ -283,3 +283,18 @@ func TestSampledPoWPicks(t *testing.T) {
 		}
 	}
 }
+
+// A share with no payout address is not pooled, and the device that sent it is told why.
+func TestNodeDoesNotPoolAShareWithoutPayout(t *testing.T) {
+	node := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer node.Close()
+	if err := node.MineBlocks(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.SubmitShare(shareOn(t, node, 0, 31)); !errors.Is(err, errNoPayout) || node.shares.Len() != 0 {
+		t.Fatalf("a share to the all-zero program: %v, %d pooled", err, node.shares.Len())
+	}
+	if _, err := node.SubmitShare(shareOn(t, node, 1, 32)); err != nil || node.shares.Len() != 1 {
+		t.Fatalf("a share to an address: %v, %d pooled", err, node.shares.Len())
+	}
+}

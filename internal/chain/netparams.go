@@ -3,6 +3,7 @@ package chain
 import (
 	"encoding/hex"
 	"math/big"
+	"time"
 
 	"powmachina/internal/mh"
 )
@@ -59,6 +60,9 @@ type NetParams struct {
 	// FinalityActive is how recently a key has to have mined to keep its seat (QuorumFor); 0 keeps
 	// every key of the window.
 	FinalityActive uint64
+	// FinalityHold is how long the node has to have held a block before it counts it final
+	// (HeaderChain.BlockIDAtHeld); 0 = no wait.
+	FinalityHold time.Duration
 
 	// MinChainWork is the smallest cumulative chainwork a chain has to have for the node to treat
 	// it as trustworthy (hex, empty = not checked).
@@ -132,13 +136,15 @@ var (
 		// nobody hands out keys.
 		FinalityWindow: FinalityWindow,
 		FinalityActive: FinalityActive,
-		// Printed by scripts/bake-checkpoint.sh at height 11301 (2026-12-24) and re-baked before every
+		FinalityHold:   FinalityHold,
+		// Printed by scripts/bake-checkpoint.sh at height 15832 (2026-12-26) and re-baked before every
 		// release; what the two values are for is said at the fields above and at TestNet below.
-		MinChainWork: "132ee8ec6e17",
+		MinChainWork: "1eaae7d8d831",
 		Checkpoints: []Checkpoint{
 			{Height: 1520, ID: mustID("3d822d6406be685d260c8b0a2175b63ceb76c3b9113fe8619c3a469d4ef68611")},
 			{Height: 2892, ID: mustID("1a6b3a350ee15ff386cb25d1ae96e6c591f7657abd7ec2bae8d2551b2e21f4c0")},
 			{Height: 9280, ID: mustID("5a371ad96cceefbf9464aed9a77465000bb2444818c5f65ac356b33f09a0d4cd")},
+			{Height: 13832, ID: mustID("81bf9ab6ca04edfee3b135666303d5a2148d7272c4df9f18daca1c20db838cac")},
 		},
 		// A new network starts with every rule on.
 		Forks: []ForkAt{
@@ -177,6 +183,7 @@ var (
 		// The same window as mainnet, so testnet exercises exactly those paths (the finality spec).
 		FinalityWindow: FinalityWindow,
 		FinalityActive: FinalityActive,
+		FinalityHold:   FinalityHold,
 		// Both values are produced by `scripts/bake-checkpoint.sh` and are re-baked before every
 		// release: the deeper the checkpoint, the less history can be slipped to a node syncing
 		// for the first time. The checkpoint sits on a block the finality quorum confirmed and

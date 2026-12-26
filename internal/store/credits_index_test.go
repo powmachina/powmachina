@@ -23,7 +23,26 @@ func fill(rng *rand.Rand, b []byte) {
 // The credit indexes on disk are always exactly what the entries say: after every block and
 // after unwinding each of them, the payout queue, the expiries and the tree's nodes are derived
 // from the whole state again and compared, and the step's root with the root of the whole state.
-func TestCreditIndexesFollowTheState(t *testing.T) {
+func TestCreditIndexesFollowTheState(t *testing.T) { creditIndexesFollow(t, nil) }
+
+// The same over programs that differ in their last bit only, the lowest and the highest among
+// them: the entries at the very bottom of the tree.
+func TestCreditIndexesOfNeighbouringPrograms(t *testing.T) {
+	var zero, one, far, high, highOdd [32]byte
+	one[31], far[0] = 1, 0x55
+	for i := range high {
+		high[i], highOdd[i] = 0xff, 0xff
+	}
+	high[31] = 0xfe
+	farOdd := far
+	farOdd[31] = 1
+	creditIndexesFollow(t, [][32]byte{zero, one, far, farOdd, high, highOdd})
+}
+
+// creditIndexesFollow runs blocks of random settlements over a store and checks the credit state's
+// indexes after each, and that undoing them leaves the key spaces as they were. `only`, when
+// given, is the set of programs the blocks pay.
+func creditIndexesFollow(t *testing.T, only [][32]byte) {
 	s, err := Open(filepath.Join(t.TempDir(), "db"))
 	if err != nil {
 		t.Fatal(err)
@@ -33,6 +52,9 @@ func TestCreditIndexesFollowTheState(t *testing.T) {
 	h := chain.InactiveBlocks + 10_000
 	var known [][32]byte
 	pick := func() [32]byte {
+		if only != nil {
+			return only[rng.IntN(len(only))]
+		}
 		if len(known) > 0 && rng.IntN(2) == 0 {
 			p := known[rng.IntN(len(known))]
 			if rng.IntN(3) == 0 { // a neighbour: a deep tree

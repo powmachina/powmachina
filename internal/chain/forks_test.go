@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"bytes"
 	"testing"
 
 	"powmachina/internal/mh"
@@ -221,5 +222,32 @@ func TestForkStatusWindowIsBounded(t *testing.T) {
 	}
 	if len(st.Forks) != 0 {
 		t.Fatalf("no fork is known and none is signalled, got %+v", st.Forks)
+	}
+}
+
+// The fingerprint of the rules follows the fork table and nothing else: the same table in
+// another order is the same rules, a moved height, one fork more or another network are not.
+func TestRulesFingerprint(t *testing.T) {
+	base := RegTest
+	base.Forks = []ForkAt{{ForkWitnessCommitment, 0}, {ForkStrictOutputs, 10}}
+	same := base
+	same.Forks = []ForkAt{{ForkStrictOutputs, 10}, {ForkWitnessCommitment, 0}}
+	if !bytes.Equal(base.RulesFingerprint(), same.RulesFingerprint()) {
+		t.Fatal("the order of the fork table changed the fingerprint")
+	}
+	if len(base.Forks) != 2 || base.Forks[0].Fork != ForkWitnessCommitment {
+		t.Fatal("the fingerprint reordered the table it was computed from")
+	}
+
+	moved := base
+	moved.Forks = []ForkAt{{ForkWitnessCommitment, 0}, {ForkStrictOutputs, 11}}
+	more := base
+	more.Forks = append(append([]ForkAt{}, base.Forks...), ForkAt{ForkLockTime, 20})
+	other := base
+	other.Magic = TestNet.Magic
+	for name, p := range map[string]NetParams{"a moved height": moved, "one fork more": more, "another network": other} {
+		if bytes.Equal(base.RulesFingerprint(), p.RulesFingerprint()) {
+			t.Errorf("%s left the fingerprint as it was", name)
+		}
 	}
 }

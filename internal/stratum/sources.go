@@ -64,6 +64,10 @@ func (r record) now(t time.Time) record {
 
 // inherit gives a new connection what its source left behind. Called under s.mu, before the
 // connection is served.
+//
+// A source that owes the whole burst or more starts with no share at all and earns the first one at
+// the pace of the limit. Were one always granted, connecting again for every share would be a way
+// around the limit: each connection would have its hash checked, whatever the source owed.
 func (s *Server) inherit(c *sconn) {
 	r, ok := s.records[c.source]
 	if !ok {
@@ -71,7 +75,7 @@ func (s *Server) inherit(c *sconn) {
 	}
 	r = r.now(time.Now())
 	c.inherited = r.invalid
-	c.tokens = max(1, shareBurst-r.debt)
+	c.tokens = max(0, shareBurst-r.debt)
 	c.startTokens = c.tokens
 }
 
@@ -119,7 +123,7 @@ func (s *Server) makeRoom(source string) bool {
 	var victim *sconn
 	most := 0
 	for c := range s.conns {
-		if c.proven.Load() {
+		if c.provenRecently() {
 			continue
 		}
 		n := s.perSource[c.source]

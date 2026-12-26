@@ -25,7 +25,8 @@ func TestMinerWithItsOwnFinalityKey(t *testing.T) {
 	signer := finkey.New(priv, gid, "")
 	nodeKey := strings.Repeat("11", 32)
 	block := [32]byte{0xab}
-	f := &fakeNode{tip: chain.RegtestGenesis().ID(), nodeKey: nodeKey,
+	// The node is at height 5: its jobs are for height 6, and the miner signs nothing above a job.
+	f := &fakeNode{tip: chain.RegtestGenesis().ID(), height: 5, nodeKey: nodeKey,
 		due: map[[32]byte]dueAttest{signer.Pub: {height: 5, block: block}}}
 	s, addr := startServer(t, f, ServerOptions{})
 

@@ -415,6 +415,14 @@ func (s *walletCtx) passphraseChange(a args) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// An empty new password is refused by ChangePassword before it looks at the old one. Catch it
+	// here, before the limit is consulted: otherwise a caller with the token but not the password
+	// resets the wrong-attempt counter for free with `walletpassphrasechange "<guess>" ""` and then
+	// guesses the password with no wait. Only a result that actually checked the old password may
+	// count against (or clear) the limit.
+	if nw == "" {
+		return nil, &rpcError{codeWalletError, "Error: The new wallet passphrase must not be empty."}
+	}
 	// The old password is a guess like any other, so it counts against the same limit.
 	var changeErr error
 	ok, err := s.st.tryPassword(func() bool {

@@ -314,6 +314,9 @@ func NewHasherWithRandomX(rx *RandomX) (*Hasher, error) {
 	return h, nil
 }
 
+// UsesLargePages says whether this thread's RandomX scratchpad is in a large page.
+func (h *Hasher) UsesLargePages() bool { return h.vm != nil && h.vm.UsesLargePages() }
+
 func (h *Hasher) Close() {
 	if h.vm != nil {
 		h.vm.Close()

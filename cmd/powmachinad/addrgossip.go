@@ -33,10 +33,10 @@ const (
 
 // addrPeer says whether a peer takes part in address gossip.
 func addrPeer(p *p2p.Peer) bool {
-	return p.Kind == p2p.PeerOutboundFull || p.Kind == p2p.PeerInbound
+	return p.Kind == p2p.PeerOutboundFull || p.Kind == p2p.PeerManual || p.Kind == p2p.PeerInbound
 }
 
-// greetAddrs is sent to a full outbound peer right after connecting: a getaddr, and where we
+// greetAddrs is sent to a full outbound or a manual peer right after connecting: a getaddr, and where we
 // listen, if we do.
 func (n *Node) greetAddrs(conn *p2p.Conn) {
 	_ = conn.Send(&p2p.Message{Command: p2p.CmdGetAddr})
@@ -116,13 +116,19 @@ func (n *Node) relayAddrs(list []p2p.Address, except string) {
 }
 
 // swapForFullDag gives up the youngest light outbound peer when a node holding the full DAG has
-// fewer than fullDagPeers peers like it and knows the address of one more. The freed slot is
-// filled with that address straight away; the outbound loop would fill it with any.
+// fewer than fullDagPeers peers like it and finds one more.
+//
+// The replacement is connected first. That an address holds the full DAG is, until a handshake
+// says so, the word of whoever gossiped it, and the light peer is a connection that works: it
+// is given up only once the other side has answered and shown the service itself. Hanging up
+// first let anybody who gossips addresses nothing answers on, with the service set, take the
+// node's outbound peers away one by one.
 func (n *Node) swapForFullDag() {
 	if !n.epochs.isFull() || n.peers.CountServices(p2p.PeerOutboundFull, p2p.ServiceFullDag) >= fullDagPeers {
 		return
 	}
-	if _, err := n.peers.SelectOutboundServices(p2p.PeerOutboundFull, p2p.ServiceFullDag); err != nil {
+	addr, err := n.peers.SelectOutboundServices(p2p.PeerOutboundFull, p2p.ServiceFullDag)
+	if err != nil {
 		return // nobody to swap to
 	}
 	light := n.peers.NewestWithout(p2p.PeerOutboundFull, p2p.ServiceFullDag)
@@ -135,9 +141,24 @@ func (n *Node) swapForFullDag() {
 	if c == nil {
 		return
 	}
-	log.Printf("hanging up on light peer %v for one holding the full DAG", light.Addr.IP)
+	conn, peer, err := n.handshakeWith(addr, p2p.PeerOutboundFull)
+	if err != nil {
+		return // the failed dial is on the address's record, the light peer stays
+	}
+	if peer.Version.Services&p2p.ServiceFullDag == 0 {
+		// It answers, without what was said of it: the addrman takes the services it gave,
+		// so it is not picked for them again.
+		n.noteVerified(peer)
+		conn.Close()
+		return
+	}
+	log.Printf("hanging up on light peer %v for %v, which holds the full DAG", light.Addr.IP, addr.IP)
 	c.Close()
 	// The read loop cleans up asynchronously; the slot is free once the manager forgets the peer.
 	n.peers.Remove(light.Addr)
-	_ = n.FillOutboundOnce(p2p.PeerOutboundFull)
+	if err := n.admitPeer(peer); err != nil {
+		conn.Close()
+		return
+	}
+	_ = n.serveOutbound(addr, conn, peer, p2p.PeerOutboundFull)
 }

@@ -125,7 +125,7 @@ var errForeignGenesis = errors.New("the peer is on another genesis")
 func (n *Node) onGenesis(peer *p2p.Peer, payload []byte) error {
 	g, err := p2p.DecodeGenesis(payload)
 	if err != nil {
-		n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+		n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 		return err
 	}
 	ours := n.chain.GenesisID()

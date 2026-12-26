@@ -125,6 +125,7 @@ const (
 	PeerOutboundBlock                 // we dialled it, blocks only (no addresses, no tx)
 	PeerFeeler                        // a short verification connection, closed right away
 	PeerAnchor                        // a verified peer we connect to after a restart
+	PeerManual                        // a peer the operator named (-addnode), kept connected
 )
 
 func (k PeerKind) String() string {
@@ -139,13 +140,15 @@ func (k PeerKind) String() string {
 		return "feeler"
 	case PeerAnchor:
 		return "anchor"
+	case PeerManual:
+		return "manual"
 	default:
 		return "unknown"
 	}
 }
 
 func (k PeerKind) Outbound() bool {
-	return k == PeerOutboundFull || k == PeerOutboundBlock || k == PeerFeeler || k == PeerAnchor
+	return k == PeerOutboundFull || k == PeerOutboundBlock || k == PeerFeeler || k == PeerAnchor || k == PeerManual
 }
 
 // Ban scoring. Small things are not banned right away — otherwise a ban could be abused to cut off
@@ -169,6 +172,10 @@ const (
 	// MisbehaviorBadShare is a share whose PoW does not hold. It passed the cheap checks, so it cost
 	// us a hash; an honest node relays only shares it verified.
 	MisbehaviorBadShare = 25
+	// MisbehaviorBadSignature is a finality attestation of a key with a seat whose signature does
+	// not hold. An instant ban: a node relays only attestations it verified, and the signature is
+	// the same on every branch, so no honest peer sends one.
+	MisbehaviorBadSignature = 100
 	// MisbehaviorFlood is a peer sending more than an honest peer ever sends.
 	MisbehaviorFlood = 50
 )
@@ -188,11 +195,11 @@ type Peer struct {
 	addrTokens    float64
 	sentAddrs     bool // whether it was already answered a getaddr
 	// knownHeight is how far the peer's chain reaches as far as we can tell. The handshake
-	// seeds it from version.StartHeight and every headers message afterwards raises it. Reading
-	// StartHeight alone is not enough: it is the height at the moment of connecting and it is
-	// never updated, so after a few hours of uptime a node reports a chain shorter than its
-	// own and no progress indicator can be computed from it. Consensus never uses this — it
-	// comes from strangers.
+	// seeds it from version.StartHeight — the peer's word — and every header of its that this
+	// node verified raises it. Reading StartHeight alone is not enough: it is the height at the
+	// moment of connecting and it is never updated, so after a few hours of uptime a node
+	// reports a chain shorter than its own and no progress indicator can be computed from it.
+	// Consensus never uses this — it comes from strangers.
 	knownHeight uint64
 }
 

@@ -2,10 +2,12 @@ package main
 
 import (
 	"errors"
+	"net"
 	"sync"
 	"time"
 
 	"powmachina/internal/chain"
+	"powmachina/internal/p2p"
 )
 
 // A share can arrive before the block it builds on: a miner gets a new job the moment its node has
@@ -29,6 +31,7 @@ const maxBadOrphans = 4
 type orphanShare struct {
 	s            *chain.Share
 	from, origin string
+	host         string // the machine behind from (orphanHost): the budget is per host, not per connection
 	at           time.Time
 }
 
@@ -46,16 +49,68 @@ func (o *shareOrphans) add(s *chain.Share, from, origin string, now time.Time) b
 	if o.byParent == nil {
 		o.byParent, o.perPeer = map[[32]byte][]orphanShare{}, map[string]int{}
 	}
-	if o.n >= maxOrphanShares || o.perPeer[from] >= maxOrphanSharesPeer {
+	host := orphanHost(from)
+	if o.perPeer[host] >= maxOrphanSharesPeer {
 		o.expireLocked(now)
-		if o.n >= maxOrphanShares || o.perPeer[from] >= maxOrphanSharesPeer {
+		if o.perPeer[host] >= maxOrphanSharesPeer {
+			return false // one host cannot take more than its share, however many connections it opens
+		}
+	}
+	if o.n >= maxOrphanShares {
+		o.expireLocked(now)
+		// Still full of live waiters: make room for this one by dropping the oldest across all hosts,
+		// rather than refusing — an honest share that overtook its block should not lose its place to
+		// a room a griefer filled first.
+		for o.n >= maxOrphanShares && o.evictOldestLocked() {
+		}
+		if o.n >= maxOrphanShares {
 			return false
 		}
 	}
 	p := s.Header.PrevBlock
-	o.byParent[p] = append(o.byParent[p], orphanShare{s: s, from: from, origin: origin, at: now})
-	o.perPeer[from]++
+	o.byParent[p] = append(o.byParent[p], orphanShare{s: s, from: from, origin: origin, host: host, at: now})
+	o.perPeer[host]++
 	o.n++
+	return true
+}
+
+// orphanHost is whose budget a waiting share counts against: the machine behind the address it
+// came from, the way bans tell machines apart (p2p.HostKey). An IPv6 host has a whole /64 to
+// itself, so by the exact address one of them would take the room with a new address for every
+// connection. What is not an address — a share of the node's own miner, a test's "peer" — keeps
+// its name.
+func orphanHost(from string) string {
+	host := hostOf(from)
+	if ip := net.ParseIP(host); ip != nil {
+		return p2p.HostKey(p2p.Address{IP: ip})
+	}
+	return host
+}
+
+// evictOldestLocked drops the single oldest waiting share and reports whether one was dropped.
+func (o *shareOrphans) evictOldestLocked() bool {
+	var oldP [32]byte
+	oldI, found := -1, false
+	for p, list := range o.byParent {
+		for i, e := range list {
+			if !found || e.at.Before(o.byParent[oldP][oldI].at) {
+				oldP, oldI, found = p, i, true
+			}
+		}
+	}
+	if !found {
+		return false
+	}
+	list := o.byParent[oldP]
+	e := list[oldI]
+	o.byParent[oldP] = append(list[:oldI], list[oldI+1:]...)
+	if len(o.byParent[oldP]) == 0 {
+		delete(o.byParent, oldP)
+	}
+	o.n--
+	if o.perPeer[e.host]--; o.perPeer[e.host] <= 0 {
+		delete(o.perPeer, e.host)
+	}
 	return true
 }
 
@@ -71,9 +126,9 @@ func (o *shareOrphans) take(parent [32]byte, now time.Time) []orphanShare {
 	out := list[:0]
 	for _, e := range list {
 		o.n--
-		o.perPeer[e.from]--
-		if o.perPeer[e.from] <= 0 {
-			delete(o.perPeer, e.from)
+		o.perPeer[e.host]--
+		if o.perPeer[e.host] <= 0 {
+			delete(o.perPeer, e.host)
 		}
 		if now.Sub(e.at) <= orphanShareTTL {
 			out = append(out, e)
@@ -91,9 +146,9 @@ func (o *shareOrphans) expireLocked(now time.Time) {
 				continue
 			}
 			o.n--
-			o.perPeer[e.from]--
-			if o.perPeer[e.from] <= 0 {
-				delete(o.perPeer, e.from)
+			o.perPeer[e.host]--
+			if o.perPeer[e.host] <= 0 {
+				delete(o.perPeer, e.host)
 			}
 		}
 		if len(keep) == 0 {

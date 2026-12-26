@@ -2,6 +2,7 @@ package miner
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -103,47 +104,23 @@ func (f *shareFeed) Submit(j *work.Job, nonce uint64) (bool, bool, error) {
 	return true, false, nil
 }
 
-// A share target so easy that every hash is a share, far more than the lane may send. Every nonce
-// whose hash is a block has to reach the pool all the same.
-func TestBlocksSurviveAFloodOfShares(t *testing.T) {
+// On the CPU every hash of a job at a pool's easy starting target is a share, and until the lane has
+// tightened the target the pace lets a couple of them a second through. The block among them — here
+// one hash in 64 — lies behind more shares than that, and is submitted all the same: the thread has
+// the hash in hand and says it is a block.
+//
+// The flood lasts only the second or two until retune answers it, so every attempt takes a miner of
+// its own, and one whose block came after the target was tightened says nothing and is not counted.
+func TestCPUBlockSurvivesAFloodOfShares(t *testing.T) {
 	if raceEnabled {
 		t.Skip("with -race light RandomX is far too slow")
 	}
-	j := &work.Job{ID: "C1", Lane: mh.LaneC, Height: 1}
-	for i := range j.Target {
-		j.Target[i] = 0xff
-	}
-	j.PoW[0] = 1
 	const bits = 0x2003ffff // one hash in 64 is a block
-	binary.LittleEndian.PutUint32(j.PoW[72:76], bits)
 	block, err := chain.CompactToTarget(bits)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	feed := &shareFeed{job: j}
-	m := New(Options{Params: chain.RegTest, Threads: 2, Light: true, NoAffinity: true, Log: log.New(io.Discard, "", 0)})
-	quit := make(chan struct{})
-	done := make(chan error, 1)
-	go func() { done <- m.Run(feed, quit) }()
-
-	// Long enough for the lane to notice the flood and tighten, and for dozens of blocks to turn up.
-	deadline := time.Now().Add(2 * time.Minute)
-	for m.lanes[mh.LaneC].tighten.Load() == 0 || m.Hashes() < 2048 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the lane never tightened (%d hashes)", m.Hashes())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	// Where the threads started: the task's base, rounded down to the stride.
-	first := m.lanes[mh.LaneC].job.Load().base / 2 * 2
-	close(quit)
-	<-done
-
-	// What the miner covered: the two threads walk nonces first, first+2… and first+1, first+3…, both to
-	// the same depth give or take a couple of batches. Check the range every thread certainly finished.
-	covered := m.Hashes() - 1024
-	rx, err := mh.NewRandomXForMiner(j.Epoch, false, false, false)
+	rx, err := mh.NewRandomXForMiner(0, false, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,32 +130,68 @@ func TestBlocksSurviveAFloodOfShares(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.Close()
-	sent := map[uint64]bool{}
-	feed.mu.Lock()
-	for _, n := range feed.got {
-		sent[n] = true
-	}
-	total := len(feed.got)
-	feed.mu.Unlock()
-	blocks := 0
-	for n := first; n < first+covered; n++ {
-		hdr := j.PoW
-		out, err := h.HashLaneC(&hdr, n)
-		if err != nil {
-			t.Fatal(err)
+
+	// attempt mines one job on a new miner. said: the job had a block behind the pace and the lane
+	// was still at the job's own target when the thread reached it.
+	attempt := func(try int) (said bool) {
+		feed := newHandFeed()
+		m := New(Options{Params: chain.RegTest, Threads: 1, Light: true, NoAffinity: true, Log: log.New(io.Discard, "", 0)})
+		quit := make(chan struct{})
+		done := make(chan error, 1)
+		go func() { done <- m.Run(feed, quit) }()
+		defer func() { close(quit); <-done }()
+		<-feed.ready
+		l := m.lanes[mh.LaneC]
+
+		j := testJob(mh.LaneC, fmt.Sprintf("flood%d", try), true)
+		binary.LittleEndian.PutUint32(j.PoW[72:76], bits)
+		feed.set(mh.LaneC, j)
+		// The one thread walks the nonces from the task's base. The first block among them, by the
+		// reference:
+		first := l.job.Load().base
+		at := -1
+		for i := 0; i < 64 && at < 0; i++ {
+			hdr := j.PoW
+			out, err := h.HashLaneC(&hdr, first+uint64(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mh.MeetsTarget(&out, &block) {
+				at = i
+			}
 		}
-		if !mh.MeetsTarget(&out, &block) {
-			continue
+		if at < 8 {
+			return false // none, or one the pace lets through anyway
 		}
-		blocks++
-		if !sent[n] {
-			t.Errorf("nonce %d is a block and was never submitted", n)
+		for deadline := time.Now().Add(time.Minute); m.DeviceHashes[0].Load() < uint64(at)+1; {
+			if time.Now().After(deadline) {
+				t.Fatal("the thread never got as far as the block")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if l.tighten.Load() != 0 {
+			return false // the flood was over before the block
+		}
+		ok := false
+		for deadline := time.Now().Add(10 * time.Second); !ok && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			for _, s := range feed.sent(j) {
+				ok = ok || s.nonce == first+uint64(at)
+			}
+		}
+		if !ok {
+			t.Fatalf("job %d: the block at nonce +%d, behind %d shares, was never submitted (%d submits)", try, at, at, len(feed.sent(j)))
+		}
+		return true
+	}
+	said := 0
+	for try := 0; try < 60 && said < 3; try++ {
+		if attempt(try) {
+			said++
 		}
 	}
-	if blocks == 0 {
-		t.Fatalf("no block among %d nonces — the test proved nothing", covered)
+	if said < 3 {
+		t.Fatalf("only %d jobs had a block behind the pace", said)
 	}
-	t.Logf("%d hashes, %d submitted, %d of them had to be and were", m.Hashes(), total, blocks)
 }
 
 // A lane that had work for 10 of 40 seconds and did 5,000 hashes in them hashes at 500 a second, not

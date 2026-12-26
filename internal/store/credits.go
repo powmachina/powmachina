@@ -158,6 +158,9 @@ func creditsUnder(r creditReader, prefix [32]byte, depth, max int) ([]chain.Cred
 }
 
 func creditNode(r creditReader, prefix [32]byte, depth int) ([32]byte, bool, error) {
+	if depth < 0 || depth > 255 {
+		return [32]byte{}, false, nil // nodes stand at depths 0 to 255; below them are the entries
+	}
 	v, closer, err := r.Get(keyCreditNode(chain.CreditNodeKey{Depth: uint8(depth), Prefix: prefix}))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return [32]byte{}, false, nil

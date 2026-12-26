@@ -25,6 +25,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ const (
 	codeWalletError     = -4
 	codeMethodNotFound  = -32601
 	codeParse           = -32700
+	codeInvalidRequest  = -32600
 	codeInvalidKey      = -5
 	codeNodeUnavailable = -28
 	codeUnlockNeeded    = -13
@@ -57,6 +59,10 @@ const (
 // MaxRequestBytes is the cap on the request body.
 const MaxRequestBytes = 1 << 20
 
+// MaxBatch is the cap on the calls in one batch request. The body limit alone lets tens of thousands
+// of short calls through, and they are answered one after another in a single request.
+const MaxBatch = 100
+
 // Server serves one or more wallets (like the bitcoind multiwallet: `/wallet/<name>`).
 type Server struct {
 	// mu protects `wallets` and `order`. Since RPC can change them too (createwallet/loadwallet with
@@ -68,9 +74,13 @@ type Server struct {
 	manageMu sync.Mutex
 	wallets  map[string]*loaded
 	order    []string
-	node     wallet.Node
-	fwd      *nodeclient.Client // nil = no forwarding (tests)
-	token    string
+	// limits are the limits on wrong passwords, by wallet file (limitKey). An entry outlives the
+	// loaded wallet: unloadwallet needs no password, so a count that went with the wallet would let
+	// the holder of the token unload it and guess through loadwallet with no wait.
+	limits map[string]*passLimit
+	node   wallet.Node
+	fwd    *nodeclient.Client // nil = no forwarding (tests)
+	token  string
 	// FeePerKB is the fee rate (0 = the network minimum).
 	FeePerKB int64
 	// RequirePassphrase: signing (withdrawals, signraw, sweep, dumpprivkey) only after walletpassphrase.
@@ -106,9 +116,19 @@ type walletState struct {
 	// cost a second. Keyed, not a bare SHA-256, so a memory leak does not expose a brute-forceable hash.
 	passHash  [32]byte
 	passKnown bool
-	// The limit on wrong passwords (tryPassword): how many in a row, and until when none is looked at.
-	// It lives in memory only — a restart clears it, and costs whoever is guessing the restart.
+	// lim is the limit on wrong passwords of the wallet's file (tryPassword).
+	lim *passLimit
+}
+
+// passLimit is the limit on wrong passwords of one wallet file: how many in a row, and until when
+// none is looked at. It lives in memory only — a restart clears it, and costs whoever is guessing the
+// restart.
+//
+// It belongs to the file, not to the loaded wallet: the server keeps it by the file's path
+// (Server.limitFor), so unloading a wallet and loading it again is the same count and the same wait.
+type passLimit struct {
 	checkMu sync.Mutex
+	mu      sync.Mutex
 	fails   int
 	blocked time.Time
 }
@@ -142,26 +162,90 @@ func passDelay(fails int) time.Duration {
 // would cost a guesser nothing. Checks also go one at a time, so parallel guesses cannot each make the
 // key derivation allocate its memory at once.
 func (st *walletState) tryPassword(check func() bool) (bool, error) {
-	st.checkMu.Lock()
-	defer st.checkMu.Unlock()
-	st.mu.Lock()
-	wait := st.blocked.Sub(now())
-	st.mu.Unlock()
+	return st.lim.try(func() passVerdict {
+		if check() {
+			return passRight
+		}
+		return passWrong
+	})
+}
+
+// passVerdict is what one look at a password found.
+type passVerdict int
+
+const (
+	passRight passVerdict = iota
+	passWrong
+	// passUnjudged: the check ended before the password was compared (the file cannot be read, it is
+	// from another network). It is neither a wrong attempt nor a reason to forget the earlier ones.
+	passUnjudged
+)
+
+// try runs one check under the limit. It says whether the password was right; the error is the wait.
+func (l *passLimit) try(check func() passVerdict) (bool, error) {
+	l.checkMu.Lock()
+	defer l.checkMu.Unlock()
+	l.mu.Lock()
+	wait := l.blocked.Sub(now())
+	l.mu.Unlock()
 	if wait > 0 {
 		return false, &rpcError{codeWalletError, fmt.Sprintf(
 			"Error: Too many incorrect wallet passphrases. The next attempt is possible in %d s.",
 			int64((wait+time.Second-1)/time.Second))}
 	}
-	ok := check()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if ok {
-		st.fails, st.blocked = 0, time.Time{}
+	v := check()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch v {
+	case passRight:
+		l.fails, l.blocked = 0, time.Time{}
 		return true, nil
+	case passWrong:
+		l.fails++
+		l.blocked = now().Add(passDelay(l.fails))
 	}
-	st.fails++
-	st.blocked = now().Add(passDelay(st.fails))
 	return false, nil
+}
+
+// limitKey is the name a wallet file's limit is kept under: the file's path as the system resolves
+// it, so that another spelling of the same path (`dir/../dir/w`, a link to the directory) is not
+// another count. A file that cannot be resolved keeps its cleaned absolute path.
+func limitKey(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return filepath.Clean(path)
+}
+
+// limitFor returns the limit of a wallet file. With `keep` it is filed, and every later call for the
+// same file gets the same one; without it a file that has no limit yet gets a fresh one that nobody
+// else sees — the caller files it (keepLimit) once the file turned out to be a wallet, so that asking
+// for paths that do not exist does not fill the map.
+func (s *Server) limitFor(path string, keep bool) *passLimit {
+	key := limitKey(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if l, ok := s.limits[key]; ok {
+		return l
+	}
+	l := &passLimit{}
+	if keep {
+		s.limits[key] = l
+	}
+	return l
+}
+
+// keepLimit files a limit made by limitFor, unless the file got one in the meantime.
+func (s *Server) keepLimit(path string, l *passLimit) {
+	key := limitKey(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.limits[key]; !ok {
+		s.limits[key] = l
+	}
 }
 
 func (st *walletState) unlockedUntil() int64 {
@@ -190,11 +274,13 @@ func (s *walletCtx) needUnlocked() error {
 
 // New creates the server. `token` is required for every call (Bearer or the Basic password).
 func New(node wallet.Node, fwd *nodeclient.Client, token string) *Server {
-	return &Server{wallets: make(map[string]*loaded), node: node, fwd: fwd, token: token}
+	return &Server{wallets: make(map[string]*loaded), limits: make(map[string]*passLimit),
+		node: node, fwd: fwd, token: token}
 }
 
 // AddWallet files a wallet under a name (the path `/wallet/<name>`).
 func (s *Server) AddWallet(name string, w *wallet.Wallet) error {
+	lim := s.limitFor(w.Path(), true)
 	s.mu.Lock()
 	if _, dup := s.wallets[name]; dup {
 		s.mu.Unlock()
@@ -204,7 +290,7 @@ func (s *Server) AddWallet(name string, w *wallet.Wallet) error {
 		s.mu.Unlock()
 		return fmt.Errorf("the wallet %q is from another network", name)
 	}
-	s.wallets[name] = &loaded{w: w, st: &walletState{}}
+	s.wallets[name] = &loaded{w: w, st: &walletState{lim: lim}}
 	s.order = append(s.order, name)
 	hook := s.OnWalletAdded
 	s.mu.Unlock()
@@ -311,6 +397,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var reqs []request
 		if err := json.Unmarshal(body, &reqs); err != nil {
 			_ = json.NewEncoder(w).Encode(response{Error: &rpcError{codeParse, "parse error"}})
+			return
+		}
+		if len(reqs) > MaxBatch {
+			_ = json.NewEncoder(w).Encode(response{Error: &rpcError{codeInvalidRequest,
+				fmt.Sprintf("a batch of %d calls; at most %d go in one request", len(reqs), MaxBatch)}})
 			return
 		}
 		for _, rq := range reqs {

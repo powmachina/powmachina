@@ -190,3 +190,70 @@ func TestOnlyABodyNearTheTipIsParked(t *testing.T) {
 		t.Fatal("a block near the header tip whose body never came was not parked")
 	}
 }
+
+// Headers the node already has cost nothing to send and nothing to turn away. A peer that keeps
+// sending them is not a batch being verified: the wait for the withheld body goes on counting, and
+// the block is parked on time.
+func TestHeadersTheNodeHasDoNotHoldTheParkClock(t *testing.T) {
+	withholder := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer withholder.Close()
+	if err := withholder.MineBlocks(2); err != nil {
+		t.Fatal(err)
+	}
+
+	node, addr, cleanup := listeningNode(t)
+	defer cleanup()
+	rawPeer(t, addr, 0xFEEDFACE)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(node.connSnapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the peer never connected")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	feedBranch(t, node, withholder, 1, 2)
+
+	if err := withholder.MineBlocks(1); err != nil {
+		t.Fatal(err)
+	}
+	hdr, _, withheld := withholder.chain.Tip()
+	peer := p2p.NewPeer(p2p.Address{}, p2p.PeerInbound)
+	if _, err := node.acceptHeaders(peer, []*chain.Header{hdr}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	node.SyncBodiesOnce(now)
+
+	known := make([]*chain.Header, p2p.MaxHeadersPerMessage)
+	for i := range known {
+		known[i] = hdr
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		defer close(done)
+		spammer := p2p.NewPeer(p2p.Address{}, p2p.PeerInbound)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := node.acceptHeaders(spammer, known); err != nil {
+				t.Errorf("headers the node has: %v", err)
+				return
+			}
+			if i == 0 {
+				close(started)
+			}
+		}
+	}()
+	<-started
+	node.SyncBodiesOnce(now.Add(bodyParkAfter + time.Second))
+	close(stop)
+	<-done
+	if !node.chain.IsParked(withheld) {
+		t.Fatal("headers the node already had kept the withheld block from being parked")
+	}
+}

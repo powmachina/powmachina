@@ -26,42 +26,149 @@ func listeningNode(t *testing.T) (*Node, p2p.Address, func()) {
 	return node, addr, func() { ln.Close(); node.Close() }
 }
 
-// An -addnode peer on a private address stays out of the addrman on a public network, and the
-// node keeps it connected anyway — and connects again once the connection drops.
-func TestPrivateAddnodePeerIsKeptConnected(t *testing.T) {
+// siblingNode starts a testnet node listening on loopback.
+func siblingNode(t *testing.T) (string, func()) {
+	t.Helper()
 	sibling := NewNode(chain.TestNet, chain.TestnetGenesis(), mh.TestProfile)
-	defer sibling.Close()
 	ln, err := p2p.Listen("127.0.0.1:0")
+	if err != nil {
+		sibling.Close()
+		t.Fatal(err)
+	}
+	go sibling.Listen(ln)
+	return ln.Addr().String(), func() { ln.Close(); sibling.Close() }
+}
+
+func manualConnected(node *Node, i int) func() bool {
+	return func() bool {
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		_, ok := node.conns[node.manualPeers[i].addr.String()]
+		return ok
+	}
+}
+
+// The -addnode peers stay out of the addrman, with -allow-private or without, and the node keeps
+// every one of them connected — two in one network group as well — and connects again once a
+// connection drops.
+func TestAddnodePeersAreKeptConnected(t *testing.T) {
+	for _, allowPrivate := range []bool{false, true} {
+		first, stopFirst := siblingNode(t)
+		second, stopSecond := siblingNode(t)
+
+		params := chain.TestNet
+		params.DNSSeeds, params.FixedSeeds = nil, nil // the seeds would only add public addresses
+		node := NewNode(params, chain.TestnetGenesis(), mh.TestProfile)
+		if allowPrivate {
+			node.AllowPrivateNet()
+		}
+		node.Bootstrap(context.Background(), []string{first, second})
+		if fresh, tried := node.addrs.Size(); len(node.manualPeers) != 2 || fresh+tried != 0 {
+			t.Fatalf("%d manual peers, %d addresses in the addrman", len(node.manualPeers), fresh+tried)
+		}
+		now := time.Now()
+		node.keepManualPeers(now)
+		waitFor(t, 2*time.Second, manualConnected(node, 0), "the first manual peer was not connected")
+		waitFor(t, 2*time.Second, manualConnected(node, 1), "the second manual peer was not connected")
+		if got := node.peers.Count(p2p.PeerManual); got != 2 {
+			t.Fatalf("%d manual connections, want 2", got)
+		}
+		if got := node.peers.Count(p2p.PeerOutboundFull); got != 0 {
+			t.Fatalf("a manual peer took %d of the outbound slots", got)
+		}
+		// Connected, and still not in the addrman: nothing of it reaches a getaddr answer.
+		if fresh, tried := node.addrs.Size(); fresh+tried != 0 {
+			t.Fatalf("a connected manual peer got into the addrman (%d new, %d tried)", fresh, tried)
+		}
+
+		node.mu.Lock()
+		c := node.conns[node.manualPeers[0].addr.String()]
+		node.mu.Unlock()
+		c.Close()
+		waitFor(t, 2*time.Second, func() bool { return !manualConnected(node, 0)() }, "the dropped connection stayed")
+		// It did not last, so the pause holds; once it is over the peer is dialled again.
+		node.keepManualPeers(now.Add(time.Second))
+		if manualConnected(node, 0)() {
+			t.Fatal("the manual peer was dialled again within the pause")
+		}
+		node.keepManualPeers(now.Add(p2p.OutboundInterval))
+		waitFor(t, 2*time.Second, manualConnected(node, 0), "the manual peer was not connected again")
+
+		node.Close()
+		stopFirst()
+		stopSecond()
+	}
+}
+
+// A manual peer that does not answer is dialled with a growing pause, and without one again
+// after a connection that lasted.
+func TestManualPeerBackOff(t *testing.T) {
+	// A port nothing listens on: taken and released.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	go sibling.Listen(ln)
+	dead := ln.Addr().String()
+	ln.Close()
 
 	params := chain.TestNet
-	params.DNSSeeds, params.FixedSeeds = nil, nil // the seeds would only add public addresses
+	params.DNSSeeds, params.FixedSeeds = nil, nil
 	node := NewNode(params, chain.TestnetGenesis(), mh.TestProfile)
 	defer node.Close()
-	node.Bootstrap(context.Background(), []string{ln.Addr().String()})
-	if fresh, tried := node.addrs.Size(); len(node.privatePeers) != 1 || fresh+tried != 0 {
-		t.Fatalf("%d private peers, %d addresses in the addrman", len(node.privatePeers), fresh+tried)
-	}
-	connected := func() bool {
-		node.mu.Lock()
-		defer node.mu.Unlock()
-		_, ok := node.conns[node.privatePeers[0].String()]
-		return ok
-	}
-	node.keepPrivatePeers()
-	waitFor(t, 2*time.Second, connected, "the private peer was not connected")
+	node.Bootstrap(context.Background(), []string{dead})
+	p := node.manualPeers[0]
 
+	now := time.Now()
+	node.keepManualPeers(now)
+	if p.wait != p2p.OutboundInterval || !p.next.Equal(now.Add(p2p.OutboundInterval)) {
+		t.Fatalf("after the first failure: wait %s", p.wait)
+	}
+	node.keepManualPeers(now.Add(p2p.OutboundInterval / 2))
+	if p.wait != p2p.OutboundInterval {
+		t.Fatalf("dialled within the pause: wait %s", p.wait)
+	}
+	for i := 0; i < 12; i++ {
+		now = p.next
+		node.keepManualPeers(now)
+	}
+	if p.wait != manualRetryMax {
+		t.Fatalf("the pause is %s, want the cap %s", p.wait, manualRetryMax)
+	}
+
+	// A connection that lasted clears the pause.
+	p.up = now
+	node.keepManualPeers(now.Add(manualSettled))
+	if p.wait != p2p.OutboundInterval {
+		t.Fatalf("after a connection that lasted the pause is %s", p.wait)
+	}
+}
+
+// A manual peer that misbehaves is hung up on, not banned: the next round dials it again.
+func TestManualPeerIsNotBanned(t *testing.T) {
+	sibling, stop := siblingNode(t)
+	defer stop()
+	params := chain.TestNet
+	params.DNSSeeds, params.FixedSeeds = nil, nil
+	node := NewNode(params, chain.TestnetGenesis(), mh.TestProfile)
+	defer node.Close()
+	node.Bootstrap(context.Background(), []string{sibling})
+	now := time.Now()
+	node.keepManualPeers(now)
+	waitFor(t, 2*time.Second, manualConnected(node, 0), "the manual peer was not connected")
+
+	addr := node.manualPeers[0].addr
 	node.mu.Lock()
-	c := node.conns[node.privatePeers[0].String()]
+	peer := node.shareLinks[addr.String()].peer
 	node.mu.Unlock()
-	c.Close()
-	waitFor(t, 2*time.Second, func() bool { return !connected() }, "the dropped connection stayed")
-	node.keepPrivatePeers()
-	waitFor(t, 2*time.Second, connected, "the private peer was not connected again")
+	if !node.peers.Misbehaving(peer, p2p.BanThreshold) {
+		t.Fatal("the charge did not cross the threshold")
+	}
+	waitFor(t, 2*time.Second, func() bool { return !manualConnected(node, 0)() }, "the misbehaving peer stayed connected")
+	if node.peers.IsBanned(addr) {
+		t.Fatal("a manual peer was banned")
+	}
+	node.keepManualPeers(now.Add(p2p.OutboundInterval))
+	waitFor(t, 2*time.Second, manualConnected(node, 0), "the manual peer was not connected again")
 }
 
 // The feeler has to try an unverified address and move it among the verified ones — and not keep the connection.
@@ -221,8 +328,8 @@ func TestAnchorsSurviveRestart(t *testing.T) {
 	}
 }
 
-// A manually given peer has to get into the addrman and the maintenance loop has to connect to it.
-func TestAddnodeFeedsAddrman(t *testing.T) {
+// A manually given peer is connected by the maintenance loop, without the addrman.
+func TestAddnodeIsConnectedByTheOutboundLoop(t *testing.T) {
 	_, peerAddr, cleanup := listeningNode(t)
 	defer cleanup()
 
@@ -232,25 +339,20 @@ func TestAddnodeFeedsAddrman(t *testing.T) {
 	hostport := fmt.Sprintf("%s:%d", peerAddr.IP, peerAddr.Port)
 	client.Bootstrap(context.Background(), []string{hostport})
 
-	if newCount, _ := client.addrs.Size(); newCount == 0 {
-		t.Fatal("the manually given peer did not get into the addrman")
+	if newCount, tried := client.addrs.Size(); newCount+tried != 0 {
+		t.Fatal("the manually given peer got into the addrman")
 	}
-	if err := client.FillOutboundOnce(p2p.PeerOutboundFull); err != nil {
-		t.Fatalf("the connection to the manually given peer failed: %v", err)
-	}
-	// After a successful connection the address is verified.
-	if _, tried := client.addrs.Size(); tried != 1 {
-		t.Fatalf("the address should have moved among the verified ones, got %d", tried)
-	}
+	client.MaintainOutbound()
+	waitFor(t, 2*time.Second, manualConnected(client, 0), "the manually given peer was not connected")
 }
 
 // Invalid input must not knock the node over.
 func TestBootstrapIgnoresGarbage(t *testing.T) {
 	node := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
 	defer node.Close()
-	node.Bootstrap(context.Background(), []string{"no-port", "host:99999", ":::", ""})
-	if newCount, tried := node.addrs.Size(); newCount != 0 || tried != 0 {
-		t.Fatalf("nothing should have been added from nonsense: %d/%d", newCount, tried)
+	node.Bootstrap(context.Background(), []string{"no-port", "host:99999", ":::", "", "127.0.0.1:0", "0.0.0.0:7696", "224.0.0.1:7696"})
+	if newCount, tried := node.addrs.Size(); newCount != 0 || tried != 0 || len(node.manualPeers) != 0 {
+		t.Fatalf("nothing should have been added from nonsense: %d/%d, %d manual", newCount, tried, len(node.manualPeers))
 	}
 }
 

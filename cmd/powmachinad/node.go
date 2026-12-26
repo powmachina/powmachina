@@ -109,6 +109,19 @@ type Node struct {
 	// clockLog keeps the clock warning down to one line per 10 minutes.
 	clockLog *p2p.TokenBucket
 	rejected uint64
+	// peerLog rate-limits the lines about peers that left or were banned (peerlog.go).
+	peerLog *limitedLog
+	// aloneLog keeps the line about the last peer leaving to one per 10 s.
+	aloneLog *p2p.TokenBucket
+	// dials is what the outbound loop has to say about failed dials; only that loop touches it.
+	dials dialReport
+	// fullDagDialFailed is set when the last dial that went to an address for its full-DAG
+	// service failed; the next pick is then the ordinary one (outboundCandidate).
+	fullDagDialFailed atomic.Bool
+	// progress is when the chain last moved — a header accepted or a block applied — in Unix
+	// nanoseconds, and stallWarned when the stalled tip was last reported (stall.go).
+	progress    atomic.Int64
+	stallWarned time.Time
 	// banListPath is the file with active bans for the firewall (`-banlist`). Empty = not written.
 	banListPath  string
 	banListDirty bool
@@ -165,6 +178,11 @@ type Node struct {
 	// lastAttestPoll is when it last asked for missing finality attestations (under n.mu).
 	lastAttestPoll time.Time
 
+	// heldForks are the unknown fork bits that have reached the loud warning since the node
+	// started (rpcbackend.go, heldForkWarnings).
+	heldForksMu sync.Mutex
+	heldForks   map[chain.Fork]bool
+
 	mu    sync.Mutex
 	conns map[string]*p2p.Conn // connections something can be sent to
 	// fullDag are the connections whose peer said in its handshake that it holds the full DAG:
@@ -179,8 +197,9 @@ type Node struct {
 	peerReleases map[string]peerRelease
 	// listenPort is the P2P port the node listens on, 0 when it does not; it announces it.
 	listenPort atomic.Uint32
-	// privatePeers are the -addnode peers on private addresses, set once by Bootstrap.
-	privatePeers []p2p.Address
+	// manualPeers are the -addnode peers, set once by Bootstrap and kept connected by the
+	// outbound loop (keepManualPeers).
+	manualPeers []*manualPeer
 	// live are ALL open connections including those before the handshake. `conns` gets them
 	// only after the handshake, so without this Close would wait for a foreign peer's
 	// handshake (20 s).
@@ -251,6 +270,21 @@ func openNodeReplacingForeign(params chain.NetParams, genesis *chain.Header, pro
 	return n, height, movedTo, err
 }
 
+// clearInvalidMarks drops every mark on an invalid block in a datadir that is not open
+// (-reconsider-invalid). A datadir that does not exist yet has none.
+func clearInvalidMarks(datadir string) (int, error) {
+	dir := filepath.Join(datadir, "chain")
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		return 0, err
+	}
+	defer st.Close()
+	return st.ClearInvalid()
+}
+
 func openNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
 	datadir string, opt store.Options, dag *dagMode) (*Node, uint64, error) {
 	started := time.Now()
@@ -289,6 +323,18 @@ func openNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfi
 	// The marks on invalid branches have to be in the chain before headers start loading —
 	// otherwise an invalid branch would be taken back on startup and the node would stall on
 	// the same block as before.
+	//
+	// A mark is only as good as the rules it was made under. Those of another release are
+	// dropped first: a node that marked the first block of a fork on the old release would
+	// otherwise refuse the upgraded chain for good.
+	dropped, err := st.ReconsiderInvalid(params.RulesFingerprint())
+	if err != nil {
+		st.Close()
+		return nil, 0, fmt.Errorf("the list of invalid blocks cannot be read: %w", err)
+	}
+	if dropped > 0 {
+		log.Printf("%d blocks were marked invalid under other rules than this release has — the marks are dropped, the blocks are checked again", dropped)
+	}
 	bad, err := st.InvalidIDs()
 	if err != nil {
 		st.Close()
@@ -317,19 +363,19 @@ func openNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfi
 		return nil, 0, fmt.Errorf("restore from the datadir failed: %w", err)
 	}
 	// Blocks stored on disk but not applied yet — a crash between writing a body and applying
-	// it is a normal state, not an error.
+	// it is a normal state, not an error. Neither is a stored body that fails validation: a
+	// body is stored before anything validates it, so the crash may have left one behind.
 	startup("stored_blocks", height, height)
-	if applied, err := st.ApplyStored(height+1000, store.ApplyHooks{
-		Validate: func(b *chain.Block) error {
-			if err := b.ValidateBlock(st, params); err != nil {
-				return err
-			}
-			return n.checkSettlement(b)
-		},
-	}); err != nil {
+	applied, settled, err := n.applyStoredAtStart(height + 1000)
+	if err != nil {
 		st.Close()
 		return nil, 0, err
-	} else if applied > 0 {
+	}
+	if settled {
+		// A block left the chain, so the headers end lower than Restore reported.
+		_, height, _ = n.chain.Tip()
+	}
+	if applied > 0 {
 		log.Printf("applied %d more blocks from disk (without the network)", applied)
 		if t, err := st.Tip(); err == nil {
 			height = t.Height
@@ -379,6 +425,57 @@ func openNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfi
 	startup("network", height, height)
 	log.Printf("startup: restored local state through header %d in %s", height, time.Since(started).Round(time.Millisecond))
 	return n, height, nil
+}
+
+// applyStoredAtStart applies the bodies that are on disk above the UTXO tip, before the node
+// has peers. It reports how many it applied and whether a body that failed left the chain.
+//
+// A body that fails validation is settled the way ApplyReadyBodies settles one: the block is
+// marked invalid, or — when only the witnesses are at fault — this copy of it is dropped and
+// the block parked. Returning the failure instead kept the datadir from opening: the body
+// stayed where it was and every start stopped on it again.
+//
+// It is not ApplyReadyBodies itself, because that belongs to a running node: it attests the
+// blocks it applies, warms epochs and wakes the miners, and here neither finality nor the
+// mempool is loaded yet. What the two share is the judgement (validateStored), and with it
+// the line between a block that is invalid and a block this node could not check — a failed
+// read, a settlement it cannot verify. The second still stops the start, with nothing marked.
+func (n *Node) applyStoredAtStart(upTo uint64) (applied int, settled bool, err error) {
+	n.applyMu.Lock()
+	defer n.applyMu.Unlock()
+	// Each round settles one body and the next stops where that body is now missing, so two
+	// rounds are what there is; the bound only keeps a mistake from spinning.
+	for round := 0; round < 8; round++ {
+		var failed *chain.Block
+		done, aerr := n.store.ApplyStored(upTo, store.ApplyHooks{
+			Validate: func(b *chain.Block) error { return n.validateStored(b, &failed) },
+		})
+		applied += done
+		if aerr == nil {
+			return applied, settled, nil
+		}
+		if failed == nil {
+			return applied, settled, aerr // the node could not check the block
+		}
+		// The verdict holds only for a block validated in its place: on the active branch the
+		// headers were loaded along, right above the block the UTXO set stands on. Past the
+		// point where the headers stopped loading the index is not checked against anything,
+		// and a block validated against a state that is not its parent's fails for no fault
+		// of its own.
+		id := failed.Header.ID()
+		tip, terr := n.store.Tip()
+		if terr != nil {
+			return applied, settled, terr
+		}
+		if active, ok := n.chain.BlockIDAt(uint64(failed.Header.Height)); !ok || active != id || failed.Header.PrevBlock != tip.ID {
+			return applied, settled, aerr
+		}
+		if serr := n.settleFailedBodyLocked(failed, aerr); serr != nil {
+			return applied, settled, serr
+		}
+		settled = true
+	}
+	return applied, settled, errors.New("the stored blocks keep failing validation")
 }
 
 func newNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfile,
@@ -435,11 +532,15 @@ func newNode(params chain.NetParams, genesis *chain.Header, profile mh.DagProfil
 		// one line about rejections per 10 s, with the count rejected in between
 		rejectLog: p2p.NewTokenBucket(0.1, 1, time.Now()),
 		clockLog:  p2p.NewTokenBucket(1.0/600, 1, time.Now()),
+		peerLog:   newLimitedLog(time.Now()),
+		aloneLog:  p2p.NewTokenBucket(0.1, 1, time.Now()),
 		seats:     make(map[[32]byte]chain.Seat),
 		quorums:   make(map[[32]byte]*chain.Quorum),
 	}
 	n.peers.OnBan = n.markBanListDirty
 	n.peers.Drop = n.hangUp
+	n.peers.Banned = n.logBan
+	n.noteProgress()
 	n.chain.SetVotes(n.shares.Votes)
 	// A node in memory gets a key for its lifetime; OpenNode replaces it with the one in the datadir.
 	if finality != nil {
@@ -668,6 +769,8 @@ func (n *Node) serve(conn *p2p.Conn, ticket *p2p.Ticket) {
 		return
 	}
 	ticket.Established()
+	// Remove is idempotent: the path through the read loop has taken the peer out already, so
+	// that the line about it leaving counts the peers that are left.
 	defer n.peers.Remove(addr)
 	n.addConn(addr, conn, peer)
 	defer n.removeConn(addr)
@@ -678,7 +781,9 @@ func (n *Node) serve(conn *p2p.Conn, ticket *p2p.Ticket) {
 
 	// Which chain we stand on goes first, before anything the peer could act on (genesis_peers.go).
 	n.sendGenesis(conn)
-	n.readLoop(conn, peer, p2p.InboundPeerLimits())
+	why := n.readLoop(conn, peer, p2p.InboundPeerLimits())
+	n.peers.Remove(addr)
+	n.logDisconnect(peer, why)
 }
 
 // workQueueBytes is how much a peer's messages may wait for their turn. Past it the reading stops
@@ -693,7 +798,9 @@ const workQueueBytes = 8 << 20
 // its dataset costs tens of milliseconds a header, 2 000 headers are a message. While the reading
 // waited for that, neither side heard the other's ping for 90 s and both hung up, and a node on
 // its first download never got past the first batch.
-func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) {
+//
+// It returns why the connection ended, for the log.
+func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) (why string) {
 	meter := p2p.NewPeerMeter(limits, time.Now())
 	queue := make(chan *p2p.Message, 1024)
 	var (
@@ -701,6 +808,7 @@ func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) {
 		cond    = sync.NewCond(&mu)
 		pending int
 		stopped bool
+		failed  string // the handler error the worker stopped on
 	)
 	done := make(chan struct{})
 	go func() {
@@ -718,6 +826,7 @@ func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) {
 			pending -= size
 			if err != nil && !stopped {
 				stopped = true
+				failed = handlerReason(err)
 				log.Printf("peer %v: %v", peer.Addr.IP, err)
 				conn.Close() // the reading ends on it
 			}
@@ -737,18 +846,26 @@ func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) {
 	for {
 		msg, err := conn.Recv()
 		if err != nil {
-			return
+			// The worker closes the connection when a handler fails: that is the reason then,
+			// not the closed socket the read ended on.
+			mu.Lock()
+			why = failed
+			mu.Unlock()
+			if why == "" {
+				why = disconnectReason(err)
+			}
+			return why
 		}
 		size := p2p.HeaderSize + len(msg.Payload)
 		if !meter.Allow(size, time.Now()) {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorFlood)
+			n.peers.Charge(peer, p2p.MisbehaviorFlood, "too many messages")
 			n.reject(peer.Addr, "sending too many messages")
-			return
+			return "sending too many messages"
 		}
 		if msg.Command == p2p.CmdPing || msg.Command == p2p.CmdPong {
 			if err := n.handle(conn, peer, msg); err != nil {
 				log.Printf("peer %v: %v", peer.Addr.IP, err)
-				return
+				return handlerReason(err)
 			}
 			continue
 		}
@@ -757,8 +874,9 @@ func (n *Node) readLoop(conn *p2p.Conn, peer *p2p.Peer, limits p2p.PeerLimits) {
 			cond.Wait()
 		}
 		if stopped {
+			why = failed
 			mu.Unlock()
-			return
+			return why
 		}
 		pending += size
 		mu.Unlock()
@@ -774,14 +892,14 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 		// The payload is sent back, so its length has to be kept in check — otherwise a peer
 		// would send a ping with a megabyte of data and we would pay for the reply.
 		if len(msg.Payload) != p2p.PingPayloadSize {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return fmt.Errorf("ping has %d B, expected %d", len(msg.Payload), p2p.PingPayloadSize)
 		}
 		return conn.Send(&p2p.Message{Command: p2p.CmdPong, Payload: msg.Payload})
 
 	case p2p.CmdPong:
 		if err := conn.Pong(msg.Payload, time.Now()); err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		return nil
@@ -789,7 +907,7 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdGetHeaders:
 		locator, err := p2p.DecodeGetHeaders(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		payload, err := p2p.EncodeHeaders(n.chain.HeadersFrom(locator, p2p.MaxHeadersPerMessage))
@@ -801,7 +919,7 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdGetData:
 		items, err := p2p.DecodeGetData(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		asked := make(map[p2p.InvItem]bool, len(items))
@@ -842,7 +960,7 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdInv:
 		items, err := p2p.DecodeInv(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		// We ask only for what we really do not have — and for a body only when we have a
@@ -902,17 +1020,17 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdAttestation:
 		att, err := p2p.DecodeAttestation(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
-		return n.acceptAttestation(att, addrOf(peer))
+		return n.attestationFrom(peer, att)
 
 	case p2p.CmdGetAttest:
 		// A peer asks for attestations it is missing (typically after a restart — finality
 		// state lives in memory only and duplicates are deliberately not relayed).
 		from, count, err := p2p.DecodeGetAttest(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		if n.finality == nil {
@@ -937,24 +1055,27 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdAttestations:
 		list, err := p2p.DecodeAttestations(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorTooManyItems)
+			n.peers.Charge(peer, p2p.MisbehaviorTooManyItems, "a list over the cap")
 			return err
 		}
 		for _, att := range list {
 			// The same path as an attestation from the network: the signature is verified, a
-			// duplicate is dropped and whatever is new is relayed on.
-			_ = n.acceptAttestation(att, addrOf(peer))
+			// duplicate is dropped and whatever is new is relayed on. A bad signature ends the
+			// list and the connection; the rest of what that peer sent is not looked at.
+			if err := n.attestationFrom(peer, att); err != nil {
+				return err
+			}
 		}
 		return nil
 
 	case p2p.CmdEquivocation:
 		ev, err := p2p.DecodeEquivocation(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		if err := n.acceptEquivocation(ev, addrOf(peer)); err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		return nil
@@ -966,7 +1087,7 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdAddr:
 		list, err := p2p.DecodeAddr(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		n.acceptAddrs(peer, list)
@@ -978,7 +1099,7 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdTx:
 		tx, err := p2p.DecodeTx(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		return n.acceptTx(peer, tx, addrOf(peer))
@@ -986,7 +1107,7 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdBlock:
 		blk, err := p2p.DecodeBlock(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		return n.acceptBlock(peer, blk)
@@ -994,16 +1115,13 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 	case p2p.CmdHeaders:
 		headers, err := p2p.DecodeHeaders(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorTooManyItems)
+			n.peers.Charge(peer, p2p.MisbehaviorTooManyItems, "a list over the cap")
 			return err
 		}
-		// How far the peer reaches is noted before anything else, and from every headers
-		// message — including one that brings nothing new. This is the only place where the
+		// How far the peer reaches is noted in acceptHeaders, from every header the node filed or
+		// already had — including a message that brings nothing new. That is the only place the
 		// number is refreshed after the handshake; without it `best_known` stays at the height
 		// the peer had when it connected.
-		for _, h := range headers {
-			peer.NoteHeight(uint64(h.Height))
-		}
 		added, err := n.acceptHeaders(peer, headers)
 		if err != nil {
 			return err
@@ -1027,8 +1145,17 @@ func (n *Node) handle(conn *p2p.Conn, peer *p2p.Peer, msg *p2p.Message) error {
 }
 
 func (n *Node) acceptHeaders(peer *p2p.Peer, headers []*chain.Header) (int, error) {
-	n.verifyingHeaders.Add(1)
-	defer n.verifyingHeaders.Add(-1)
+	// The batch counts as being verified (bodysync.go holds the park clock for it) only from its
+	// first header that passes the checks that cost nothing — one whose PoW is about to be
+	// computed. Headers the node has, or cannot link, are turned away for free: a peer that kept
+	// sending those would otherwise hold the clock, and the block whose body it withholds would
+	// never be parked. A header that gets this far is either real work or a ban.
+	verifying := false
+	defer func() {
+		if verifying {
+			n.verifyingHeaders.Add(-1)
+		}
+	}()
 	added, tipMoved, invalidSeen := 0, false, 0
 	for _, h := range headers {
 		// A message carries up to 2,000 headers, and on a light node a lane G header costs ~100 ms
@@ -1046,6 +1173,10 @@ func (n *Node) acceptHeaders(peer *p2p.Peer, headers []*chain.Header) (int, erro
 		changed := false
 		err := n.chain.CheckHeader(h)
 		if err == nil {
+			if !verifying {
+				verifying = true
+				n.verifyingHeaders.Add(1)
+			}
 			var pow chain.PoWChecker
 			if pow, err = n.pow(uint64(h.Height)); err != nil {
 				return added, err
@@ -1057,13 +1188,20 @@ func (n *Node) acceptHeaders(peer *p2p.Peer, headers []*chain.Header) (int, erro
 			// The header is verified — store it. It reaches the height index only further
 			// below, and only if it is on the active branch: the index is the manifest bodies
 			// are pulled by and the chain is restored from after a restart.
-			if perr := n.store.PutHeader(h); perr != nil {
+			// With it goes the time we accepted it at, so a restart does not change how long
+			// the node has held its chain (MESS counts by it).
+			seen, _ := n.chain.SeenAt(h.ID())
+			if perr := n.store.PutHeaderSeen(h, seen); perr != nil {
 				return added, perr
 			}
 			n.stats.heard(h.ID(), time.Now())
 			added++
 			tipMoved = tipMoved || changed
+			peer.NoteHeight(uint64(h.Height))
 		case err == chain.ErrDuplicate:
+			// A header the node has is one it verified: the peer reaches that far. The height of
+			// a header that was not taken is only a number the peer wrote, and is not noted.
+			peer.NoteHeight(uint64(h.Height))
 			continue
 		case err == chain.ErrUnknownParent:
 			// The peer sent headers out of order or from another branch — not a reason to ban.
@@ -1091,7 +1229,7 @@ func (n *Node) acceptHeaders(peer *p2p.Peer, headers []*chain.Header) (int, erro
 			if errors.Is(err, chain.ErrBadPoW) {
 				points = p2p.MisbehaviorBadPoW
 			}
-			n.peers.Misbehaving(peer, points)
+			n.peers.Charge(peer, points, fmt.Sprintf("an invalid header at height %d: %v", h.Height, err))
 			return added, fmt.Errorf("invalid header at height %d: %w", h.Height, err)
 		}
 	}
@@ -1112,6 +1250,7 @@ func (n *Node) acceptHeaders(peer *p2p.Peer, headers []*chain.Header) (int, erro
 		n.announce([]p2p.InvItem{{Type: p2p.InvBlock, ID: tip}}, addrOf(peer))
 	}
 	if added > 0 {
+		n.noteProgress()
 		_, height, id := n.chain.Tip()
 		log.Printf("accepted %d headers, the tip is now %d (%x)", added, height, id[:6])
 	}
@@ -1172,7 +1311,7 @@ func (n *Node) acceptTx(peer *p2p.Peer, tx *chain.Tx, from string) error {
 		// A signature that does not hold passed every cheap check, so it cost us the expensive
 		// one; an honest node relays only what it verified itself.
 		if errors.Is(err, chain.ErrBadTxSignature) && peer != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 		}
 		return nil
 	}
@@ -1452,6 +1591,11 @@ func (n *Node) submitBlock(blk *chain.Block) error {
 		return fmt.Errorf("invalid header: %w", err)
 	}
 	n.stats.heard(id, n.applyStart)
+	// The header first, with the time we accepted it at; PutBlock keeps no time.
+	seen, _ := n.chain.SeenAt(id)
+	if err := n.store.PutHeaderSeen(h, seen); err != nil {
+		return err
+	}
 	if err := n.store.PutBlock(blk); err != nil {
 		return err
 	}
@@ -1507,7 +1651,7 @@ func (n *Node) requestBodies(conn *p2p.Conn, peer *p2p.Peer, ids [][32]byte) err
 		}
 		blk, err := p2p.DecodeBlock(msg.Payload)
 		if err != nil {
-			n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+			n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 			return err
 		}
 		if err := n.acceptBlock(peer, blk); err != nil {

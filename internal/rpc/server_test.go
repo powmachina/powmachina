@@ -39,6 +39,8 @@ type fakeBackend struct {
 	syncPeers   int
 	syncBest    uint64
 	syncApplied uint64
+	// health is what NetHealth reports; the zero value is a node with nothing to complain about
+	health NetHealth
 	// releases is what PeerReleases reports; nil stands for a node with no peers
 	releases map[string]int
 }
@@ -171,6 +173,8 @@ func (f *fakeBackend) TrustedWork() bool               { return true }
 func (f *fakeBackend) ClockSkew() (time.Duration, int) { return 0, 0 }
 
 func (f *fakeBackend) PeerReleases() map[string]int { return f.releases }
+
+func (f *fakeBackend) NetHealth() NetHealth { return f.health }
 
 // SyncState: two peers, the chain reaches the tip according to them and the UTXO set is
 // finished — that is, a synced node. Tests that want the opposite set the fields themselves.
@@ -1291,5 +1295,42 @@ func TestGetTemplateBelowTipIsOptIn(t *testing.T) {
 	res, rerr = call(t, s, "", "gettemplate", map[string]any{"lane": "G", "below_tip": true})
 	if rerr != nil || res["height"] != float64(10) {
 		t.Fatalf("gettemplate with below_tip did not reach TemplateBelowTip: %v %v", res, rerr)
+	}
+}
+
+// A node with no peer and an old tip is not synced, whatever its heights say: there is nobody to
+// report a longer chain. A stalled tip with peers that report nothing better stays synced — a
+// network that stopped has to be able to start again.
+func TestGetInfoNetHealth(t *testing.T) {
+	info := func(b *fakeBackend) map[string]any {
+		var res struct {
+			Result map[string]any `json:"result"`
+		}
+		callJSON(t, NewServer(b, "secret"), "getinfo", nil, &res)
+		return res.Result
+	}
+
+	alone := info(&fakeBackend{height: 1000, syncPeers: 0, syncBest: 0, syncApplied: 1000,
+		health: NetHealth{TipAge: 253 * time.Hour, Stalled: true, Alone: true}})
+	if alone["synced"] != false {
+		t.Error("a node with no peer and an old tip reports itself as synced")
+	}
+	if alone["stalled"] != true || alone["tip_age_s"] != float64(253*3600) {
+		t.Errorf("stalled = %v, tip_age_s = %v", alone["stalled"], alone["tip_age_s"])
+	}
+
+	stopped := info(&fakeBackend{height: 1000, syncPeers: 3, syncBest: 1000, syncApplied: 1000,
+		health: NetHealth{TipAge: time.Hour, Stalled: true, OutboundPeers: 3, OutboundGroups: 2}})
+	if stopped["synced"] != true || stopped["stalled"] != true {
+		t.Errorf("a stopped network: synced = %v, stalled = %v", stopped["synced"], stopped["stalled"])
+	}
+	if stopped["outbound_peers"] != float64(3) || stopped["outbound_groups"] != float64(2) {
+		t.Errorf("outbound_peers = %v, outbound_groups = %v", stopped["outbound_peers"], stopped["outbound_groups"])
+	}
+
+	healthy := info(&fakeBackend{height: 1000, syncPeers: 3, syncBest: 1000, syncApplied: 1000,
+		health: NetHealth{TipAge: 20 * time.Second, OutboundPeers: 8, OutboundGroups: 8}})
+	if healthy["synced"] != true || healthy["stalled"] != false {
+		t.Errorf("a healthy node: synced = %v, stalled = %v", healthy["synced"], healthy["stalled"])
 	}
 }

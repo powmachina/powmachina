@@ -31,6 +31,10 @@ type Client struct {
 	// signs two blocks at one height, whatever the server asks.
 	Finality *finkey.Signer
 
+	// healthySession is how long a connection must last to count as real work and start the
+	// reconnect wait over (zero = the default, one minute). A field only so a test can shorten it.
+	healthySession time.Duration
+
 	mu      sync.Mutex
 	conn    net.Conn
 	enc     *json.Encoder
@@ -74,8 +78,17 @@ func (c *Client) dial() (net.Conn, error) {
 // Run implements miner.Feed: it connects, logs in and hands the jobs from the server to the miner.
 func (c *Client) Run(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-chan struct{}) error {
 	backoff := time.Second
+	// A session that stayed up this long was real work, not a server that takes the login and drops;
+	// only such a session starts the waiting over. The back-off is for a server that cannot be used,
+	// not for the sum of the outages of a process that runs for weeks — but a login alone is not
+	// enough to forget it, or a server that accepts the login and hangs up is dialled once a second.
+	healthySession := c.healthySession
+	if healthySession == 0 {
+		healthySession = time.Minute
+	}
 	for {
-		err := c.session(lanes, set, quit)
+		start := time.Now()
+		err := c.session(lanes, set, quit, func() {})
 		for _, l := range lanes {
 			set(l, nil)
 		}
@@ -88,6 +101,9 @@ func (c *Client) Run(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-chan 
 		if errors.As(err, &se) && se.Code == ErrCodeBadLogin {
 			return fmt.Errorf("stratum login rejected: %s", se.Message)
 		}
+		if time.Since(start) >= healthySession {
+			backoff = time.Second
+		}
 		// The error can quote what the server sent, a line that would not parse for one.
 		c.logf("stratum: %s — reconnecting in %v", safetext.Line(fmt.Sprint(err), 2*maxServerText), backoff)
 		select {
@@ -99,12 +115,37 @@ func (c *Client) Run(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-chan 
 	}
 }
 
-func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-chan struct{}) error {
+// session is one connection, from the dial to its end. loggedIn is called once the server took the login.
+func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-chan struct{}, loggedIn func()) error {
 	conn, err := c.dial()
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	done := make(chan struct{})
+	// The blocks the server asks the finality key to sign are signed by one worker, in the order
+	// they were asked for. It is waited for before the session returns, so that nothing of this
+	// connection signs or sends once the next one is up.
+	var asks chan AttestParams
+	if c.Finality != nil {
+		asks = make(chan AttestParams, maxAttestQueue)
+		signed := make(chan struct{})
+		go func() {
+			defer close(signed)
+			for p := range asks {
+				select {
+				case <-done:
+					continue // the connection is gone, what still waited is not signed
+				default:
+				}
+				c.attest(p)
+			}
+		}()
+		defer func() {
+			close(asks)
+			<-signed
+		}()
+	}
 	c.mu.Lock()
 	c.conn, c.enc, c.pending = conn, json.NewEncoder(conn), map[uint64]chan *Response{}
 	c.mu.Unlock()
@@ -116,7 +157,6 @@ func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-c
 		c.conn, c.enc, c.pending = nil, nil, nil
 		c.mu.Unlock()
 	}()
-	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		select {
@@ -138,7 +178,8 @@ func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-c
 		return err
 	}
 	r := bufio.NewReaderSize(conn, MaxLine)
-	var loggedIn bool
+	var in bool
+	var heights attestHeights
 	keep := time.NewTicker(60 * time.Second)
 	defer keep.Stop()
 	go func() {
@@ -173,7 +214,7 @@ func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-c
 		if msg.Method == "" && msg.ID != nil {
 			resp := &Response{ID: *msg.ID, Result: msg.Result, Error: msg.Error}
 			c.deliver(resp)
-			if !loggedIn {
+			if !in {
 				if resp.Error != nil {
 					return resp.Error
 				}
@@ -183,7 +224,8 @@ func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-c
 				if res.Notice != "" {
 					c.logf("UPDATE: %s", fromServer(res.Notice))
 				}
-				loggedIn = true
+				in = true
+				loggedIn()
 			}
 			continue
 		}
@@ -197,11 +239,24 @@ func (c *Client) session(lanes []mh.Lane, set func(mh.Lane, *work.Job), quit <-c
 			if err != nil {
 				return err
 			}
+			heights.job(j.Height)
 			set(j.Lane, j)
 		case "attest":
 			var p AttestParams
-			if err := json.Unmarshal(msg.Params, &p); err == nil {
-				go c.attest(p)
+			if asks == nil || json.Unmarshal(msg.Params, &p) != nil {
+				continue
+			}
+			sign, why := heights.ask(p.Height, in)
+			if sign {
+				select {
+				case asks <- p:
+					heights.queued(p.Height)
+				default:
+					why = "too many blocks are waiting to be signed"
+				}
+			}
+			if why != "" {
+				c.logf("finality: not signing height %d: %s", p.Height, why)
 			}
 		case "pause":
 			var p PauseParams
@@ -246,6 +301,61 @@ func (c *Client) deliver(r *Response) {
 		ch <- r
 	}
 }
+
+// maxAttestQueue is how many blocks wait for the finality key at most. A server asks for one a block,
+// and the key signs in milliseconds; the room is for a server slow to take the signatures.
+const maxAttestQueue = 16
+
+// attestHeights is what one connection has told the client about heights: the highest height of a job
+// it sent and the highest height it had the key asked to sign.
+//
+// The key signs one block a height and nothing below the last height it signed (finkey.Signer), so
+// a height far above the chain signed once would make it refuse every real one. A server asks for
+// the block at the finality depth below its tip, and the job it sends is for the block after the
+// tip: an honest request is always below the height of a job. One above every job the connection
+// has sent is therefore not signed, and before the first job none is.
+//
+// The height of a job is the server's word too. How far ahead a job may be believed is the key's own
+// limit, counted from the clock and from what it signed before (finkey.Signer.SetPace).
+type attestHeights struct {
+	haveJob   bool
+	top       uint64 // the highest height of a job
+	haveAsked bool
+	asked     uint64 // the highest height handed to the signing worker
+	refused   uint64 // the last height refused, which the log already has (with logged)
+	logged    bool
+}
+
+func (a *attestHeights) job(height uint64) {
+	if !a.haveJob || height > a.top {
+		a.haveJob, a.top = true, height
+	}
+}
+
+// ask tells whether a request to sign `height` goes to the key. why is what to log when it does
+// not; it is empty for a request that is only a repeat — a height already handed over, or one below
+// it, which the server asked for before — and for a refusal already logged for that height.
+func (a *attestHeights) ask(height uint64, loggedIn bool) (sign bool, why string) {
+	switch {
+	case !loggedIn:
+		why = "the server asked before it took the login"
+	case !a.haveJob:
+		why = "the server has sent no job yet"
+	case height > a.top:
+		why = fmt.Sprintf("it is above the height of every job the server sent (%d)", a.top)
+	case a.haveAsked && height <= a.asked:
+		return false, ""
+	default:
+		return true, ""
+	}
+	if a.logged && a.refused == height {
+		return false, ""
+	}
+	a.logged, a.refused = true, height
+	return false, why
+}
+
+func (a *attestHeights) queued(height uint64) { a.haveAsked, a.asked = true, height }
 
 // attest signs the block the server named and sends the signature back. A server that asks for a
 // second block at a height the key already signed is told nothing: the signer refuses, and the log

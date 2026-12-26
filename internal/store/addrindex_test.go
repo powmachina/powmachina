@@ -1,7 +1,9 @@
 package store
 
 import (
+	"encoding/binary"
 	"errors"
+	"math"
 	"testing"
 
 	"powmachina/internal/chain"
@@ -488,5 +490,67 @@ func TestRichListUnwindsWithReorg(t *testing.T) {
 		if e.Key == skB {
 			t.Fatal("B is in the list even though it received nothing before block 1")
 		}
+	}
+}
+
+// A caller's limit reaches the index straight from the RPC. A limit as large as an int can hold has
+// to be cut down to the documented maximum, and must not size the result before the scan has found a
+// single row — setting that much memory aside up front ends the process.
+func TestIndexReadsBoundACallersLimit(t *testing.T) {
+	var keyA [32]byte
+	keyA[0] = 0xAA
+
+	// A chain a little longer than one page: every block pays its coinbase to the same address, so the
+	// address has one movement at each height.
+	const blocks = MaxAddrHistory + 5
+	chainBlocks := make([]*chain.Block, 0, blocks)
+	var prev [32]byte
+	for h := uint32(0); h < blocks; h++ {
+		var in [32]byte
+		binary.BigEndian.PutUint32(in[:], h)
+		cb := &chain.Tx{Version: 1, Inputs: []chain.TxIn{{PrevTxID: in, PrevIndex: chain.CoinbaseIndex}},
+			Outputs: []chain.TxOut{{Value: 1_000_000, Script: keyA[:]}}}
+		b := &chain.Block{Header: &chain.Header{Version: 1, PrevBlock: prev, Bits: chain.RegtestTargetBits,
+			Height: h, Time: 1_700_000_000 + h*120, Lane: 1}, Txs: []*chain.Tx{cb}}
+		b.Seal()
+		prev = b.Header.ID()
+		chainBlocks = append(chainBlocks, b)
+	}
+	s := openIndexed(t)
+	applyAll(t, s, chainBlocks)
+	skA := ScriptKeyFor(0, keyA[:])
+
+	for _, limit := range []int{MaxAddrHistory + 1, 1_000_000_000, math.MaxInt} {
+		hist, err := s.AddrHistory(skA, 0, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hist) != MaxAddrHistory {
+			t.Fatalf("limit %d: %d movements came back, the maximum is %d", limit, len(hist), MaxAddrHistory)
+		}
+		// The page is the newest movements, and the next one continues below it.
+		if hist[0].Height != blocks-1 || hist[len(hist)-1].Height != blocks-MaxAddrHistory {
+			t.Fatalf("limit %d: the page spans heights %d..%d", limit, hist[0].Height, hist[len(hist)-1].Height)
+		}
+
+		rich, err := s.RichList(limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rich) != 1 {
+			t.Fatalf("limit %d: the rich list has %d rows, expected 1", limit, len(rich))
+		}
+		if cap(rich) > maxIndexPrealloc {
+			t.Fatalf("limit %d: the rich list set aside room for %d rows for one row", limit, cap(rich))
+		}
+	}
+
+	// A short history asked for with a huge limit does not set aside a huge page either.
+	short, err := s.AddrHistory(skA, 3, math.MaxInt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(short) != 3 || cap(short) > maxIndexPrealloc {
+		t.Fatalf("a history of 3 movements came back as %d with room for %d", len(short), cap(short))
 	}
 }

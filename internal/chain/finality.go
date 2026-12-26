@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"powmachina/internal/mh"
 )
@@ -45,6 +46,13 @@ const (
 	// hold finality still until they left the window, a day later. Its seat goes after three hours
 	// instead: from its weight and from the whole. It is read off the chain, so every node agrees.
 	FinalityActive uint64 = 360
+	// FinalityHold is how long a node has to have held a block before it counts it final, on
+	// mainnet and testnet. The quorum of a height is read off the node's own branch, so a branch
+	// handed to a node that was away brings its own quorum with it — a private branch long enough
+	// is signed by its miner alone. A node on the network reaches the depth some forty minutes
+	// after the block came, so the wait changes nothing for it; a node that got its chain in one
+	// piece finalizes nothing of it for ten minutes, and by then it has heard the real chain.
+	FinalityHold = 10 * time.Minute
 	// A block is final when the keys that signed it hold more than FinalityNum/FinalityDen of the
 	// quorum's weight. Two thirds: two conflicting blocks can only both be final if more than a
 	// third of the weight signed both, and a key that does that is caught (Equivocation).

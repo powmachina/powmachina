@@ -657,25 +657,7 @@ func (n *Node) ApplyReadyBodies() error {
 		applied, err := n.store.ApplyStored(headerTip, store.ApplyHooks{
 			Validate: func(b *chain.Block) error {
 				n.applyStart = time.Now()
-				view := &checkedCoins{s: n.store}
-				if verr := b.ValidateBlock(view, n.params); verr != nil {
-					if view.err != nil {
-						// The disk failed, not the block: `failed` stays empty and nothing
-						// is marked.
-						return fmt.Errorf("reading the UTXO set: %w", view.err)
-					}
-					failed = b
-					return verr
-				}
-				// The settlement is under the header (the body root), so a bad one is the
-				// block's, never the copy's.
-				if serr := n.checkSettlement(b); serr != nil {
-					if !errors.Is(serr, chain.ErrSettlementUnchecked) {
-						failed = b
-					}
-					return serr
-				}
-				return nil
+				return n.validateStored(b, &failed)
 			},
 			Applied: func(b *chain.Block) {
 				n.onBlockApplied(b)
@@ -700,25 +682,57 @@ func (n *Node) ApplyReadyBodies() error {
 		if failed == nil {
 			return err // something other than validation failed (storage)
 		}
-		// The id of a block does not cover the witnesses. When everything the header commits to
-		// is valid, the failure says something about this copy of the body and nothing about
-		// the block: marking the block invalid would let anybody who relays it cut us off from
-		// the chain by flipping a byte of a signature.
-		view := &checkedCoins{s: n.store}
-		committed := failed.ValidateCommitted(view, n.params)
-		if view.err != nil {
-			return fmt.Errorf("reading the UTXO set: %w", view.err)
-		}
-		// Where the coinbase commits to the witnesses and this body matches it, the witnesses
-		// are the miner's own: the failure is the block's.
-		if committed == nil && !failed.WitnessesCommitted(n.params) {
-			return n.dropBadCopyLocked(failed, err)
-		}
-		if ierr := n.invalidateBranchLocked(failed, err); ierr != nil {
-			return ierr
+		if serr := n.settleFailedBodyLocked(failed, err); serr != nil {
+			return serr
 		}
 	}
 	return nil
+}
+
+// validateStored validates a stored body against the UTXO set and its branch, and tells a block
+// that failed from a block this node could not check. `failed` is set only when the failure says
+// something about the body: a failed read of the UTXO set or a settlement that could not be
+// checked leaves it empty, and the caller then marks nothing. Called with applyMu held.
+func (n *Node) validateStored(b *chain.Block, failed **chain.Block) error {
+	view := &checkedCoins{s: n.store}
+	if verr := b.ValidateBlock(view, n.params); verr != nil {
+		if view.err != nil {
+			// The disk failed, not the block: `failed` stays empty and nothing
+			// is marked.
+			return fmt.Errorf("reading the UTXO set: %w", view.err)
+		}
+		*failed = b
+		return verr
+	}
+	// The settlement is under the header (the body root), so a bad one is the
+	// block's, never the copy's.
+	if serr := n.checkSettlement(b); serr != nil {
+		if !errors.Is(serr, chain.ErrSettlementUnchecked) {
+			*failed = b
+		}
+		return serr
+	}
+	return nil
+}
+
+// settleFailedBodyLocked decides what a body that failed validation costs: the block, or only
+// this copy of it. Called with applyMu held.
+func (n *Node) settleFailedBodyLocked(failed *chain.Block, why error) error {
+	// The id of a block does not cover the witnesses. When everything the header commits to
+	// is valid, the failure says something about this copy of the body and nothing about
+	// the block: marking the block invalid would let anybody who relays it cut us off from
+	// the chain by flipping a byte of a signature.
+	view := &checkedCoins{s: n.store}
+	committed := failed.ValidateCommitted(view, n.params)
+	if view.err != nil {
+		return fmt.Errorf("reading the UTXO set: %w", view.err)
+	}
+	// Where the coinbase commits to the witnesses and this body matches it, the witnesses
+	// are the miner's own: the failure is the block's.
+	if committed == nil && !failed.WitnessesCommitted(n.params) {
+		return n.dropBadCopyLocked(failed, why)
+	}
+	return n.invalidateBranchLocked(failed, why)
 }
 
 // checkedCoins is the UTXO set as validation sees it, remembering a read that failed. To a
@@ -819,7 +833,7 @@ func (n *Node) dropBadCopyLocked(blk *chain.Block, why error) error {
 	from := "disk or a mirror"
 	if peer := n.bodies.source(id); peer != nil {
 		from = addrOf(peer)
-		n.peers.Misbehaving(peer, p2p.MisbehaviorBadCopy)
+		n.peers.Charge(peer, p2p.MisbehaviorBadCopy, "a block body that failed validation")
 	}
 	n.bodies.badBody()
 	log.Printf("⚠ the body of block %d (%x) from %s failed validation: %v — the copy is dropped, the block stays",
@@ -1028,7 +1042,7 @@ func (n *Node) storeBody(peer *p2p.Peer, blk *chain.Block) error {
 		n.bodies.badBody()
 		log.Printf("⚠ the body for height %d from %s does not match the manifest: %v",
 			blk.Header.Height, addrOf(peer), err)
-		n.peers.Misbehaving(peer, p2p.MisbehaviorInvalidBlock)
+		n.peers.Charge(peer, p2p.MisbehaviorInvalidBlock, "a block body that is not the block's")
 		return err
 	}
 	if err := n.checkBodyCopy(blk); err != nil {
@@ -1037,7 +1051,7 @@ func (n *Node) storeBody(peer *p2p.Peer, blk *chain.Block) error {
 		n.bodies.badBody()
 		log.Printf("⚠ the body for height %d from %s is not the block's: %v",
 			blk.Header.Height, addrOf(peer), err)
-		n.peers.Misbehaving(peer, p2p.MisbehaviorInvalidBlock)
+		n.peers.Charge(peer, p2p.MisbehaviorInvalidBlock, "a block body that is not the block's")
 		return err
 	}
 	if err := n.store.PutBlock(blk); err != nil {
@@ -1065,6 +1079,7 @@ func (n *Node) checkBodyCopy(blk *chain.Block) error {
 func (n *Node) onBlockApplied(b *chain.Block) {
 	now := time.Now()
 	n.stats.applied(b, now.Sub(n.applyStart), now)
+	n.noteProgress()
 	n.mempool.RemoveConfirmed(b)
 	go n.retryOrphanShares(b.Header.ID())
 	// The mempool holds what was valid for this block's height. When the next block is the

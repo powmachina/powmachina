@@ -1,6 +1,7 @@
 package finkey
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,5 +113,46 @@ func TestTheRecordBelongsToItsChain(t *testing.T) {
 	}
 	if _, ok := sign(legacy, 2_882, [32]byte{5}); !ok {
 		t.Fatal("a record without a chain still limited the key")
+	}
+}
+
+// A rename is an entry in the directory, and the directory is written out on its own. Without that
+// last step a power loss can bring the old file back — the record of a lower signed height. The
+// directory is synced after the rename, and when that fails the write has failed.
+func TestWriteFileSyncSyncsTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "finality.last")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The real thing, on a real directory.
+	if err := WriteFileSync(path, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	real := syncDir
+	defer func() { syncDir = real }()
+	var synced []string
+	syncDir = func(d string) error {
+		// By now the new file has to be under its name: the sync is of the rename.
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "second" {
+			t.Errorf("the directory was synced before the rename: %q, %v", got, err)
+		}
+		synced = append(synced, d)
+		return nil
+	}
+	if err := WriteFileSync(path, []byte("second"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != 1 || synced[0] != dir {
+		t.Fatalf("the directory %s was synced %d times: %v", dir, len(synced), synced)
+	}
+
+	failed := errors.New("the disk is gone")
+	syncDir = func(string) error { return failed }
+	if err := WriteFileSync(path, []byte("third"), 0o600); !errors.Is(err, failed) {
+		t.Fatalf("a directory that cannot be written out answered %v", err)
 	}
 }

@@ -1,6 +1,8 @@
 package chain
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"time"
@@ -108,6 +110,32 @@ func (p *NetParams) ForkHeight(f Fork) (uint64, bool) {
 func (p *NetParams) Active(f Fork, height uint64) bool {
 	at, ok := p.ForkHeight(f)
 	return ok && height >= at
+}
+
+// RulesRevision counts the changes to what this binary accepts that have no line in a fork
+// table: a fix after which a block refused before is valid. Raise it with every such change —
+// a node then looks again at the blocks it has marked invalid (RulesFingerprint).
+const RulesRevision uint32 = 1
+
+// RulesFingerprint identifies the consensus rules this binary enforces on this network: the
+// fork table and RulesRevision. It never reaches the wire or a block. The node stores it next
+// to its list of invalid blocks, and a binary with another fingerprint checks those blocks
+// again instead of trusting a verdict made under other rules.
+func (p *NetParams) RulesFingerprint() []byte {
+	forks := append([]ForkAt(nil), p.Forks...)
+	sort.Slice(forks, func(i, j int) bool { return forks[i].Fork < forks[j].Fork })
+	h := sha256.New()
+	h.Write([]byte("powmachina rules"))
+	h.Write(p.Magic[:])
+	var b [8]byte
+	binary.LittleEndian.PutUint32(b[:4], RulesRevision)
+	h.Write(b[:4])
+	for _, at := range forks {
+		h.Write([]byte{byte(at.Fork)})
+		binary.LittleEndian.PutUint64(b[:], at.Height)
+		h.Write(b[:])
+	}
+	return h.Sum(nil)
 }
 
 // Rules is what a transaction is checked against: a network and the height of the block the

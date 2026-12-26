@@ -6,6 +6,7 @@
 //
 // That merging them into one unit changed nothing is held by randomx_conformance_test.go —
 // it runs upstream's official test vectors against this build.
+#include "mh_alloc.h"
 #include "csrc/randomx/src/aes_hash.cpp"
 #include "csrc/randomx/src/allocator.cpp"
 #include "csrc/randomx/src/assembly_generator_x86.cpp"

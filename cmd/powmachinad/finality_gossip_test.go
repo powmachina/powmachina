@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ed25519"
 	"fmt"
 	"testing"
 	"time"
@@ -126,4 +127,95 @@ func TestBadAttestationIsNotForwarded(t *testing.T) {
 	if msg.Command != p2p.CmdPong {
 		t.Fatalf("an attestation with a bad signature was forwarded (%q)", msg.Command)
 	}
+}
+
+// An attestation of a key with a seat whose signature does not hold is the sender's own making: a
+// node passes on only what it verified. It used to cost nothing, so one message could be sent over
+// and over, a signature check each time. Now it ends the connection with a ban and the rest of the
+// list is not looked at — while everything an honest peer sends by accident stays free.
+func TestABadAttestationSignatureIsCharged(t *testing.T) {
+	node, addr, cleanup := listeningNode(t)
+	defer cleanup()
+	node.noAttest = true
+	if err := node.MineBlocks(finalityBlocks + 3); err != nil {
+		t.Fatal(err)
+	}
+	target, id := pendingOf(t, node)
+	_, tip, _ := node.chain.Tip()
+	gen := node.chain.GenesisID()
+	unsigned := func(a chain.Attestation) chain.Attestation {
+		a.Signature = make([]byte, len(a.Signature))
+		return a
+	}
+	sendOne := func(conn *p2p.Conn, a chain.Attestation) {
+		t.Helper()
+		payload, err := p2p.EncodeAttestation(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Send(&p2p.Message{Command: p2p.CmdAttestation, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// What honest peers send: a key that has no seat on this node's chain (signed or not — the seat
+	// is looked at first), a height above the tip, and the same attestation twice.
+	honest := rawPeer(t, addr, 0xA11CE)
+	_, stranger, _ := ed25519.GenerateKey(nil)
+	older, _ := node.chain.BlockIDAt(target - 1)
+	sendOne(honest, chain.Sign(stranger, gen, target, id))
+	sendOne(honest, unsigned(chain.Sign(stranger, gen, target, id)))
+	sendOne(honest, chain.Sign(node.signer.Priv(), gen, tip+5, id))
+	sendOne(honest, chain.Sign(node.signer.Priv(), gen, target-1, older))
+	sendOne(honest, chain.Sign(node.signer.Priv(), gen, target-1, older))
+	nonce := []byte{1, 1, 2, 2, 3, 3, 4, 4}
+	if err := honest.Send(&p2p.Message{Command: p2p.CmdPing, Payload: nonce}); err != nil {
+		t.Fatal(err)
+	}
+	// The pong is answered ahead of the queue, so the attestations are waited for by their effect.
+	waitFor(t, 10*time.Second, func() bool { return len(node.finality.InRange(target-1, target-1, 10)) == 1 },
+		"the valid attestation was not filed")
+	if msg, err := honest.Recv(); err != nil || msg.Command != p2p.CmdPong {
+		t.Fatalf("the node did not answer a peer that sent nothing wrong: %v %v", msg, err)
+	}
+	if score := peerOf(t, node, 0xA11CE).BanScore(); score != 0 {
+		t.Fatalf("attestations an honest peer sends cost it %d points", score)
+	}
+
+	// A list whose first entry carries a bad signature of a seated key: the connection ends, the
+	// host is banned, and the valid entry behind it is not taken from that peer.
+	liar := rawPeer(t, addr, 0xBAD)
+	gone := drain(liar)
+	good := chain.Sign(node.signer.Priv(), gen, target, id)
+	payload, err := p2p.EncodeAttestations([]chain.Attestation{unsigned(good), good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := liar.Send(&p2p.Message{Command: p2p.CmdAttestations, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	mustHangUp(t, gone, "a peer with a bad attestation signature")
+	if got := node.finality.InRange(target, target, 10); len(got) != 0 {
+		t.Fatalf("%d attestations taken from a list that began with a bad signature", len(got))
+	}
+	if !node.peers.IsBanned(addr) {
+		t.Fatal("a bad attestation signature did not ban its sender")
+	}
+}
+
+// peerOf is the peer that shook hands with the given nonce.
+func peerOf(t *testing.T, n *Node, nonce uint64) *p2p.Peer {
+	t.Helper()
+	var found *p2p.Peer
+	waitFor(t, 5*time.Second, func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for _, l := range n.shareLinks {
+			if l.peer != nil && l.peer.Version != nil && l.peer.Version.Nonce == nonce {
+				found = l.peer
+			}
+		}
+		return found != nil
+	}, "the node did not register the peer")
+	return found
 }

@@ -73,6 +73,9 @@ type Backend interface {
 	// finished up to. Without a target "I am at 40 %" cannot be said — the node knows its own
 	// tip, not the end.
 	SyncState() (peers int, bestKnown, applied uint64)
+	// NetHealth is how the node stands towards the network: the age of its tip, whether the tip
+	// has stalled and where its outbound connections lead.
+	NetHealth() NetHealth
 	// PeerReleases is how many connected peers run each release, as they reported it themselves:
 	// canonical "vX.Y.Z" keys, "" for a peer that sent no clean release. Diagnostics only — a peer
 	// can claim any release, nothing is decided by it.
@@ -470,6 +473,20 @@ func (s *Server) dispatch(req request) (any, error) {
 	}
 }
 
+// NetHealth is what a node knows about its own standing towards the network. None of it comes
+// from a peer's word: the age of our tip and our own connections.
+type NetHealth struct {
+	// TipAge is the time since the tip's timestamp.
+	TipAge time.Duration
+	// Stalled: the tip is old and nothing has moved it for as long — no header, no block.
+	Stalled bool
+	// Alone: the tip is old and the node has no peer at all.
+	Alone bool
+	// OutboundPeers and OutboundGroups: the connections the node made itself and the number of
+	// network groups they lead into.
+	OutboundPeers, OutboundGroups int
+}
+
 func (s *Server) getInfo() (any, error) {
 	hdr, height, id := s.backend.Tip()
 	skew, samples := s.backend.ClockSkew()
@@ -508,7 +525,14 @@ func (s *Server) getInfo() (any, error) {
 	}
 
 	trustedWork := s.backend.TrustedWork() && !degraded
-	synced := applied >= height && (bestKnown == 0 || height >= bestKnown) && !degraded
+	// A node with no peer has nobody to report a longer chain, so "nobody reports more" says
+	// nothing: with an old tip on top it is cut off, not synced. A wallet acts on this flag — it
+	// writes a rejected payment off for good only when the node says it is synced.
+	//
+	// A stalled tip with peers that report nothing better stays synced: that is a network that
+	// stopped, and a network that stopped has to be able to start again.
+	health := s.backend.NetHealth()
+	synced := applied >= height && (bestKnown == 0 || height >= bestKnown) && !degraded && !health.Alone
 
 	return map[string]any{
 		"node_name": s.backend.NodeName(),
@@ -539,6 +563,15 @@ func (s *Server) getInfo() (any, error) {
 		"best_known":     bestKnown,
 		"applied_height": applied,
 		"synced":         synced,
+		// tip_age_s: seconds since the tip's timestamp. stalled: the tip is older than twenty
+		// block times and neither a header nor a block has moved it since — the node is cut
+		// off, on the wrong side of an upgrade, or the network has stopped. outbound_peers and
+		// outbound_groups: the connections this node made and how many networks they lead
+		// into; one group is one point of failure.
+		"tip_age_s":       int64(health.TipAge / time.Second),
+		"stalled":         health.Stalled,
+		"outbound_peers":  health.OutboundPeers,
+		"outbound_groups": health.OutboundGroups,
 		// peer_releases: how many peers run which release, by their own word ("" = unknown). It
 		// shows an operator how far a new release has spread; it is not used for anything else.
 		"peer_releases": peerReleases,

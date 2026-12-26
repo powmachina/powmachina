@@ -224,28 +224,42 @@ const (
 // through, the job stays open and the next nonce found for it is sent as well.
 //
 // With shares, every nonce goes to submitshare first, and on to submitblock when the node says it
-// is a block too. A share the node refuses (it went stale, say) costs nothing but itself.
+// is a block too. A share the node refuses (it went stale, say) costs nothing but itself. A share
+// is its own thing: it counts for 8 blocks after its parent, so one found for a job whose block has
+// been answered for — the miner's own block went in, or the tip moved on and the node refused it —
+// is sent all the same, and a share the node took stays taken when its block is refused.
 func (f *NodeFeed) Submit(j *work.Job, nonce uint64) (bool, bool, error) {
 	f.init()
-	f.mu.Lock()
-	took, settled := f.done[j]
-	f.mu.Unlock()
-	if settled {
-		return took, false, nil
+	settled := func() (took, ok bool) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		took, ok = f.done[j]
+		return
 	}
-	if j.Shares {
-		block, err := f.Src.SubmitShare(j.ShareAt(nonce))
-		switch {
-		case errors.Is(err, nodeclient.ErrRPC):
-			f.Log.Printf("lane %s: share refused: %v", j.Lane, err)
-			return false, false, nil
-		case err != nil:
-			return false, false, err
-		case !block:
-			return true, false, nil
+	if !j.Shares {
+		if took, ok := settled(); ok {
+			return took, false, nil
 		}
+		return f.submitBlock(j, nonce)
 	}
-	return f.submitBlock(j, nonce)
+	block, err := f.Src.SubmitShare(j.ShareAt(nonce))
+	switch {
+	case errors.Is(err, nodeclient.ErrRPC):
+		f.Log.Printf("lane %s: share refused: %v", j.Lane, err)
+		return false, false, nil
+	case err != nil:
+		return false, false, err
+	case !block:
+		return true, false, nil
+	}
+	if _, ok := settled(); ok {
+		return true, false, nil
+	}
+	took, isBlock, err := f.submitBlock(j, nonce)
+	if err != nil {
+		return false, false, err
+	}
+	return true, took && isBlock, nil
 }
 
 func (f *NodeFeed) submitBlock(j *work.Job, nonce uint64) (bool, bool, error) {

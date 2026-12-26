@@ -29,12 +29,14 @@ package randomx
 
 #include <stdlib.h>
 #include "randomx.h"
+
 */
 import "C"
 
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -279,11 +281,19 @@ func (c *KeyContext) NewVM() (*VM, error) {
 		cacheArg = c.cache
 	}
 	p := C.randomx_create_vm(c.flags, cacheArg, c.dataset)
+	large := c.flags&flagLargePages != 0
+	if p == nil && large && os.Getenv("POWM_RX_VMFALLBACK") != "0" {
+		// LARGE_PAGES on a VM only says where its 2 MiB
+		// scratchpad lives. When the dataset took the reserved pages and none is left for this
+		// thread, the thread used to be lost; now it gets an ordinary scratchpad and hashes.
+		large = false
+		p = C.randomx_create_vm(c.flags&^flagLargePages, cacheArg, c.dataset)
+	}
 	if p == nil {
 		return nil, fmt.Errorf("%w: vm", ErrAlloc)
 	}
 	c.vms++
-	vm := &VM{vm: p, ctx: c}
+	vm := &VM{vm: p, ctx: c, largePages: large}
 	runtime.SetFinalizer(vm, (*VM).Close)
 	return vm, nil
 }
@@ -332,7 +342,12 @@ func (c *KeyContext) vmClosed() {
 type VM struct {
 	vm  *C.randomx_vm
 	ctx *KeyContext
+	// largePages: the scratchpad is in a large page (the dataset's pages are the context's matter).
+	largePages bool
 }
+
+// UsesLargePages says whether this VM's scratchpad is in a large page.
+func (v *VM) UsesLargePages() bool { return v.largePages }
 
 // Hash computes the RandomX hash of the input. The output is the lane C PoW hash directly — no wrapper.
 func (v *VM) Hash(input []byte) [32]byte {

@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -59,13 +60,9 @@ func (n *Node) FinalityKey() *[32]byte {
 	return &k
 }
 
-// seatAt reads the seat of the block at a height of the active chain: its lane from the header,
-// its key from the coinbase. A block's seat never changes, so it is cached by id.
-func (n *Node) seatAt(height uint64) (chain.Seat, bool) {
-	id, ok := n.chain.BlockIDAt(height)
-	if !ok {
-		return chain.Seat{}, false
-	}
+// seatOf reads the seat of a block: its lane from the header, its key from the coinbase. A block's
+// seat never changes, so it is cached by id.
+func (n *Node) seatOf(id [32]byte) (chain.Seat, bool) {
 	n.seatMu.Lock()
 	s, ok := n.seats[id]
 	n.seatMu.Unlock()
@@ -94,6 +91,11 @@ func (n *Node) seatAt(height uint64) (chain.Seat, bool) {
 
 // quorumAt is the quorum for the block at a height of the active chain, nil while it cannot be
 // computed. It depends only on the blocks below that block, so it is cached by the block's id.
+//
+// The blocks below are the block's own ancestors, followed by PrevBlock from its id — not whatever
+// the active chain holds at those heights while the quorum is being counted. Read by height, a
+// reorganization in the middle of the count gave a quorum with seats of two branches, and it stayed
+// in the cache under the id of a block it does not belong to.
 func (n *Node) quorumAt(height uint64) *chain.Quorum {
 	if n.finality == nil {
 		return nil
@@ -108,7 +110,28 @@ func (n *Node) quorumAt(height uint64) *chain.Quorum {
 	if ok {
 		return q
 	}
-	q = chain.QuorumFor(height, n.params.FinalityWindow, n.params.FinalityActive, n.seatAt)
+	window := n.params.FinalityWindow
+	if window == 0 || height <= window {
+		return nil
+	}
+	// below[i] is the ancestor at height-window+i.
+	below := make([][32]byte, window)
+	at := id
+	for i := window; i > 0; i-- {
+		h, ok := n.chain.HeaderByID(at)
+		if !ok {
+			return nil
+		}
+		at = h.PrevBlock
+		below[i-1] = at
+	}
+	first := height - window
+	q = chain.QuorumFor(height, window, n.params.FinalityActive, func(h uint64) (chain.Seat, bool) {
+		if h < first || h >= height {
+			return chain.Seat{}, false
+		}
+		return n.seatOf(below[h-first])
+	})
 	if q == nil {
 		return nil
 	}
@@ -151,6 +174,24 @@ func (n *Node) quorumFloor() uint64 {
 func (n *Node) acceptAttestation(att chain.Attestation, from string) error {
 	_ = n.addAttestation(att, from)
 	return nil // not a reason to ban: the peer may be on another branch or ahead of us
+}
+
+// attestationFrom is acceptAttestation for an attestation a peer sent, and the one place the peer
+// pays for it.
+//
+// Only a bad signature costs anything, and it is an instant ban like a header with invalid PoW:
+// the signature does not depend on the branch or the height the node is at, a node passes on only
+// what it verified itself, and the check comes after the seat — so a peer that sends one made it
+// up, and without a price it could send the same one again and again, a verification each time.
+// Everything else stays free: a key without a seat here, an attestation the node already has, one
+// above its tip or below what is final are what honest peers on another branch or ahead send.
+func (n *Node) attestationFrom(peer *p2p.Peer, att chain.Attestation) error {
+	err := n.addAttestation(att, addrOf(peer))
+	if errors.Is(err, chain.ErrBadSignature) {
+		n.peers.Charge(peer, p2p.MisbehaviorBadSignature, fmt.Sprintf("an attestation for height %d with an invalid signature", att.Height))
+		return err
+	}
+	return nil
 }
 
 // addAttestation is acceptAttestation that says why an attestation was not taken — for a miner
@@ -281,7 +322,10 @@ func (n *Node) updateFinality(at uint64) {
 	}
 	before, _, hadFinal := n.finality.Finalized()
 	_, height, _ := n.chain.Tip()
-	n.finality.UpdateNewest(height, at, newest, n.chain.BlockIDAt, n.quorumAt, n.chain.HoldActive)
+	// Only a block the node has held for a while can become final here: a branch that came in one
+	// piece carries its own quorum, and the node must hear the rest of the network first.
+	held := func(h uint64) ([32]byte, bool) { return n.chain.BlockIDAtHeld(h, n.params.FinalityHold) }
+	n.finality.UpdateNewest(height, at, newest, held, n.quorumAt, n.chain.HoldActive)
 	if after, id, ok := n.finality.Finalized(); ok && (!hadFinal || after > before) {
 		log.Printf("finality advanced to height %d (%x)", after, id[:6])
 		n.saveFinality()

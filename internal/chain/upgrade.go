@@ -80,3 +80,39 @@ func (st ForkStatus) Warnings() []UpgradeWarning {
 	}
 	return out
 }
+
+// UnknownForksWarned lists the fork bits this binary does not know that are carried by enough of
+// the counted blocks for the loud warning above.
+func (st ForkStatus) UnknownForksWarned() []Fork {
+	if st.Window == 0 {
+		return nil
+	}
+	var out []Fork
+	for _, f := range st.Forks {
+		if f.Known {
+			continue
+		}
+		sig := 0
+		for _, n := range f.Signalling {
+			sig += n
+		}
+		if sig*100/st.Window >= unknownForkWarnPct {
+			out = append(out, f.Fork)
+		}
+	}
+	return out
+}
+
+// HeldUnknownFork is the warning a node keeps for a fork bit it once saw most of the network carry
+// and no longer does. The count is over the recent blocks of the node's own chain: a node the fork
+// left behind stops seeing the bit, because the blocks that carry it are on a branch it does not
+// follow — which is exactly when the warning matters most.
+func HeldUnknownFork(f Fork) UpgradeWarning {
+	return UpgradeWarning{
+		Severity: "warning",
+		Code:     "unknown-fork",
+		Message: fmt.Sprintf("most of the network signalled a consensus change this software does not implement "+
+			"(fork bit %d), and the chain this node follows no longer carries the signal. This node is probably on an "+
+			"abandoned branch — update the software. The warning stays until the node is restarted.", uint8(f)),
+	}
+}

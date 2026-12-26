@@ -20,6 +20,10 @@ type CreditNodeKey struct {
 	Prefix [32]byte
 }
 
+// creditDepth is the depth of the tree's leaves: the bits of a program. Nodes stand at the depths
+// above it, 0 to 255, which is what CreditNodeKey.Depth holds.
+const creditDepth = 256
+
 // creditBit is bit `depth` of a program, the most significant first.
 func creditBit(p [32]byte, depth int) bool { return p[depth/8]>>(7-depth%8)&1 == 1 }
 
@@ -76,6 +80,21 @@ var errCreditTree = errors.New("the stored credit tree does not match the entrie
 // sub is the subtree at (prefix, depth) after the change; `ch` are the changed programs in it,
 // sorted.
 func (t *treeUpdate) sub(prefix [32]byte, depth int, ch [][32]byte) ([32]byte, error) {
+	if depth == creditDepth {
+		// All the bits are given: the subtree is the one program `prefix`, an entry or nothing, and
+		// never a node.
+		if len(ch) > 0 {
+			if c := t.changed[prefix]; c != nil {
+				return CreditLeaf(prefix, *c), nil
+			}
+			return [32]byte{}, nil
+		}
+		c, ok, err := t.v.Credit(prefix)
+		if err != nil || !ok {
+			return [32]byte{}, err
+		}
+		return CreditLeaf(prefix, c), nil
+	}
 	if len(ch) == 0 {
 		// Untouched: the stored node, or the subtree's single entry, or nothing.
 		if h, ok, err := t.v.CreditNode(prefix, depth); err != nil || ok {

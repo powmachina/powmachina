@@ -358,3 +358,30 @@ func TestImmatureCoinbaseCountsDownToMaturity(t *testing.T) {
 		t.Fatalf("matured at H+%d, not H+%d", e.w.Status().Height-found, chain.CoinbaseMaturity)
 	}
 }
+
+// A batch has a cap on its calls: the body limit alone lets tens of thousands of short ones through,
+// and they are answered one after another in a single request.
+func TestBatchHasACapOnItsCalls(t *testing.T) {
+	e := setup(t)
+	batch := func(calls int) string {
+		return "[" + strings.TrimSuffix(strings.Repeat(`{"method":"getbalance","params":[],"id":1},`, calls), ",") + "]"
+	}
+	auth := "Bearer " + token
+
+	req, _ := http.NewRequest(http.MethodPost, e.srv.URL, strings.NewReader(batch(MaxBatch)))
+	req.Header.Set("Authorization", auth)
+	full, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer full.Body.Close()
+	var out []reply
+	if err := json.NewDecoder(full.Body).Decode(&out); err != nil || len(out) != MaxBatch || out[MaxBatch-1].Error != nil {
+		t.Fatalf("a batch of %d calls: %v, %d answers", MaxBatch, err, len(out))
+	}
+
+	_, r := e.raw(batch(MaxBatch+1), auth)
+	if r.Error == nil || r.Error.Code != codeInvalidRequest || !strings.Contains(r.Error.Message, "at most 100") {
+		t.Fatalf("a batch of %d calls answered %+v", MaxBatch+1, r.Error)
+	}
+}

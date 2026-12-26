@@ -218,11 +218,23 @@ func (s *Server) shareRates(ctx context.Context) *shareRates {
 	return &sr
 }
 
+// rigsTTL: the page asks every node the explorer knows, and the hashrates on it are estimates over
+// minutes of shares.
+const rigsTTL = 5 * time.Second
+
 // handleRigs shows the devices mining on the public stratum right now, and the addresses mining
 // through a node of their own.
 func (s *Server) handleRigs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
+	// A node that does not answer is left out of the page, so the build never fails; an error here is
+	// the visitor's own deadline, and the page then goes out empty rather than not at all.
+	d, _ := s.rigs.get(ctx, rigsTTL, s.cfg.Timeout, s.buildRigs)
+	s.render(w, r, "rigs.html", "Rigs", "rigs", d)
+}
+
+// buildRigs puts the Rigs page together. Nothing changes it after that: the visitors share it.
+func (s *Server) buildRigs(ctx context.Context) (rigsData, error) {
 	rigs := s.gatherRigs(ctx)
 	// Without the network's rates the page is the public stratum only.
 	net := s.shareRates(ctx)
@@ -248,5 +260,5 @@ func (s *Server) handleRigs(w http.ResponseWriter, r *http.Request) {
 	if net != nil {
 		d.TotalC, d.TotalG, d.Network = net.HashrateC, net.HashrateG, true
 	}
-	s.render(w, r, "rigs.html", "Rigs", "rigs", d)
+	return d, nil
 }

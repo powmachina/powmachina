@@ -188,3 +188,48 @@ func TestSmallBlockHasNoPager(t *testing.T) {
 		t.Fatal("a block of one transaction has a pager")
 	}
 }
+
+// The status line (getinfo) is on every page, the Transactions page is tens of calls to the node and
+// the Rigs page asks every node there is. None of them changes between two blocks, so the visitors
+// share one answer: the calls to the node do not grow with the page views.
+func TestPagesShareTheirAnswersFromTheNode(t *testing.T) {
+	node, calls := countingNode(t, nil)
+	defer node.Close()
+	h := newTestServer(t, node)
+
+	const views = 12
+	for _, path := range []string{"/explorer/txs", "/explorer/rigs", "/explorer/blocks", "/explorer/block/nonsense"} {
+		var wg sync.WaitGroup
+		for range views {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if rec := get(t, h, path); rec.Code != http.StatusOK && rec.Code != http.StatusNotFound {
+					t.Errorf("%s: status %d", path, rec.Code)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	if n := calls("getinfo"); n != 1 {
+		t.Errorf("%d page views made %d getinfo calls, expected one shared answer", 4*views, n)
+	}
+	// The Transactions page: its recent blocks once, and each of them and its transactions once.
+	txsBlocks := calls("getblocks") - views // the Blocks page asks for its own list on every view
+	if txsBlocks != 1 {
+		t.Errorf("%d views of the Transactions page asked for the recent blocks %d times", views, txsBlocks)
+	}
+	if n := calls("getblock"); n > recentTxBlocks {
+		t.Errorf("%d views of the Transactions page made %d getblock calls, one build is at most %d",
+			views, n, recentTxBlocks)
+	}
+	if n := calls("getrawtransaction"); n > recentTxLimit {
+		t.Errorf("%d views of the Transactions page made %d getrawtransaction calls, one build is at most %d",
+			views, n, recentTxLimit)
+	}
+	for _, method := range []string{"getstratuminfo", "getsharerates"} {
+		if n := calls(method); n != 1 {
+			t.Errorf("%d views of the Rigs page made %d %s calls, expected one shared answer", views, n, method)
+		}
+	}
+}

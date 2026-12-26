@@ -61,7 +61,10 @@ const (
 	prefixCreditDust   byte = 0x0F // <expiry:8 BE><payout:32>    -> ∅ (the credit is dust)
 	// For RPC, not for blocks: the keys by their last share, the most recent first.
 	prefixCreditRecent byte = 0x10 // <^last share:8 BE><payout:32> -> ∅
-	prefixMeta         byte = 0xFF // the meta keys below
+	// When the node accepted a header, by its own clock (blocks.go). A key space of its own, so a
+	// header stays the 89 bytes every version reads; a binary from before it never looks here.
+	prefixSeen byte = 0x11 // <id:32>            -> <unix seconds:8 BE>
+	prefixMeta byte = 0xFF // the meta keys below
 )
 
 var (
@@ -86,6 +89,9 @@ var (
 	keyCreditIndexed = []byte{prefixMeta, 'c', 'i', 'd', 'x'}
 	// keyCreditCount is how many keys hold a credit (8 B LE), kept with the indexes.
 	keyCreditCount = []byte{prefixMeta, 'c', 'c', 'n', 't'}
+	// keyRules is the fingerprint of the consensus rules the invalid marks were made under
+	// (invalid.go).
+	keyRules = []byte{prefixMeta, 'r', 'u', 'l', 'e', 's'}
 	// keyAddrIndexed is the same mark for the address index.
 	keyAddrIndexed = []byte{prefixMeta, 'a', 'd', 'i', 'd', 'x'}
 )

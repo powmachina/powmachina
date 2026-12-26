@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -95,6 +96,25 @@ func TestAMiningNodeFinalizesItsOwnChain(t *testing.T) {
 	// A reorg below a finalized block has to be refused.
 	if err := node.finality.CheckReorg(target - 1); err != chain.ErrFinalityRewrite {
 		t.Fatalf("a reorg below a finalized block: %v", err)
+	}
+}
+
+// On a network with a wait before finality, a chain the node has only just got is not final on it
+// yet, signed or not — and so it can still be replaced by the one the rest of the network has.
+func TestANodeDoesNotFinalizeWhatItJustGot(t *testing.T) {
+	params := chain.RegTest
+	params.FinalityHold = time.Hour
+	node := NewNode(params, chain.RegtestGenesis(), mh.TestProfile)
+	defer node.Close()
+	if err := node.MineBlocks(finalityBlocks + 3); err != nil {
+		t.Fatal(err)
+	}
+	target, id := pendingOf(t, node)
+	if signed := node.finality.Signed(target, id, node.quorumAt(target)); signed == 0 {
+		t.Fatal("setup: the node did not sign its block")
+	}
+	if got, _, ok := node.finality.Finalized(); ok {
+		t.Fatalf("height %d is final within the wait", got)
 	}
 }
 
@@ -346,5 +366,36 @@ func TestStratumMinerSignsThroughTheNode(t *testing.T) {
 	// The same signature again is not the miner's mistake.
 	if err := fresh.SubmitAttestation(chain.Sign(fresh.signer.Priv(), fresh.chain.GenesisID(), ft, fid)); err != nil {
 		t.Fatalf("the same signature again: %v", err)
+	}
+}
+
+// The quorum of a block is counted over that block's own ancestors. On a chain that stands still
+// they are the blocks the active chain holds at those heights, so both ways of reading them have
+// to give the same quorum.
+func TestQuorumIsCountedOverTheBlocksAncestors(t *testing.T) {
+	node := NewNode(chain.RegTest, chain.RegtestGenesis(), mh.TestProfile)
+	defer node.Close()
+	if err := node.MineBlocks(finalityBlocks + 3); err != nil {
+		t.Fatal(err)
+	}
+	_, tip, _ := node.chain.Tip()
+	got := node.quorumAt(tip)
+	if got == nil {
+		t.Fatal("no quorum at the tip")
+	}
+	want := chain.QuorumFor(tip, node.params.FinalityWindow, node.params.FinalityActive,
+		func(h uint64) (chain.Seat, bool) {
+			id, ok := node.chain.BlockIDAt(h)
+			if !ok {
+				return chain.Seat{}, false
+			}
+			return node.seatOf(id)
+		})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the quorum over the ancestors differs from the one over the active chain:\n%+v\n%+v", got, want)
+	}
+	// Below a full window there is none, as before.
+	if q := node.quorumAt(node.params.FinalityWindow); q != nil {
+		t.Fatal("a quorum without a full window below it")
 	}
 }

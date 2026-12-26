@@ -27,7 +27,8 @@ func (n *Node) Tip() (*chain.Header, uint64, [32]byte) { return n.chain.Tip() }
 
 func (n *Node) ChainWork() *big.Int { return n.chain.Work() }
 
-func (n *Node) UTXOCount() int { return n.coinCount() }
+// UTXOCount is counted once per applied tip (utxocount.go), not on every call.
+func (n *Node) UTXOCount() int { return n.cachedCoinCount() }
 
 func (n *Node) MempoolStats() (int, int) { return n.mempool.Len(), n.mempool.Bytes() }
 
@@ -104,11 +105,14 @@ func (n *Node) AllowedLanes() []mh.Lane { return n.chain.AllowedLanesNow(time.No
 // SyncState is the sync state for the wallet: peers, an estimate of the target and the
 // finished UTXO set.
 //
-// `bestKnown` is the highest height any peer reported in its handshake. It is a number from
-// strangers, so it cannot be relied on when deciding about the chain — but without it progress
-// cannot be expressed: the node knows its own tip, not the end.
+// `bestKnown` is how far the chain reaches according to the peers this node chose — their median,
+// not the highest any peer claims (Manager.NetworkHeight). It is a number from strangers, so it
+// cannot be relied on when deciding about the chain — but without it progress cannot be
+// expressed: the node knows its own tip, not the end. getinfo's `synced` is measured against it,
+// which is why one peer must not be able to set it.
 func (n *Node) SyncState() (int, uint64, uint64) {
-	peers, best := n.peers.PeerHeights()
+	peers, _ := n.peers.PeerHeights()
+	best := n.peers.NetworkHeight()
 	var applied uint64
 	if tip, err := n.store.Tip(); err == nil {
 		applied = tip.Height
@@ -121,20 +125,19 @@ func (n *Node) SyncState() (int, uint64, uint64) {
 // is a node that has fallen behind or a network that has stopped.
 const staleTipAge = time.Hour
 
-// behindTheNetwork says whether the node is still catching up: its tip is old and a peer reports a
+// behindTheNetwork says whether the node is still catching up: its tip is old and its peers report a
 // longer chain. Work on such a tip is wasted — a block found on it loses to the chain the node has
 // not downloaded yet, and its shares never settle.
 //
 // Both conditions, so a network that has stopped can start again: its tip is old too, but nobody
-// reports more. The height comes from strangers; one that lies can only hold back a node whose
-// tip is already an hour old.
+// reports more. The height comes from strangers, so it is the median of the peers the node chose
+// (Manager.NetworkHeight): one peer that lies holds nothing back, whatever it claims.
 func (n *Node) behindTheNetwork(now time.Time) bool {
 	tip, height, _ := n.chain.Tip()
 	if now.Sub(tip.Timestamp()) < staleTipAge {
 		return false
 	}
-	_, best := n.peers.PeerHeights()
-	return best > height
+	return n.peers.NetworkHeight() > height
 }
 
 // HashrateSeries implements rpc.Backend.
@@ -237,6 +240,14 @@ func (n *Node) template(lane mh.Lane, sharesOnly, belowTip bool) (*rpc.Template,
 	if n.behindTheNetwork(time.Now()) {
 		return nil, work.ErrSyncing
 	}
+	// A parent below the finalized block: the tip stepped down when a body was parked. A block
+	// mined there is refused when it comes back — the only block the node takes at or below that
+	// height is the one that leads to the finalized block — so the work would be thrown away.
+	if n.finality != nil {
+		if final, _, ok := n.finality.Finalized(); ok && parentHeight < final {
+			return nil, work.ErrSyncing
+		}
+	}
 
 	// Everything below — the credit payouts, the settlement's branch, the mempool — reads the
 	// applied state, so the parent has to be the block the UTXO set stands on.
@@ -252,10 +263,12 @@ func (n *Node) template(lane mh.Lane, sharesOnly, belowTip bool) (*rpc.Template,
 	// The coinbase keeps its own cap; the rest of the block belongs to transactions.
 	txs := n.mempool.Select(chain.MaxBlockBytes-chain.MaxCoinbaseBytes,
 		chain.MaxBlockStorageMass-chain.CoinbaseStorageMassReserve)
-	if parentID != tipID {
-		// The mempool took its transactions for the block above the header tip; this one is lower.
-		txs = n.fitForHeight(txs, next)
-	}
+	// The mempool accepts transactions for the block above the header tip (SubmitTx). The block we
+	// are building may be lower than that — below the tip while its body is on its way, or back on a
+	// tip that stepped down when a block was parked or found invalid and the pool was not revalidated.
+	// In every one of those cases a transaction whose lock time, maturity or new-rule signature fits
+	// only the higher height would make our own block invalid, so always drop what does not fit `next`.
+	txs = n.fitForHeight(txs, next)
 	ids := make([]string, 0, len(txs))
 	raws := make([]string, 0, len(txs))
 	var fees int64
@@ -476,9 +489,16 @@ func (n *Node) Address(addr string, before uint64, limit int) (store.AddrSummary
 // The supply comes from the sum of the UTXO set, not from the emission curve: the curve says
 // how much should have come into existence, the UTXO set says how much really exists. For a
 // share of the rich list the latter is the right one.
+//
+// Both walks run under applyMu.RLock, so the list and the supply are of one applied tip. They used
+// to run under n.mu, the lock of the connection table: for as long as the UTXO set took to read,
+// nothing could be announced or relayed and no connection could come or go.
 func (n *Node) RichList(limit int) ([]store.RichEntry, int64, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
+	n.applyMu.RLock()
+	defer n.applyMu.RUnlock()
+	if n.storeClosed {
+		return nil, 0, errNodeClosing
+	}
 	entries, err := n.store.RichList(limit)
 	if err != nil {
 		return nil, 0, err
@@ -549,7 +569,36 @@ func (n *Node) LaneStats() chain.LaneStats { return n.chain.LaneStats() }
 func (n *Node) ForkStatus() chain.ForkStatus {
 	st := n.chain.ForkStatus()
 	st.Network = append(n.genesisWarnings(), n.releaseWarnings()...)
+	st.Network = append(st.Network, n.heldForkWarnings(st)...)
 	return st
+}
+
+// heldForkWarnings keeps the loud unknown-fork warning once it has been raised.
+//
+// The warning is counted over the recent blocks of the chain the node follows. After the fork a
+// node that does not know it is on its own branch, whose blocks do not carry the bit: a signal
+// window later the warning would be gone, on the very node it was written for, and the node would
+// report an abandoned chain as if nothing had happened. So a bit that reached the warning is
+// remembered until the process ends — a restart with software that knows the fork clears it — and
+// while the chain does not show it any more, the node says so itself.
+func (n *Node) heldForkWarnings(st chain.ForkStatus) []chain.UpgradeWarning {
+	live := map[chain.Fork]bool{}
+	n.heldForksMu.Lock()
+	defer n.heldForksMu.Unlock()
+	for _, f := range st.UnknownForksWarned() {
+		live[f] = true
+		if n.heldForks == nil {
+			n.heldForks = map[chain.Fork]bool{}
+		}
+		n.heldForks[f] = true
+	}
+	var out []chain.UpgradeWarning
+	for f := chain.Fork(0); f < chain.MaxForks; f++ {
+		if n.heldForks[f] && !live[f] {
+			out = append(out, chain.HeldUnknownFork(f))
+		}
+	}
+	return out
 }
 
 // Coin returns an unspent output if it still exists.

@@ -2,6 +2,8 @@ package walletrpc
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -100,4 +102,70 @@ func TestGetSeedSharesThePassphraseLimit(t *testing.T) {
 	if r := b.call("/", "getseed", "deposit", "pass-dep"); r.Error == nil || r.Error.Code != codeWalletError {
 		t.Fatalf("getseed looked at a password during the wait: %+v", r.Error)
 	}
+}
+
+// An empty new password is refused by ChangePassword before it checks the old one. It must
+// not clear the wrong-attempt limit — otherwise the token alone guesses the password with no wait.
+func TestEmptyNewPassphraseDoesNotResetTheLimit(t *testing.T) {
+	b := newExchange(t, true)
+	fakeClock(t)
+	const path = "/wallet/deposit"
+	for range freePassAttempts {
+		if r := b.call(path, "walletpassphrase", "guess", 60); r.Error == nil || r.Error.Code != codeWrongPassphrase {
+			t.Fatalf("a wrong password answered %+v", r.Error)
+		}
+	}
+	// A wait is now in force: the right password is not looked at.
+	if r := b.call(path, "walletpassphrase", "pass-dep", 60); r.Error == nil || r.Error.Code != codeWalletError {
+		t.Fatalf("no wait after the free attempts: %+v", r.Error)
+	}
+	// The attacker tries to clear the wait with an empty new password.
+	if r := b.call(path, "walletpassphrasechange", "guess", ""); r.Error == nil {
+		t.Fatal("an empty new password was accepted")
+	}
+	// The wait must still hold.
+	if r := b.call(path, "walletpassphrase", "pass-dep", 60); r.Error == nil || r.Error.Code != codeWalletError {
+		t.Fatalf("the empty-new-password call cleared the wait: %+v", r.Error)
+	}
+}
+
+// unloadwallet needs no password, so the limit cannot go away with the loaded wallet: it is kept by
+// the file. Wrong passwords given to loadwallet are counted like any other, the count a loaded wallet
+// had is still there after it is unloaded, and another spelling of the path is the same file.
+func TestLoadWalletSharesThePassphraseLimit(t *testing.T) {
+	e, dir := manageEnv(t)
+	clock := fakeClock(t)
+	path := filepath.Join(dir, "mywallet.wallet")
+	other := filepath.Join(dir, "sub", "..", "mywallet.wallet")
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.ok("createwallet", path, "password")
+
+	// One wrong password while the wallet is loaded, the rest after it is unloaded.
+	e.refused(codeWrongPassphrase, "", "getseed", "mywallet", "guess")
+	e.ok("unloadwallet", "mywallet")
+	for range freePassAttempts - 1 {
+		e.refused(codeWrongPassphrase, "", "loadwallet", path, "guess")
+	}
+	// A wait is now in force: the right password is not looked at, under either spelling of the path.
+	e.refused(codeWalletError, "Too many incorrect", "loadwallet", path, "password")
+	e.refused(codeWalletError, "Too many incorrect", "loadwallet", other, "password")
+	// A file that is not there is not a guess, and does not clear the wait.
+	e.refused(codeWalletError, "", "loadwallet", filepath.Join(dir, "none.wallet"), "password")
+	e.refused(codeWalletError, "Too many incorrect", "loadwallet", path, "password")
+
+	// The wait doubles with every further wrong password, as for a loaded wallet.
+	*clock = clock.Add(time.Second)
+	e.refused(codeWrongPassphrase, "", "loadwallet", other, "guess")
+	*clock = clock.Add(1999 * time.Millisecond)
+	e.refused(codeWalletError, "Too many incorrect", "loadwallet", path, "password")
+
+	// After the wait the right password opens the wallet and the count starts again.
+	*clock = clock.Add(time.Millisecond)
+	e.ok("loadwallet", path, "password")
+	for range freePassAttempts - 1 {
+		e.refused(codeWrongPassphrase, "", "getseed", "mywallet", "guess")
+	}
+	e.ok("getseed", "mywallet", "password")
 }

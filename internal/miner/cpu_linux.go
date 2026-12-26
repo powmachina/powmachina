@@ -56,11 +56,13 @@ func parseSize(s string) uint64 {
 // CoreOrder returns the CPUs in this order: first one logical CPU from every physical core, then the SMT
 // siblings. The miner's threads are pinned in this order — with fewer threads than logical CPUs each one
 // therefore gets a whole core.
-func CoreOrder() []int {
-	n := runtime.NumCPU()
+func CoreOrder() []int { return coreOrder(allowedCPUs()) }
+
+// coreOrder puts the given CPUs into the order of CoreOrder.
+func coreOrder(cpus []int) []int {
 	first, rest := []int{}, []int{}
 	seen := map[string]bool{}
-	for cpu := 0; cpu < n; cpu++ {
+	for _, cpu := range cpus {
 		sib, err := os.ReadFile("/sys/devices/system/cpu/cpu" + strconv.Itoa(cpu) + "/topology/thread_siblings_list")
 		key := strings.TrimSpace(string(sib))
 		if err != nil {
@@ -76,6 +78,38 @@ func CoreOrder() []int {
 	sort.Ints(first)
 	sort.Ints(rest)
 	return append(first, rest...)
+}
+
+// startMask is the set of CPUs the process was started on (taskset, a container's cpuset), read
+// before any thread of ours narrows its own.
+var startMask, startMaskErr = func() (unix.CPUSet, error) {
+	var set unix.CPUSet
+	err := unix.SchedGetaffinity(0, &set)
+	return set, err
+}()
+
+// allowedCPUs are the CPUs the miner may pin to. this used to
+// be 0…NumCPU-1 — but NumCPU is how MANY CPUs the process may use, not WHICH. Started under
+// `taskset -c 12-15` the miner pinned its four threads to CPUs 0–3, outside what it was given.
+func allowedCPUs() []int { return maskCPUs(&startMask, startMaskErr) }
+
+// maskCPUs lists the CPUs of an affinity mask. A mask that could not be read (err), or an empty
+// one, gives 0…NumCPU-1.
+func maskCPUs(mask *unix.CPUSet, err error) []int {
+	var out []int
+	if err == nil {
+		for cpu := 0; cpu < 8*len(mask)*8 && len(out) < mask.Count(); cpu++ {
+			if mask.IsSet(cpu) {
+				out = append(out, cpu)
+			}
+		}
+	}
+	if len(out) == 0 {
+		for cpu := range runtime.NumCPU() {
+			out = append(out, cpu)
+		}
+	}
+	return out
 }
 
 // pin pins the current goroutine to an OS thread and that thread to one CPU.

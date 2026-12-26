@@ -2,6 +2,7 @@ package p2p
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -22,7 +23,10 @@ type ManagerConfig struct {
 	MaxInbound int
 	// BanDuration is how long a ban lasts.
 	BanDuration time.Duration
-	// RequireDistinctGroups turns the spread off, for tests and regtest only.
+	// RequireDistinctGroups turns the spread off, for tests and regtest only. While it is on, a
+	// private address from a group already in use is taken only when the addrman has none from
+	// another group left to offer: a closed network inside one /16 (-allow-private) would
+	// otherwise stop at one connection. Public addresses are never let off the rule.
 	RequireDistinctGroups bool
 }
 
@@ -50,15 +54,21 @@ type Manager struct {
 	peers map[string]*Peer
 	// bans are by machine (HostKey), not by `IP:port` — an incoming connection has a different
 	// source port every time and a ban on `IP:port` would be bypassed by a new connection.
-	bans  *BanList
-	nonce uint64
-	now   func() time.Time
+	bans *BanList
+	// manual are the machines the operator named with -addnode. They are never banned: the
+	// operator chose them, and a ban would only hide a problem for a day.
+	manual map[string]bool
+	nonce  uint64
+	now    func() time.Time
 	// OnBan is called after every ban (outside the lock) — the node writes the firewall file from it.
 	OnBan func()
 	// Drop is called for a peer that lost its slot, by a ban or to make room for another (outside
 	// the lock) — the node closes its connection. Without it the peer would leave the count and
 	// go on being served.
 	Drop func(Address)
+	// Banned is called after a peer lost its slot for misbehaving (outside the lock), with the
+	// reason — the node logs it. `banned` is false for a manual peer, which is only disconnected.
+	Banned func(addr Address, why string, banned bool)
 }
 
 func NewManager(cfg ManagerConfig, addrs *AddrMan, nonce uint64) *Manager {
@@ -78,38 +88,70 @@ func (m *Manager) Nonce() uint64 { return m.nonce }
 // SelectOutbound picks an address for a new outbound connection.
 //
 // It skips addresses we are already connected to, banned ones, and — this is the important part —
-// addresses from a group we already have an outbound connection in.
+// addresses from a group we already have an outbound connection in. Only when the addrman holds
+// no usable address from any other group does it take a private address from a group in use
+// (closedNet).
 func (m *Manager) SelectOutbound(kind PeerKind) (Address, error) {
 	if !kind.Outbound() {
 		return Address{}, errors.New("p2p: SelectOutbound is for outbound connections only")
 	}
 	m.mu.Lock()
-	used := m.outboundGroupsLocked()
+	used := m.spreadGroupsLocked()
 	m.mu.Unlock()
 
 	// Feeler connections deliberately go into already used groups too — they verify old addresses
 	// and close right away, so they do not block a slot.
 	checkGroup := m.cfg.RequireDistinctGroups && kind != PeerFeeler
 
-	for i := 0; i < 64; i++ {
-		addr, err := m.addrs.Select(kind == PeerAnchor)
-		if err != nil {
-			return Address{}, err
-		}
-		m.mu.Lock()
-		_, connected := m.peers[addr.key()]
-		banned := m.isBannedLocked(addr)
-		m.mu.Unlock()
+	pick := func(relaxed bool) (Address, error) {
+		for i := 0; i < 64; i++ {
+			addr, err := m.addrs.Select(kind == PeerAnchor)
+			if err != nil {
+				return Address{}, err
+			}
+			m.mu.Lock()
+			_, connected := m.peers[addr.key()]
+			banned := m.isBannedLocked(addr)
+			m.mu.Unlock()
 
-		if connected || banned {
-			continue
+			if connected || banned {
+				continue
+			}
+			if checkGroup && used[string(addr.group(m.addrs.asn))] && !(relaxed && closedNet(addr)) {
+				continue
+			}
+			return addr, nil
 		}
-		if checkGroup && used[string(addr.group(m.addrs.asn))] {
-			continue
-		}
-		return addr, nil
+		return Address{}, ErrNoCandidate
 	}
-	return Address{}, ErrNoCandidate
+	addr, err := pick(false)
+	if errors.Is(err, ErrNoCandidate) && checkGroup && !m.otherGroupKnown(used) {
+		return pick(true)
+	}
+	return addr, err
+}
+
+// closedNet says whether an address is one the internet does not route: only a closed deployment
+// has those in its addrman at all, and there every node may well sit in the same /16. A flood of
+// public addresses from one network still gets one slot.
+func closedNet(a Address) bool {
+	return a.Onion == "" && a.IP != nil && !Routable(a.IP)
+}
+
+// otherGroupKnown says whether the addrman holds an address we could dial in a group no outbound
+// connection leads into yet. While it does, the spread is kept; a group is shared only when
+// there is nothing else to spread over.
+func (m *Manager) otherGroupKnown(used map[string]bool) bool {
+	m.mu.Lock()
+	connected := make(map[string]bool, len(m.peers))
+	for k := range m.peers {
+		connected[k] = true
+	}
+	now := m.now()
+	m.mu.Unlock()
+	return m.addrs.Any(func(a Address) bool {
+		return !connected[a.key()] && !m.bans.Banned(HostKey(a), now) && !used[string(a.group(m.addrs.asn))]
+	})
 }
 
 // SelectOutboundCandidate is a wrapper over SelectOutbound, so that code keeping the addrman and
@@ -127,7 +169,7 @@ func (m *Manager) SelectOutboundServices(kind PeerKind, want uint64) (Address, e
 	}
 	// A snapshot, so the filter runs under the addrman's lock without taking the manager's.
 	m.mu.Lock()
-	used := m.outboundGroupsLocked()
+	used := m.spreadGroupsLocked()
 	connected := make(map[string]bool, len(m.peers))
 	for k := range m.peers {
 		connected[k] = true
@@ -135,10 +177,17 @@ func (m *Manager) SelectOutboundServices(kind PeerKind, want uint64) (Address, e
 	now := m.now()
 	m.mu.Unlock()
 	checkGroup := m.cfg.RequireDistinctGroups && kind != PeerFeeler
-	return m.addrs.SelectServices(want, func(a Address) bool {
-		return connected[a.key()] || m.bans.Banned(HostKey(a), now) ||
-			(checkGroup && used[string(a.group(m.addrs.asn))])
-	})
+	pick := func(relaxed bool) (Address, error) {
+		return m.addrs.SelectServices(want, func(a Address) bool {
+			return connected[a.key()] || m.bans.Banned(HostKey(a), now) ||
+				(checkGroup && used[string(a.group(m.addrs.asn))] && !(relaxed && closedNet(a)))
+		})
+	}
+	addr, err := pick(false)
+	if err != nil && checkGroup && !m.otherGroupKnown(used) {
+		return pick(true)
+	}
+	return addr, err
 }
 
 // CountServices is the number of connections of a kind whose peer gave every service in `want` in
@@ -181,6 +230,29 @@ func (m *Manager) outboundGroupsLocked() map[string]bool {
 		}
 	}
 	return used
+}
+
+// spreadGroupsLocked are the groups a new outbound connection has to avoid. A manual peer is
+// not among them: the operator put it there, it says nothing about where the others should lead.
+func (m *Manager) spreadGroupsLocked() map[string]bool {
+	used := make(map[string]bool)
+	for _, p := range m.peers {
+		if p.Kind.Outbound() && p.Kind != PeerFeeler && p.Kind != PeerManual {
+			used[string(p.Addr.group(m.addrs.asn))] = true
+		}
+	}
+	return used
+}
+
+// SetManual names the machines of the -addnode peers. They get a slot of their own kind
+// (PeerManual, outside the outbound caps) and are never banned.
+func (m *Manager) SetManual(addrs []Address) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.manual = make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		m.manual[HostKey(a)] = true
+	}
 }
 
 // SetMaxInbound changes the cap on incoming connections. Connections already open stay.
@@ -287,21 +359,49 @@ func (m *Manager) Remove(addr Address) {
 	delete(m.peers, addr.key())
 }
 
-// Ban bans the machine a peer came from and disconnects it.
-func (m *Manager) Ban(addr Address) {
+// Ban bans the machine a peer came from and disconnects it. A manual peer is only disconnected.
+func (m *Manager) Ban(addr Address) { m.ban(addr, "") }
+
+func (m *Manager) ban(addr Address, why string) {
 	m.mu.Lock()
 	now := m.now()
-	m.bans.Ban(HostKey(addr), now.Add(m.cfg.BanDuration), now)
+	banned := !m.manual[HostKey(addr)]
+	if banned {
+		m.bans.Ban(HostKey(addr), now.Add(m.cfg.BanDuration), now)
+	}
 	delete(m.peers, addr.key())
+	// The ban is of the host, and a host may hold more than one slot (GateConfig.MaxPerHost): its
+	// other connections go with this one. Left open they would keep their slots and keep talking
+	// for as long as they liked — the ban only stood in the way of a new connection. Our own
+	// machine is not one host in that sense: what connects from loopback are separate local nodes.
+	var siblings []Address
+	if banned && !isLoopback(addr) {
+		host := HostKey(addr)
+		for key, p := range m.peers {
+			if HostKey(p.Addr) == host {
+				siblings = append(siblings, p.Addr)
+				delete(m.peers, key)
+			}
+		}
+	}
 	hook := m.OnBan
 	m.mu.Unlock()
-	if hook != nil {
+	if banned && hook != nil {
 		hook()
+	}
+	if m.Banned != nil {
+		m.Banned(addr, why, banned)
 	}
 	if m.Drop != nil {
 		m.Drop(addr)
+		for _, a := range siblings {
+			m.Drop(a)
+		}
 	}
 }
+
+// BanDuration is how long a ban lasts.
+func (m *Manager) BanDuration() time.Duration { return m.cfg.BanDuration }
 
 // Holds says whether a peer still has its slot.
 func (m *Manager) Holds(p *Peer) bool {
@@ -316,11 +416,15 @@ func (m *Manager) ActiveBans() []string {
 }
 
 // Misbehaving adds to the score and bans the peer once it crosses the threshold.
-func (m *Manager) Misbehaving(p *Peer, points int) bool {
+func (m *Manager) Misbehaving(p *Peer, points int) bool { return m.Charge(p, points, "") }
+
+// Charge is Misbehaving with the reason, which goes to the Banned hook when the charge is the
+// one that crosses the threshold.
+func (m *Manager) Charge(p *Peer, points int, why string) bool {
 	if !p.Misbehaving(points) {
 		return false
 	}
-	m.Ban(p.Addr)
+	m.ban(p.Addr, why)
 	return true
 }
 
@@ -331,7 +435,7 @@ func (m *Manager) IsBanned(addr Address) bool {
 }
 
 func (m *Manager) isBannedLocked(addr Address) bool {
-	return m.bans.Banned(HostKey(addr), m.now())
+	return !m.manual[HostKey(addr)] && m.bans.Banned(HostKey(addr), m.now())
 }
 
 // Count returns the number of connections of a given kind.
@@ -341,12 +445,12 @@ func (m *Manager) Count(kind PeerKind) int {
 	return m.countLocked(kind)
 }
 
-// PeerHeights returns the number of peers and the highest height any of them reported in the
-// handshake.
+// PeerHeights returns the number of peers and the highest height any of them reported, in the
+// handshake or with headers this node verified.
 //
-// It is an **estimate of the sync target**: otherwise the wallet has no way to say "I am at 40 %",
-// because it knows its own tip but not how far the chain reaches. The number comes from strangers,
-// so it cannot be relied on for consensus — for a progress indicator it is enough.
+// The highest is whatever one peer said, and a peer that connects to us can say anything: it is a
+// number for a line in the log and nothing else. What the node decides by — whether it is behind,
+// how far a download has to go — is NetworkHeight.
 func (m *Manager) PeerHeights() (count int, best uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -359,12 +463,65 @@ func (m *Manager) PeerHeights() (count int, best uint64) {
 	return count, best
 }
 
+// NetworkHeight is how far the chain reaches according to the peers: the median of the heights of
+// the peers this node chose itself, 0 with no peer to ask.
+//
+// It is an **estimate of the sync target**: the wallet has no other way to say "I am at 40 %",
+// because the node knows its own tip but not how far the chain reaches, and a node whose tip is
+// old tells by it whether it is behind. It comes from strangers and is never used for consensus.
+//
+// One peer must not be able to move it, so it is not the maximum: a single inbound connection
+// claiming height 4 294 967 295 used to make the whole node "not synced". Inbound peers come to
+// us in any number and say what they like; outbound ones are picked by this node from different
+// network groups, or named by the operator (-addnode), so most of them lying is an eclipse, a
+// different problem. Of an even number the lower middle is taken: with two peers the one that
+// claims more does not win.
+//
+// A node with inbound peers only has nobody it chose, and asks those: their median is still out
+// of one peer's reach, and without it a node that cannot dial out would never see it is behind.
+// Feelers and connections still in the handshake are not asked.
+func (m *Manager) NetworkHeight() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var chosen, came []uint64
+	for _, p := range m.peers {
+		switch {
+		case p.Kind == PeerFeeler || !p.HandshakeDone():
+		case p.Kind.Outbound():
+			chosen = append(chosen, p.KnownHeight())
+		default:
+			came = append(came, p.KnownHeight())
+		}
+	}
+	if len(chosen) == 0 {
+		chosen = came
+	}
+	if len(chosen) == 0 {
+		return 0
+	}
+	slices.Sort(chosen)
+	return chosen[(len(chosen)-1)/2]
+}
+
 // OutboundGroups returns the number of distinct groups the outbound connections lead into.
 // This number is a direct measure of resilience against an eclipse attack.
 func (m *Manager) OutboundGroups() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.outboundGroupsLocked())
+}
+
+// Outbound returns the number of outbound connections that stay (feelers do not).
+func (m *Manager) Outbound() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, p := range m.peers {
+		if p.Kind.Outbound() && p.Kind != PeerFeeler {
+			n++
+		}
+	}
+	return n
 }
 
 // Anchors returns the addresses to store for the next startup.

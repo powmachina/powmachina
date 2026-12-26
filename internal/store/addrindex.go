@@ -142,6 +142,20 @@ func encodeAddrEntry(v int64) []byte {
 	return b[:]
 }
 
+// The limits of one read of the address index. A caller's limit reaches these functions straight from
+// the RPC, so they are the place that bounds it: a larger limit is cut down to the maximum, not refused.
+const (
+	// MaxAddrHistory is the most movements one page of an address's history aims for. The explorer
+	// asks for a page of tens.
+	MaxAddrHistory = 1000
+	// MaxRichList is the most rows RichList returns. The explorer shows the first hundred; the
+	// snapshot tool reads 100 000 to match balances to miners.
+	MaxRichList = 100_000
+	// maxIndexPrealloc bounds the memory a read sets aside before it has seen a single row. The
+	// result still grows to whatever the scan finds; only the up-front allocation is bounded.
+	maxIndexPrealloc = 256
+)
+
 // HasAddrIndex says whether the storage keeps an address index.
 func (s *Store) HasAddrIndex() bool { return s.indexAddr }
 
@@ -162,7 +176,8 @@ func (s *Store) AddrSummary(sk ScriptKey) (AddrSummary, error) {
 }
 
 // AddrHistory returns an address's movements from the newest. `before` is the height to go below
-// (0 = from the tip); `limit` is the target number of entries.
+// (0 = from the tip); `limit` is the target number of entries, 50 when it is not positive and at most
+// MaxAddrHistory.
 //
 // It is keyset paging through a prefix scan, not an offset — with an address with a long history an
 // offset gets linearly more expensive with every further page.
@@ -179,6 +194,9 @@ func (s *Store) AddrHistory(sk ScriptKey, before uint64, limit int) ([]AddrEntry
 	if limit <= 0 {
 		limit = 50
 	}
+	if limit > MaxAddrHistory {
+		limit = MaxAddrHistory
+	}
 	lower := keyAddrPrefix(sk)
 	upper := keyAddrPrefix(sk)
 	upper = append(upper, 0xFF)
@@ -192,7 +210,7 @@ func (s *Store) AddrHistory(sk ScriptKey, before uint64, limit int) ([]AddrEntry
 	}
 	defer it.Close()
 
-	out := make([]AddrEntry, 0, limit)
+	out := make([]AddrEntry, 0, min(limit, maxIndexPrealloc))
 	for ok := it.Last(); ok; ok = it.Prev() {
 		k := it.Key()
 		if len(k) != 1+32+8+32+1+4 {
@@ -489,13 +507,17 @@ type RichEntry struct {
 	Script        []byte
 }
 
-// RichList returns the addresses ordered descending by balance.
+// RichList returns the addresses ordered descending by balance: 100 of them when `limit` is not
+// positive, and at most MaxRichList.
 func (s *Store) RichList(limit int) ([]RichEntry, error) {
 	if !s.indexAddr {
 		return nil, ErrNoAddrIndex
 	}
 	if limit <= 0 {
 		limit = 100
+	}
+	if limit > MaxRichList {
+		limit = MaxRichList
 	}
 	it, err := s.db.NewIter(&pebble.IterOptions{
 		LowerBound: []byte{prefixRich},
@@ -506,7 +528,7 @@ func (s *Store) RichList(limit int) ([]RichEntry, error) {
 	}
 	defer it.Close()
 
-	out := make([]RichEntry, 0, limit)
+	out := make([]RichEntry, 0, min(limit, maxIndexPrealloc))
 	for ok := it.First(); ok && len(out) < limit; ok = it.Next() {
 		k := it.Key()
 		if len(k) != 1+8+32 {

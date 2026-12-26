@@ -8,6 +8,9 @@ import "math/big"
 // node to accept it. Shallow reorgs (ordinary operation) pass practically without a penalty;
 // rewriting half a day of history is impossible without 31 times the work.
 //
+// It defends only what the node saw arrive: a branch that came in one piece a minute ago is a minute
+// old, whatever its headers say (messAgeLocked).
+//
 // Careful, it is a **subjective** rule: every node decides by what it saw first. With two almost
 // perfectly balanced partitions there is a risk of a permanent bifurcation — which is why MESS
 // sits on top of normalized chainwork and only beyond the point where reorgs are rare anyway.
@@ -65,7 +68,7 @@ func MessMultiplier(ageSeconds int64) float64 {
 //
 // localWork and proposedWork are the **normalized** chainworks from the common ancestor (not from
 // the genesis), ageSeconds is the fork's age: the time of our head minus the time of the common
-// ancestor.
+// ancestor, and no more than the node has really held its own branch (messAgeLocked).
 //
 // With equal work, what we already have wins — a node does not switch for free.
 func AcceptsReorg(localWork, proposedWork *big.Int, ageSeconds int64) bool {

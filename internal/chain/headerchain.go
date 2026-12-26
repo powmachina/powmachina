@@ -51,6 +51,10 @@ type node struct {
 	tainted bool
 	// checkpointed: this block is a checkpoint or an ancestor of one (BelowCheckpoint).
 	checkpointed bool
+	// seen is when this node accepted the header, in unix seconds by its own clock; zero when
+	// nobody wrote it down (a datadir from before it was kept). It is set once and never moved:
+	// MESS defends a branch for as long as the node has held it (messAgeLocked).
+	seen int64
 }
 
 // link fills in what a node inherits from its parent. Every node but the genesis goes through it.
@@ -314,6 +318,11 @@ func (hc *HeaderChain) checkLocked(h *Header, id [32]byte) (*node, error) {
 			return nil, ErrForkTooDeep
 		}
 	}
+	// A block on top of the tip is no fork, but it is a change of the tip like any other: when the
+	// tip has stepped below the finalized block, the only way up is the way back to that block.
+	if parent == hc.tip && hc.extensionLeavesFinalityLocked(id, uint64(h.Height)) {
+		return nil, ErrForkTooDeep
+	}
 	if h.Time < hc.minTimeLocked(parent) {
 		return nil, ErrTimeTooOld
 	}
@@ -362,7 +371,8 @@ func (hc *HeaderChain) AddHeader(h *Header, pow PoWChecker) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n := &node{header: h, id: id, work: new(big.Int).Add(parent.work, work), height: uint64(h.Height)}
+	n := &node{header: h, id: id, work: new(big.Int).Add(parent.work, work), height: uint64(h.Height),
+		seen: hc.now().Unix()}
 	n.link(parent)
 	hc.byID[id] = n
 
@@ -394,6 +404,29 @@ func (hc *HeaderChain) maybeReorgLocked(candidate *node) (bool, error) {
 	}
 	hc.setTipLocked(candidate)
 	return true, nil
+}
+
+// extensionLeavesFinalityLocked says whether a new block on top of the tip would take the node away
+// from the finalized block. It can only do so while the tip is below that block — its body stalled
+// or a copy of it was bad, and the tip stepped down (parked.go).
+//
+// At the finalized height the new block has to be the finalized one. Lower than that it has to be
+// an ancestor of it; when the node holds the finalized header it holds every ancestor too, so a
+// header it does not know yet is not one of them. Only a node that lost the finalized header (a
+// restore cut short) cannot tell, and takes the block: it has to climb back somehow.
+func (hc *HeaderChain) extensionLeavesFinalityLocked(id [32]byte, height uint64) bool {
+	if hc.finality == nil {
+		return false
+	}
+	final, finalID, ok := hc.finality.Finalized()
+	if !ok || height > final {
+		return false
+	}
+	if height == final {
+		return id != finalID
+	}
+	_, have := hc.byID[finalID]
+	return have
 }
 
 // leavesFinalityLocked says whether the branch of `cand`, which leaves the active one at `fork`,
@@ -653,7 +686,12 @@ func (hc *HeaderChain) HeadersFrom(locator [][32]byte, limit int) []*Header {
 //
 // The other checks (linkage, height, chainwork) run here too — corrupted storage shows up as an
 // error at startup rather than as silent nonsense.
-func (hc *HeaderChain) LoadHeader(h *Header) error {
+func (hc *HeaderChain) LoadHeader(h *Header) error { return hc.LoadHeaderSeen(h, 0) }
+
+// LoadHeaderSeen is LoadHeader with the time the node first accepted the header, as the storage kept
+// it (SeenAt); zero when it kept none. A restart must not make the chain look newly arrived — nor
+// may it turn a branch that came in one piece a minute before the restart into one held for hours.
+func (hc *HeaderChain) LoadHeaderSeen(h *Header, seen int64) error {
 	hc.mu.Lock()
 	defer hc.mu.Unlock()
 
@@ -681,6 +719,9 @@ func (hc *HeaderChain) LoadHeader(h *Header) error {
 		return err
 	}
 	n := &node{header: h, id: id, work: new(big.Int).Add(parent.work, w), height: uint64(h.Height)}
+	if seen > 0 {
+		n.seen = seen
+	}
 	n.link(parent)
 	hc.byID[id] = n
 	// A restart has seen no votes, so of two siblings the lower ID is the tip again.

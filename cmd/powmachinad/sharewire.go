@@ -109,7 +109,7 @@ func (n *Node) receiveShares(peer *p2p.Peer, payload []byte) error {
 	}
 	shares, err := l.dec.Decode(payload)
 	if err != nil {
-		n.peers.Misbehaving(peer, p2p.MisbehaviorBadMessage)
+		n.peers.Charge(peer, p2p.MisbehaviorBadMessage, "a malformed message")
 		return err
 	}
 	for _, s := range shares {
@@ -127,5 +127,5 @@ func (n *Node) chargeBadShare(peer *p2p.Peer, err error) {
 	if errors.Is(err, chain.ErrSharePoW) {
 		points = p2p.MisbehaviorBadShare
 	}
-	n.peers.Misbehaving(peer, points)
+	n.peers.Charge(peer, points, "an invalid share")
 }

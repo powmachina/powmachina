@@ -40,7 +40,18 @@ const (
 	// it always fit into the queue.
 	messageRate  = 50.0
 	messageBurst = 200.0
+
+	// provenTTL is how long an accepted share keeps a connection its place in a full server. It is
+	// a few times a device's expected share interval: a slow device still reproves in time, but one
+	// that proved once and then went idle becomes evictable.
+	provenTTL = 30 * time.Minute
 )
+
+// provenRecently reports whether the connection has had a share accepted within provenTTL.
+func (c *sconn) provenRecently() bool {
+	t := c.provenAt.Load()
+	return t != 0 && time.Since(time.Unix(0, t)) < provenTTL
+}
 
 // Backend is the node the stratum server serves.
 type Backend interface {
@@ -265,7 +276,7 @@ func (s *Server) remove(c *sconn) {
 // whose work has been accepted come first: they are the ones hashing on the old tip meanwhile.
 func (s *Server) each(fn func(*sconn)) {
 	conns := s.all()
-	sort.SliceStable(conns, func(i, j int) bool { return conns[i].proven.Load() && !conns[j].proven.Load() })
+	sort.SliceStable(conns, func(i, j int) bool { return conns[i].provenRecently() && !conns[j].provenRecently() })
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range min(pushWorkers, len(conns)) {
@@ -438,8 +449,11 @@ type sconn struct {
 	source string
 	since  time.Time
 	enc    *json.Encoder
-	// proven: a share of the connection has been accepted (makeRoom).
-	proven atomic.Bool
+	// provenAt is the unix-nano time of the connection's last accepted share, 0 for none. A device
+	// has to keep proving: a place held by work that was accepted once and then only kept alive with
+	// keepalives is given up once the work is older than provenTTL, so a full server cannot be
+	// held for ever by connections that proved once.
+	provenAt atomic.Int64
 	// msgs and msgsAt pace the messages read; only the read loop touches them.
 	msgs   float64
 	msgsAt time.Time
@@ -746,7 +760,14 @@ func (c *sconn) serve() {
 			// the method is unknown.
 			c.reply(*req.ID, map[string]string{"status": "OK"}, nil)
 		default:
-			c.reply(*req.ID, nil, &Error{ErrCodeInvalid, "unknown method " + req.Method})
+			// The method name is not echoed back: a line is up to MaxLine, so a reply that carried
+			// it would let a client that does not read pin MaxLine × maxQueued of the node's heap per
+			// connection. Before a login there is no reason to send anything but a login, so
+			// an unknown method ends the connection rather than queueing a reply against the cap.
+			c.reply(*req.ID, nil, &Error{ErrCodeInvalid, "unknown method"})
+			if !loggedIn {
+				return
+			}
 		}
 		c.mu.Lock()
 		own, all := c.invalid, c.invalid+c.inherited
@@ -990,12 +1011,21 @@ func (c *sconn) attestation(raw json.RawMessage) *Error {
 		return c.badAttestation("the signature does not verify")
 	}
 	if err := c.s.b.SubmitAttestation(a); err != nil {
+		// A key without a seat in the quorum of that height is counted like a signature that does
+		// not verify. The server asks a key to sign (`attest`) only when it has a seat there, and
+		// the seats of a block do not change while the block stays on the chain — so a miner that
+		// answers what it was asked never gets this. The other refusals are not counted: a
+		// reorganisation between the question and the answer leaves an honest signature for a block
+		// that is no longer the node's.
+		if errors.Is(err, chain.ErrUnknownSigner) {
+			return c.badAttestation(err.Error())
+		}
 		return &Error{ErrCodeInvalid, err.Error()}
 	}
 	return nil
 }
 
-// badAttestation counts a malformed attestation towards the disconnect, not towards the shares.
+// badAttestation counts a bad attestation towards the disconnect, not towards the shares.
 func (c *sconn) badAttestation(msg string) *Error {
 	c.mu.Lock()
 	c.invalid++
@@ -1164,7 +1194,7 @@ func (c *sconn) submit(raw json.RawMessage) (*SubmitResult, *Error) {
 		c.rejected++
 	} else {
 		c.accepted++
-		c.proven.Store(true)
+		c.provenAt.Store(time.Now().UnixNano())
 		c.inherited = 0 // the device is an honest one, whoever else is behind its address
 	}
 	if isBlock {

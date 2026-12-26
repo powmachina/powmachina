@@ -122,3 +122,67 @@ func TestSampleShare(t *testing.T) {
 		t.Fatalf("the cap: %d", got)
 	}
 }
+
+// An address somebody only told us about holds its claimed services for three failed dials, the
+// rule Sample goes by; after that it is no longer offered for them.
+func TestSelectServicesGivesUpOnAFailingClaim(t *testing.T) {
+	m := NewAddrMan(nil)
+	claimed := addrAt("88.198.113.1", 7696)
+	claimed.Services = ServiceFullDag | ServiceFullNode
+	m.Add(claimed, net.ParseIP("45.83.104.1"))
+	for i := 0; i < 2; i++ {
+		m.Attempt(claimed)
+	}
+	if a, err := m.SelectServices(ServiceFullDag, nil); err != nil || !a.IP.Equal(claimed.IP) {
+		t.Fatalf("after two failed dials: %v (%v), expected the address", a.IP, err)
+	}
+	m.Attempt(claimed)
+	if a, err := m.SelectServices(ServiceFullDag, nil); err != ErrNoAddresses {
+		t.Fatalf("after three failed dials the claim is still offered: %v (%v)", a.IP, err)
+	}
+	// A connection that goes through makes it an address with services of its own.
+	m.Good(claimed)
+	if a, err := m.SelectServices(ServiceFullDag, nil); err != nil || !a.IP.Equal(claimed.IP) {
+		t.Fatalf("after a handshake: %v (%v), expected the address", a.IP, err)
+	}
+}
+
+// The services of a tried address come from its handshake, those of the others from whoever
+// named them: while a tried address matches, no number of claims is picked over it.
+func TestSelectServicesPrefersAHandshakeToAClaim(t *testing.T) {
+	m := NewAddrMan(nil)
+	proven := addrAt("88.198.113.1", 7696)
+	proven.Services = ServiceFullDag | ServiceFullNode
+	m.Good(proven)
+	for i := 2; i < 40; i++ {
+		a := addrAt(fmt.Sprintf("45.83.%d.1", i), 7696)
+		a.Services = ServiceFullDag | ServiceFullNode
+		m.Add(a, net.ParseIP(fmt.Sprintf("45.%d.104.1", i)))
+	}
+	for i := 0; i < 50; i++ {
+		a, err := m.SelectServices(ServiceFullDag, nil)
+		if err != nil || !a.IP.Equal(proven.IP) {
+			t.Fatalf("picked %v (%v), expected the address with the handshake", a.IP, err)
+		}
+	}
+	// With the proven one taken (connected already), the claims are what is left.
+	a, err := m.SelectServices(ServiceFullDag, func(a Address) bool { return a.IP.Equal(proven.IP) })
+	if err != nil || a.IP.Equal(proven.IP) {
+		t.Fatalf("with the proven address skipped: %v (%v)", a.IP, err)
+	}
+	// One that keeps failing is no better than a claim: the others get their turn.
+	for i := 0; i < 3; i++ {
+		m.Attempt(proven)
+	}
+	other := false
+	for i := 0; i < 200 && !other; i++ {
+		a, err := m.SelectServices(ServiceFullDag, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other = !a.IP.Equal(proven.IP)
+	}
+	if !other {
+		t.Fatal("a tried address that keeps failing is still the only one offered")
+	}
+}

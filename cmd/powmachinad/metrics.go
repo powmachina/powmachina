@@ -123,7 +123,7 @@ func (n *Node) metrics(now time.Time) string {
 		}
 		g("powm_header_body_gap", "how many blocks the UTXO set is behind the headers", gap)
 	}
-	g("powm_utxo_count", "number of unspent outputs", float64(n.coinCount()))
+	g("powm_utxo_count", "number of unspent outputs", float64(n.cachedCoinCount()))
 
 	fh, _, fok := n.Finality()
 	g("powm_finality_height", "highest finalized height", float64(fh))

@@ -2,6 +2,8 @@ package stratum
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -292,6 +294,38 @@ func TestBadAttestationsDisconnect(t *testing.T) {
 	}
 }
 
+// A signature by a key that has no seat in the quorum counts like one that does not verify: the
+// server asks only keys with a seat, so nobody answering it sends one. A refusal a reorganisation
+// can cause is not counted.
+func TestAttestationWithoutASeatIsInvalid(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	node := newCheapNode()
+	s := NewServer(node, ServerOptions{Log: quiet()})
+	near, far := net.Pipe()
+	defer near.Close()
+	defer far.Close()
+	c := newSconn(s, near, "192.0.2.1")
+	block := [32]byte{0xab}
+	a := chain.Sign(priv, chain.Genesis(node.Params()).ID(), 5, block)
+	c.finKey = &a.Key
+	raw, _ := json.Marshal(AttestationParams{Height: 5, Block: hex.EncodeToString(block[:]),
+		Signature: hex.EncodeToString(a.Signature)})
+
+	if e := c.attestation(raw); e != nil || c.invalid != 0 || len(node.atts) != 1 {
+		t.Fatalf("a signature the node takes: %+v, %d invalid, %d taken", e, c.invalid, len(node.atts))
+	}
+	node.attErr = errors.New("not the block of that height on this node's chain")
+	if e := c.attestation(raw); e == nil || c.invalid != 0 {
+		t.Fatalf("a signature of a block the chain left: %+v, %d invalid", e, c.invalid)
+	}
+	node.attErr = fmt.Errorf("refused: %w", chain.ErrUnknownSigner)
+	for n := 1; n <= 3; n++ {
+		if e := c.attestation(raw); e == nil || e.Code != ErrCodeInvalid || c.invalid != n {
+			t.Fatalf("signature %d by a key without a seat: %+v, %d invalid", n, e, c.invalid)
+		}
+	}
+}
+
 // Connecting again is not a fresh start for a source that sent invalid shares.
 func TestInvalidSharesOutliveTheConnection(t *testing.T) {
 	node := newCheapNode(7)
@@ -366,9 +400,28 @@ func TestShareAllowanceOutlivesTheConnection(t *testing.T) {
 	s.remember(first)
 	next := newSconn(s, near, "192.0.2.1")
 	s.inherit(next)
-	if next.tokens > 2 || next.tokens < 1 {
-		t.Fatalf("the next connection starts with %v shares", next.tokens)
+	// The source owes the whole burst: the next connection has no share to send until it has earned
+	// one. Were it given one, connecting again for every share would have every share checked.
+	if next.tokens < 0 || next.tokens >= 1 {
+		t.Fatalf("the next connection of a source in debt starts with %v shares", next.tokens)
 	}
+	next.loggedIn = true
+	share := json.RawMessage(`{"job_id":"none","nonce":"0000000000000001"}`)
+	if _, e := next.submit(share); e == nil || e.Code != ErrCodeRateLimit {
+		t.Fatalf("the first share of a connection of a source in debt: %+v", e)
+	}
+	// It earns one at the pace of the limit, and that one gets as far as the job it names.
+	next.tokensAt = next.tokensAt.Add(-time.Second)
+	if _, e := next.submit(share); e == nil || e.Code != ErrCodeStale {
+		t.Fatalf("a share after the wait: %+v", e)
+	}
+	// A source that owes less than the burst keeps what is left of it.
+	s.records[next.source] = record{debt: shareBurst - 10, debtAt: time.Now()}
+	part := newSconn(s, near, "192.0.2.1")
+	if s.inherit(part); part.tokens < 10 || part.tokens > 11 {
+		t.Fatalf("a source that owes %v starts with %v shares", shareBurst-10, part.tokens)
+	}
+	delete(s.records, next.source)
 	// An idle connection of the same source owes nothing.
 	s.remember(next)
 	r := s.records[next.source]

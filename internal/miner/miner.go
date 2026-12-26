@@ -88,6 +88,10 @@ type task struct {
 	// would search one stretch of nonces over and over, and a header that holds no block in that
 	// stretch would never give one.
 	base uint64
+	// blockOut: a block of this task has gone past the pace (the main Run loop only). One block is all
+	// a header can give; where every hash is a block (regtest, a chain at its first difficulty) the
+	// ones after it are solutions like any other and keep to the pace.
+	blockOut bool
 }
 
 // newTask reads the block target out of the job's header. A header whose bits do not decode leaves it
@@ -146,6 +150,12 @@ type Miner struct {
 
 	// Accepted/Rejected: nonces submitted (blocks when solo, shares with stratum). Blocks: blocks.
 	Accepted, Rejected, Blocks atomic.Uint64
+	// Stale: nonces the other side did not take, found for a job that had been replaced by then.
+	// They are late, not wrong, and are kept apart from Rejected.
+	Stale atomic.Uint64
+	// Dropped: solutions that were never sent because too many already waited for the other side's
+	// answer (outboxShares). Blocks are never among them.
+	Dropped atomic.Uint64
 	// DeviceHashes: the hash count per device (index 0 = the CPU, 1… = the GPUs in order).
 	DeviceHashes []atomic.Uint64
 }
@@ -154,8 +164,19 @@ type lane struct {
 	id  mh.Lane
 	job atomic.Pointer[task]
 
+	// recent are the lane's last tasks, the current one last. A solution for a task that has just
+	// been replaced is still worth sending: a share counts for 8 blocks after its parent, and when
+	// the job was only refreshed on the same tip its block is still a block. A card hands over what
+	// it found when its launch ends, a quarter of a second after it began, so at every change of
+	// job there is such a launch in flight.
+	recentMu sync.Mutex
+	recent   []*task
+
 	// tighten is how many times the lane halves the target it was given (see retune).
 	tighten atomic.Uint32
+
+	// out is what the lane found and has not sent yet (see submitLoop).
+	out outbox
 
 	// the submission pace (the main Run loop only)
 	lastTask *task
@@ -171,6 +192,46 @@ type lane struct {
 	workHashes  uint64
 	workSeconds float64
 	reportedAt  time.Time
+}
+
+// laneTasks is how many tasks a lane remembers. A stratum server keeps the last 8 jobs of a lane and
+// answers "stale" for anything older; the miner needs only those a device may still be working on.
+const laneTasks = 4
+
+// set makes t the lane's task. nil is no work at all — the connection is gone or the lane is paused —
+// and then what was found for the tasks before has nowhere to go either: the lane forgets those
+// tasks and empties its outbox. Sent later, what waited there would reach a new connection that
+// never gave out the job, or no connection at all, and be counted as rejected. A solution that gets
+// into the outbox just after is not sent either — submitLoop asks holds before it sends.
+func (l *lane) set(t *task) {
+	l.recentMu.Lock()
+	if t == nil {
+		l.recent = nil
+		l.out.clear()
+	} else {
+		l.recent = append(l.recent, t)
+		if len(l.recent) > laneTasks {
+			l.recent = l.recent[len(l.recent)-laneTasks:]
+		}
+	}
+	l.recentMu.Unlock()
+	l.job.Store(t)
+}
+
+// rest takes the lane's task away for a while without the work being lost: the devices stop, and
+// what was found for the last tasks is still sent. The other side is the same and knows those jobs.
+func (l *lane) rest() { l.job.Store(nil) }
+
+// holds tells whether t is the lane's task or one of the few before it.
+func (l *lane) holds(t *task) bool {
+	l.recentMu.Lock()
+	defer l.recentMu.Unlock()
+	for _, r := range l.recent {
+		if r == t {
+			return true
+		}
+	}
+	return false
 }
 
 // measure adds up the hashes a lane did while it had a job and, every 30 s of the clock, returns
@@ -242,9 +303,11 @@ func (l *lane) retune(now time.Time) (uint32, bool) {
 	return next, true
 }
 
+// allow is the pace of what a lane submits: the first solution of a new task always goes, the rest
+// at paceLimit. A solution for a task already replaced is never "the first of a new one".
 func (l *lane) allow(t *task) bool {
 	now := time.Now()
-	if t != l.lastTask {
+	if t != l.lastTask && t == l.job.Load() {
 		l.lastTask = t
 		return true
 	}
@@ -257,15 +320,78 @@ func (l *lane) allow(t *task) bool {
 	return true
 }
 
+// outbox holds the solutions of a lane between Run, which picks what is sent, and the lane's
+// submitLoop, which sends it. Sending waits for the other side's answer — up to 30 s over stratum, and
+// a solo block that does not get through is retried for seconds — and must hold up neither the other
+// lane nor the devices.
+type outbox struct {
+	mu    sync.Mutex
+	items []found
+	wake  chan struct{} // one token: there is something to take
+}
+
+// outboxShares is how many solutions that are not blocks wait at most. At two a second it is a
+// quarter of a minute of a server that does not answer; past that the newest are dropped.
+const outboxShares = 32
+
+// put queues a solution and tells whether it did. A block always goes in; a share only while there
+// is room.
+func (o *outbox) put(f found) bool {
+	o.mu.Lock()
+	if !f.block && len(o.items) >= outboxShares {
+		o.mu.Unlock()
+		return false
+	}
+	o.items = append(o.items, f)
+	o.mu.Unlock()
+	select {
+	case o.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// clear drops everything that waits.
+func (o *outbox) clear() {
+	o.mu.Lock()
+	o.items = nil
+	o.mu.Unlock()
+}
+
+// take returns the next solution to send: the oldest block if there is one, else the oldest share.
+func (o *outbox) take() (found, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.items) == 0 {
+		return found{}, false
+	}
+	at := 0
+	for i := range o.items {
+		if o.items[i].block {
+			at = i
+			break
+		}
+	}
+	f := o.items[at]
+	o.items = append(o.items[:at], o.items[at+1:]...)
+	return f, true
+}
+
 type found struct {
 	t     *task
 	nonce uint64
 	// block: the device saw that the hash meets the block's target (the CPU has the hash in hand; a
-	// card returns nonces only, so for lane G this stays false).
+	// card returns nonces only and is asked for the hash of each, see cardFoundBlock).
 	block bool
 	// card is the position of the card that found it in the selection, -1 for the CPU.
 	card int
 }
+
+// rxLargePages is what RandomX takes in 2 MiB pages before the threads: the dataset (2,080 MiB =
+// 1,040 pages) and the cache it is built from (256 MiB = 128). Each thread adds one, its scratchpad.
+// the tip used to say 1280 + 64 per thread — 2,304 pages
+// (4.5 GiB) for 16 threads where 1,184 (2.3 GiB) are used.
+const rxLargePages = 1040 + 128
 
 // DefaultThreads is a sensible number of lane C threads: RandomX needs ~2 MiB of L3 per thread, so more
 // threads than L3/2 MiB only fight over the cache (typically an 8-core with 16 MB of L3: 8, not 16).
@@ -294,6 +420,9 @@ func New(opt Options) *Miner {
 	}
 	if len(opt.GPUs) > 0 {
 		m.lanes[mh.LaneG] = &lane{id: mh.LaneG}
+	}
+	for _, l := range m.lanes {
+		l.out.wake = make(chan struct{}, 1)
 	}
 	return m
 }
@@ -344,8 +473,18 @@ func (m *Miner) Run(feed Feed, quit <-chan struct{}) error {
 	tune := time.NewTicker(time.Second)
 	defer tune.Stop()
 	reporter, _ := feed.(HashrateReporter)
-	checker := mh.NewHasher() // lane G only (checkCard), so no RandomX
-	defer checker.Close()
+	// Every lane sends what it found by itself. The senders are stopped and waited for before Run
+	// returns, so that nothing of the miner goes on submitting after it.
+	var senders sync.WaitGroup
+	stopSenders := make(chan struct{})
+	defer func() {
+		close(stopSenders)
+		senders.Wait()
+	}()
+	for _, l := range m.lanes {
+		senders.Add(1)
+		go m.submitLoop(l, feed, stopSenders, &senders)
+	}
 	for {
 		select {
 		case now := <-tune.C:
@@ -370,33 +509,79 @@ func (m *Miner) Run(feed Feed, quit <-chan struct{}) error {
 			return err
 		case f := <-m.found:
 			l := m.lanes[f.t.job.Lane]
-			if l == nil || l.job.Load() != f.t {
-				continue // the job ended in the meantime
+			if l == nil || !l.holds(f.t) {
+				continue // the job is long gone, or there is no work at all
 			}
-			l.seen++
+			// A target that is already the block's cannot be tightened (task.target): what is found at
+			// it says nothing about the pace, and counting it only talks of "2^63× harder".
+			if tgt := f.t.target(l.tighten.Load()); tgt != f.t.block {
+				l.seen++
+			}
 			// The first solution of a new job always goes (it may be a block), and so does one the
 			// device knows to be a block; further ones from the same job at most 2 per second per lane
 			// — at a low difficulty a card finds dozens of them per launch and the server would refuse
 			// them anyway. This is only the stopgap for the seconds until retune has tightened the
 			// target: past that the devices do not find more than the lane sends.
-			if !l.allow(f.t) && !f.block {
+			if !l.allow(f.t) && (!f.block || f.t.blockOut) {
 				continue
 			}
-			if f.card >= 0 && !m.checkCard(f, checker) {
-				continue
+			if f.block {
+				f.t.blockOut = true
 			}
-			ok, block, err := feed.Submit(f.t.job, f.nonce)
-			switch {
-			case err != nil:
-				m.Rejected.Add(1)
-				m.opt.Log.Printf("lane %s: submit failed: %v", f.t.job.Lane, err)
-			case !ok:
-				m.Rejected.Add(1)
-			default:
-				m.Accepted.Add(1)
-				if block {
-					m.Blocks.Add(1)
-				}
+			if !l.out.put(f) {
+				m.Dropped.Add(1)
+			}
+		}
+	}
+}
+
+// submitLoop sends what Run put into the lane's outbox, one solution after the other, until stop is
+// closed. A card's nonce is checked against the reference first (checkCard). What is still waiting
+// when the miner stops is not sent, and neither is a solution for a task the lane no longer holds:
+// its work was taken away, or the task fell out of the last few, while the solution waited.
+func (m *Miner) submitLoop(l *lane, feed Feed, stop <-chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
+	var checker *mh.Hasher
+	if l.id == mh.LaneG {
+		checker = mh.NewHasher() // for checkCard only, so no RandomX
+		defer checker.Close()
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		f, ok := l.out.take()
+		if !ok {
+			select {
+			case <-stop:
+				return
+			case <-l.out.wake:
+			}
+			continue
+		}
+		if !l.holds(f.t) {
+			continue
+		}
+		if f.card >= 0 && !m.checkCard(f, checker) {
+			continue
+		}
+		ok, block, err := feed.Submit(f.t.job, f.nonce)
+		switch {
+		case err != nil:
+			m.Rejected.Add(1)
+			m.opt.Log.Printf("lane %s: submit failed: %v", f.t.job.Lane, err)
+		case !ok && l.job.Load() != f.t:
+			// Late: the job was replaced before the answer came, and the other side says it no
+			// longer takes work for it. Nothing is wrong with the device.
+			m.Stale.Add(1)
+		case !ok:
+			m.Rejected.Add(1)
+		default:
+			m.Accepted.Add(1)
+			if block {
+				m.Blocks.Add(1)
 			}
 		}
 	}
@@ -421,13 +606,13 @@ func (m *Miner) setJob(id mh.Lane, j *work.Job) {
 		return
 	}
 	if j == nil {
-		l.job.Store(nil)
+		l.set(nil)
 		return
 	}
 	// The epoch comes with the job, from whoever sent it, and everything below is built for it.
 	if !mh.ValidEpoch(j.Epoch) {
 		m.opt.Log.Printf("lane %s: a job for epoch %d, which no chain can reach — ignored", id, j.Epoch)
-		l.job.Store(nil)
+		l.set(nil)
 		return
 	}
 	m.mu.Lock()
@@ -439,11 +624,14 @@ func (m *Miner) setJob(id mh.Lane, j *work.Job) {
 			m.epochG = newEpochData(j.Epoch, m.opt.Params.DagProfile)
 		}
 		t.epoch = m.epochG
-		l.job.Store(t)
+		l.set(t)
 		return
 	}
 	if m.rx == nil || m.rxEpoch != j.Epoch {
-		l.job.Store(nil)
+		// A new epoch stops the threads while RandomX is rebuilt, up to a minute. Nothing happened
+		// to the jobs before it: a block or a share found for one in the last moment, or still
+		// waiting for the answer to the one before it, goes out as after any other change of job.
+		l.rest()
 		m.stopWorkers()
 		if m.rx != nil {
 			m.rx.Close()
@@ -464,15 +652,15 @@ func (m *Miner) setJob(id mh.Lane, j *work.Job) {
 		m.opt.Log.Printf("lane C: RandomX ready in %v (large pages: %v), %d threads",
 			time.Since(start).Round(time.Millisecond), rx.UsesLargePages(), m.opt.Threads)
 		if m.opt.LargePages && !rx.UsesLargePages() && !m.opt.Light {
-			if tip := hugepagesTip(1280 + 64*m.opt.Threads); tip != "" {
+			if tip := hugepagesTip(rxLargePages + m.opt.Threads); tip != "" {
 				m.opt.Log.Printf("lane C: tip — large pages make RandomX up to 2× faster: %s", tip)
 			}
 		}
-		l.job.Store(t)
+		l.set(t)
 		m.startWorkers()
 		return
 	}
-	l.job.Store(t)
+	l.set(t)
 }
 
 func newEpochData(epoch uint64, profile mh.DagProfile) *epochData {
@@ -485,19 +673,36 @@ func newEpochData(epoch uint64, profile mh.DagProfile) *epochData {
 func (m *Miner) startWorkers() {
 	m.stop = make(chan struct{})
 	order := CoreOrder()
+	plain := 0
 	for i := range m.opt.Threads {
 		h, err := mh.NewHasherWithRandomX(m.rx)
 		if err != nil {
 			m.opt.Log.Printf("thread %d: %v", i, err)
 			continue
 		}
+		if m.rx.UsesLargePages() && !h.UsesLargePages() {
+			plain++
+		}
 		cpu := -1
-		if !m.opt.NoAffinity && len(order) > 0 {
-			cpu = order[i%len(order)]
+		if !m.opt.NoAffinity {
+			cpu = threadCPU(order, i)
 		}
 		m.wg.Add(1)
 		go m.work(uint64(i), uint64(m.opt.Threads), h, cpu)
 	}
+	if plain > 0 {
+		m.opt.Log.Printf("lane C: %d of %d threads have their scratchpad in ordinary pages — the reserved large pages ran out (%s)",
+			plain, m.opt.Threads, hugepagesTip(plain))
+	}
+}
+
+// threadCPU is the CPU thread i is pinned to: the CPUs in their order, and round again when there
+// are more threads than CPUs the miner may use. -1 = none to pin to.
+func threadCPU(order []int, i int) int {
+	if len(order) == 0 {
+		return -1
+	}
+	return order[i%len(order)]
 }
 
 func (m *Miner) stopWorkers() {
@@ -509,14 +714,16 @@ func (m *Miner) stopWorkers() {
 	m.stop = nil
 }
 
-func (m *Miner) send(t *task, nonce uint64, block bool, card int) {
+// send hands a solution to Run. stop is what ends the device that found it (the threads and the cards
+// have one each).
+func (m *Miner) send(t *task, nonce uint64, block bool, card int, stop <-chan struct{}) {
 	if block && !mh.MeetsTarget(&t.block, &t.job.Target) {
 		block = false // a job whose target is already the block's: every solution is one, none is special
 	}
 	if block {
 		select { // a block waits for its turn, it is never dropped
 		case m.found <- found{t, nonce, true, card}:
-		case <-m.stop:
+		case <-stop:
 		}
 		return
 	}
@@ -527,7 +734,8 @@ func (m *Miner) send(t *task, nonce uint64, block bool, card int) {
 }
 
 // work hashes the nonces i, i+n, i+2n… of lane C's current job. It checks the job every `batch` hashes
-// — at ~1–2 ms per hash per thread that is ~0.3 s of delay after a new block.
+// or every `batchTime`, whichever comes first: at ~1–2 ms per hash per thread the count would do, but
+// light RandomX takes ~20 ms a hash, and 256 of those are five seconds on a job that is gone.
 //
 // The hashing is pipelined (RandomX calculate_hash_first/next): while the hash of nonce n is finishing,
 // RandomX is already preparing n+stride. The thread is pinned to a core (cpu ≥ 0).
@@ -539,6 +747,7 @@ func (m *Miner) work(start, stride uint64, h *mh.Hasher, cpu int) {
 		defer runtime.UnlockOSThread()
 	}
 	const batch = 256
+	const batchTime = 100 * time.Millisecond
 	l := m.lanes[mh.LaneC]
 	for {
 		select {
@@ -562,14 +771,19 @@ func (m *Miner) work(start, stride uint64, h *mh.Hasher, cpu int) {
 		var out [32]byte
 		for l.job.Load() == t {
 			target := t.target(l.tighten.Load())
-			for range batch {
+			began, done := time.Now(), uint64(0)
+			for done < batch {
 				pipe.Next(nonce+stride, &out) // the hash of `nonce`, starts the next one
 				if mh.MeetsTarget(&out, &target) {
-					m.send(t, nonce, mh.MeetsTarget(&out, &t.block), -1)
+					m.send(t, nonce, mh.MeetsTarget(&out, &t.block), -1, m.stop)
 				}
 				nonce += stride
+				done++
+				if time.Since(began) >= batchTime {
+					break
+				}
 			}
-			m.DeviceHashes[0].Add(batch)
+			m.DeviceHashes[0].Add(done)
 			select {
 			case <-m.stop:
 				return
@@ -641,6 +855,7 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 	var epoch *epochData
 	var cur *task
 	var curTighten uint32
+	var curTarget [32]byte // what the card compares with: cur's target, tightened
 	var nonce uint64
 	var consecFail int // CUDA errors in a row (reset by any successful launch)
 	var epochFail int  // failures to build an epoch that fits the card, in a row (reset by a success)
@@ -722,7 +937,7 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 			if t != cur {
 				nonce = uint64(idx)<<56 + t.base // a new target on the same job carries on where it was
 			}
-			cur, curTighten = t, tighten
+			cur, curTighten, curTarget = t, tighten, target
 		}
 		started := time.Now()
 		nonces, hashes, err := g.Search(nonce)
@@ -758,9 +973,28 @@ func (m *Miner) gpuWork(idx int, g GPU) {
 		nonce += hashes
 		m.DeviceHashes[1+idx].Add(hashes)
 		for _, n := range nonces {
-			m.send(cur, n, false, idx)
+			m.send(cur, n, cardFoundBlock(g, cur, &curTarget, n), idx, m.gpuStop)
 		}
 	}
+}
+
+// cardFoundBlock tells whether a nonce a card found is a block. A card returns nonces, not hashes, and
+// Run lets through only a couple of solutions a second unless it is told one is a block — so without
+// this a block found among a flood of shares (a pool's easy starting target, in the seconds before
+// retune has tightened it) could be among the dropped. The card is asked for the hash of each nonce it
+// found: one hash, against the hundreds of thousands of the launch. What it says only decides whether
+// the nonce may be dropped; before anything is submitted the nonce is still checked against
+// internal/mh (checkCard).
+func cardFoundBlock(g GPU, t *task, target *[32]byte, nonce uint64) bool {
+	if *target == t.block {
+		return true // the card looked for nothing easier than a block
+	}
+	hdr := t.job.PoW
+	hash, err := g.Hash(&hdr, nonce)
+	if err != nil {
+		return true // the card cannot say; then it is not for the miner to drop it
+	}
+	return mh.MeetsTarget(&hash, &t.block)
 }
 
 // gpuMaxRate is a speed no card reaches on lane G (H/s) — hundreds of times the fastest one today. A
@@ -836,8 +1070,9 @@ var gpuMaxBadShares uint32 = 3
 // but a card that is wrong only now and then passes that and then sends shares the other side
 // refuses ("low difficulty share") — and, mining solo, it could hand the node a block that is not
 // one. The light verifier costs ~0.1 s per lane G hash; at most ~2 nonces a second per lane come this
-// far (lane.allow), so it takes a fraction of one core. The CPU's nonces need no check: they are
-// already hashed by internal/mh.
+// far (lane.allow), so it takes a fraction of one core, and it runs in the lane's submitLoop, where
+// it holds up nothing but the nonce it checks. The CPU's nonces need no check: they are already
+// hashed by internal/mh.
 func (m *Miner) checkCard(f found, h *mh.Hasher) bool {
 	if m.cardBad[f.card].Load() >= gpuMaxBadShares {
 		return false // switched off; what it found before that is not checked any more

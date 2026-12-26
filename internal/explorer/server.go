@@ -88,6 +88,11 @@ type Server struct {
 	livePaid   map[string]ShareTally
 	// rich is the rich list as every visitor gets it.
 	rich shared[RichList]
+	// info is the node's getinfo, the status line on every page (networkInfo); txs is the
+	// Transactions page and rigs the Rigs page, each as every visitor gets it.
+	info shared[Info]
+	txs  shared[txsData]
+	rigs shared[rigsData]
 	// coinbases are the coinbase values of blocks with other transactions in them (paidOut).
 	coinbases keep
 }
@@ -232,8 +237,7 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name, title, tab
 	p := s.newPage(r, title)
 	p.Tab = tab
 	p.Data = data
-	var info Info
-	if err := s.cli.Call(ctx, "getinfo", nil, &info); err == nil {
+	if info, err := s.networkInfo(ctx); err == nil {
 		p.Info = &info
 		if info.Network != "" {
 			p.Network = info.Network
@@ -256,6 +260,19 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name, title, tab
 	w.Header().Set("Cache-Control", "private, max-age=10")
 	w.Header().Set("Vary", "Cookie")
 	_, _ = w.Write(buf.Bytes())
+}
+
+// infoTTL: the status line is on every page, so without a shared answer every page view is a getinfo
+// of its own. The tip moves once in tens of seconds; two seconds are not seen.
+const infoTTL = 2 * time.Second
+
+// networkInfo is the node's getinfo as every page shows it.
+func (s *Server) networkInfo(ctx context.Context) (Info, error) {
+	return s.info.get(ctx, infoTTL, s.cfg.Timeout, func(ctx context.Context) (Info, error) {
+		var info Info
+		err := s.cli.Call(ctx, "getinfo", nil, &info)
+		return info, err
+	})
 }
 
 // fail renders the error page with the right status code.
@@ -287,8 +304,7 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	// The status line of the network is an extra. A request that could not have matched anything is
 	// answered without it, so it costs the node nothing at all.
 	if err != errShape {
-		var info Info
-		if err := s.cli.Call(ctx, "getinfo", nil, &info); err == nil {
+		if info, err := s.networkInfo(ctx); err == nil {
 			p.Info = &info
 		}
 	}
@@ -541,15 +557,28 @@ type txsData struct {
 	NoIndex bool
 }
 
+// txsTTL: the page is up to sixty calls to the node (the blocks, then every transaction in them) and
+// changes only with a new block.
+const txsTTL = 5 * time.Second
+
 // handleTxs lists the recent transactions from the recent blocks, from the newest.
 func (s *Server) handleTxs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.Timeout)
 	defer cancel()
 
-	var list BlockList
-	if err := s.cli.Call(ctx, "getblocks", map[string]any{"count": recentTxBlocks}, &list); err != nil {
+	d, err := s.txs.get(ctx, txsTTL, s.cfg.Timeout, s.buildTxs)
+	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	s.render(w, r, "txs.html", "Transactions", "txs", d)
+}
+
+// buildTxs puts the Transactions page together. Nothing changes it after that: the visitors share it.
+func (s *Server) buildTxs(ctx context.Context) (txsData, error) {
+	var list BlockList
+	if err := s.cli.Call(ctx, "getblocks", map[string]any{"count": recentTxBlocks}, &list); err != nil {
+		return txsData{}, err
 	}
 	d := txsData{Blocks: len(list.Blocks)}
 collect:
@@ -572,7 +601,7 @@ collect:
 			d.Txs = append(d.Txs, tx)
 		}
 	}
-	s.render(w, r, "txs.html", "Transactions", "txs", d)
+	return d, nil
 }
 
 func (s *Server) handleTx(w http.ResponseWriter, r *http.Request) {
